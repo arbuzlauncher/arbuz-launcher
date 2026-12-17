@@ -23,11 +23,17 @@ pub async fn check_launcher_update(
 pub async fn launcher_update_download(
     app: AppHandle,
     state: State<'_, AppState>,
+    expected_version: String,
 ) -> Res<String> {
     crate::plugins::hook("launcher.update.download.before", serde_json::json!({}));
     let upd = crate::updates::check(&state)
         .await?
         .ok_or_else(|| AppError::Msg("Обновлений нет".into()))?;
+    if expected_version != upd.version {
+        return crate::error::err(
+            "Версия обновления изменилась. Откройте проверку обновлений заново.",
+        );
+    }
     let path = crate::updates::download(&state, &app, &upd).await?;
     crate::plugins::hook(
         "launcher.update.download.after",
@@ -43,7 +49,7 @@ pub async fn launcher_update_install(app: AppHandle, path: String) -> Res<()> {
         "launcher.update.install.before",
         serde_json::json!({ "path": path }),
     );
-    crate::updates::install_and_restart(&app, std::path::Path::new(&path))?;
+    crate::updates::install_and_restart(&app, std::path::Path::new(&path)).await?;
     crate::plugins::hook(
         "launcher.update.install.after",
         serde_json::json!({ "path": path }),

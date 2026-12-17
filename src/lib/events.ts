@@ -23,6 +23,7 @@ export interface GameStartPayload {
 
 /** Текущий этап входа через Microsoft. */
 export interface MsStepPayload {
+  attemptId: string;
   text: string;
 }
 
@@ -31,6 +32,12 @@ export const onProgress = (h: (p: ProgressPayload) => void): Promise<UnlistenFn>
 
 export const onGameLog = (h: (p: GameLogPayload) => void): Promise<UnlistenFn> =>
   listen<GameLogPayload>('game-log', (e) => h(e.payload));
+
+export const onLauncherBeforeExit = (h: (ticket: number) => void): Promise<UnlistenFn> =>
+  listen<number>('launcher-before-exit', (e) => h(e.payload));
+
+export const onLaunchReady = (h: (p: GameStartPayload) => void): Promise<UnlistenFn> =>
+  listen<GameStartPayload>('launch-ready', (e) => h(e.payload));
 
 export const onGameStart = (h: (p: GameStartPayload) => void): Promise<UnlistenFn> =>
   listen<GameStartPayload>('game-start', (e) => h(e.payload));

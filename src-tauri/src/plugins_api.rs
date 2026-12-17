@@ -388,6 +388,7 @@ pub async fn plugin_auth_login(
     let acc = crate::models::Account {
         id: id.clone(),
         kind: crate::models::AccountKind::Plugin,
+        plugin_provider: Some(provider.clone()),
         name,
         note: result
             .get("note")

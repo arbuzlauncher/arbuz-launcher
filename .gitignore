@@ -73,3 +73,8 @@ installer/out/
 
 # кэш Tauri CLI
 .tauri/
+
+# Staged distributable CPython bundles
+/src-tauri/.python-bundle/
+/src-tauri/python-runtime/windows/
+/out/

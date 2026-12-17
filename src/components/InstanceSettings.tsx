@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
-import { api, type Instance, type Loader } from '../lib/api';
+import { api, type Instance, type InstancePatch, type Loader } from '../lib/api';
 import { pi } from '../lib/art';
 import { gb } from '../lib/format';
 import {
@@ -14,7 +14,7 @@ import { BUILTIN_ICONS } from '../lib/builtin';
 import { recommendedRamMb } from '../lib/perf';
 import { applyInstance, askConfirm, cancelSave, curAccount, iconUrl, saveInstance, useArtTheme, useStore, type Sec } from '../store';
 import { useT } from '../lib/i18n';
-import { VERSION_GROUPS } from '../lib/versions';
+import { VERSION_GROUPS, releaseJavaMajor } from '../lib/versions';
 import { Avatar, IUp, RamSlider, Seg, Toggle } from './Controls';
 import { ContentTab } from './ContentTab';
 import { ConsoleTab } from './ConsoleTab';
@@ -52,9 +52,9 @@ export function InstanceSettings({ inst }: { inst: Instance }) {
   const acc = curAccount(s);
   const idx = Math.max(0, s.instances.indexOf(inst));
   const maxRam = Math.max(2048, Math.floor(s.systemRamMb / 512) * 512);
-  const upd = (patch: Partial<Instance>) => saveInstance({ ...inst, ...patch });
+  const upd = (patch: InstancePatch) => saveInstance(inst.id, patch);
   /** Мод, конфиги которого нужно показать на вкладке «Сборка». */
-  const [cfgMod, setCfgMod] = useState<string | null>(null);
+  const [cfgMod, setCfgMod] = useState<{ id: string; name: string } | null>(null);
 
   const updNum = (field: 'width' | 'height', raw: string) => {
     const n = parseInt(raw, 10);
@@ -94,7 +94,7 @@ export function InstanceSettings({ inst }: { inst: Instance }) {
       if (typeof p !== 'string') return;
       const next = await api.setInstanceIcon(inst.id, p);
       applyInstance(next);
-      saveInstance({ ...next, iconPreset: null });
+      saveInstance(next.id, { iconPreset: null });
     } catch (e) {
       s.toastMsg(String(e));
     }
@@ -113,7 +113,7 @@ export function InstanceSettings({ inst }: { inst: Instance }) {
     try {
       const p = await open({ multiple: false, directory: false });
       if (typeof p !== 'string') return;
-      saveInstance({ ...inst, javaPath: p });
+      saveInstance(inst.id, { javaPath: p });
     } catch (e) {
       s.toastMsg(String(e));
     }
@@ -206,8 +206,8 @@ export function InstanceSettings({ inst }: { inst: Instance }) {
           onChange={(e) => {
             const id = e.target.value;
             const v = s.versions.find((x) => x.id === id);
-            const old = v?.kind === 'old_alpha' || v?.kind === 'old_beta';
-            upd({ mcVersion: id, loaderVersion: null, ...(old ? { javaMajor: 8 } : {}) });
+            const javaMajor = inst.javaPath ? undefined : releaseJavaMajor(id, v?.kind);
+            upd({ mcVersion: id, loaderVersion: null, ...(javaMajor === undefined ? {} : { javaMajor }) });
           }}
         >
           {!s.versions.some((v) => v.id === inst.mcVersion) && (
@@ -456,16 +456,16 @@ export function InstanceSettings({ inst }: { inst: Instance }) {
             <b style={{ fontWeight: 500 }}>{t('Полноэкранный режим')}</b>
             <div className="hint">{t('Запускать игру на весь экран')}</div>
           </div>
-          <Toggle on={inst.fullscreen} onClick={() => upd({ fullscreen: !inst.fullscreen })} />
+          <Toggle label={t('Полноэкранный режим')} on={inst.fullscreen} onClick={() => upd({ fullscreen: !inst.fullscreen })} />
         </div>
         <div className="two" style={inst.fullscreen ? { opacity: 0.4, pointerEvents: 'none' } : undefined}>
           <div>
             <label className="l">{t('Ширина')}</label>
-            <input type="text" value={inst.width} onChange={(e) => updNum('width', e.target.value)} />
+            <input type="text" disabled={inst.fullscreen} aria-label={t('Ширина')} value={inst.width} onChange={(e) => updNum('width', e.target.value)} />
           </div>
           <div>
             <label className="l">{t('Высота')}</label>
-            <input type="text" value={inst.height} onChange={(e) => updNum('height', e.target.value)} />
+            <input type="text" disabled={inst.fullscreen} aria-label={t('Высота')} value={inst.height} onChange={(e) => updNum('height', e.target.value)} />
           </div>
         </div>
         <div className="row g8" style={{ marginTop: 12 }}>
@@ -482,15 +482,15 @@ export function InstanceSettings({ inst }: { inst: Instance }) {
       <ContentTab
         inst={inst}
         onOpenConfigs={(name) => {
-          setCfgMod(name);
+          setCfgMod({ id: inst.id, name });
           s.set({ sec: 'p' });
         }}
       />
     );
   } else if (s.sec === 'p') {
-    body = <PackTab inst={inst} initialMod={cfgMod} />;
+    body = <PackTab key={inst.id} inst={inst} initialMod={cfgMod?.id === inst.id ? cfgMod.name : null} />;
   } else if (s.sec === 'u') {
-    body = <UpdatesTab inst={inst} />;
+    body = <UpdatesTab key={inst.id} inst={inst} />;
   } else if (s.sec === 'm') {
     body = <WorldsTab inst={inst} />;
   } else if (s.sec === 'srv') {
@@ -505,18 +505,20 @@ export function InstanceSettings({ inst }: { inst: Instance }) {
   } else if (s.sec === 'sy') {
     body = <SyncTab inst={inst} />;
   } else if (s.sec === 'bm') {
-    body = <BenchTab inst={inst} />;
+    body = <BenchTab key={inst.id} inst={inst} />;
   } else {
     body = <ScreenshotsTab inst={inst} />;
   }
 
   return (
     <div className="row" style={{ alignItems: 'flex-start', gap: 28 }}>
-      <div className="side panel">
+      <nav className="side panel" aria-label={t('Настройки профиля')}>
         {SECS.map(([key, label]) => (
-          <div
+          <button
             key={key}
+            type="button"
             className={'sd' + (s.sec === key ? ' on' : '')}
+            aria-current={s.sec === key ? 'true' : undefined}
             onClick={() => {
               // Вкладка «Сборка» из меню открывается без фильтра по моду.
               setCfgMod(null);
@@ -524,9 +526,9 @@ export function InstanceSettings({ inst }: { inst: Instance }) {
             }}
           >
             {t(label)}
-          </div>
+          </button>
         ))}
-      </div>
+      </nav>
       <div style={{ flex: 1, minWidth: 0, maxWidth: ['c', 'p', 'm', 'srv', 's', 'v', 'sc', 'sy', 'bm'].includes(s.sec) ? 'none' : 640 }}>{body}</div>
     </div>
   );

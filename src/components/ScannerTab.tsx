@@ -5,7 +5,7 @@
 // можно вернуть в mods/ или удалить отсюда.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { openUrl } from '@tauri-apps/plugin-opener';
-import { api, type AiNote, type Instance, type ModReport } from '../lib/api';
+import { api, type AiNote, type Instance, type InstancePatch, type ModReport } from '../lib/api';
 import { useT } from '../lib/i18n';
 import { askConfirm, flushConfig, flushInstance, saveInstance, useStore } from '../store';
 import { Seg, Toggle } from './Controls';
@@ -33,6 +33,7 @@ export function ScannerTab({ inst }: { inst: Instance }) {
   const t = useT();
   const [reports, setReports] = useState<ModReport[] | null>(null);
   const scanSeq = useRef(0);
+  const [scanError, setScanError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [quarantine, setQuarantine] = useState<string[]>([]);
   const [openFile, setOpenFile] = useState<string | null>(null);
@@ -40,11 +41,12 @@ export function ScannerTab({ inst }: { inst: Instance }) {
 
   const enabled = s.config.scannerEnabled;
   const mode = inst.scannerMode || s.config.scannerMode || 'normal';
-  const upd = (patch: Partial<Instance>) => saveInstance({ ...inst, ...patch });
+  const upd = (patch: InstancePatch) => saveInstance(inst.id, patch);
 
   const rescan = useCallback(async () => {
     const request = ++scanSeq.current;
     setBusy(true);
+    setScanError(null);
     try {
       await Promise.all([flushConfig(), flushInstance(inst.id)]);
       if (request !== scanSeq.current) return;
@@ -53,7 +55,10 @@ export function ScannerTab({ inst }: { inst: Instance }) {
       setReports(list);
       setQuarantine(q);
     } catch (e) {
-      if (request === scanSeq.current) useStore.getState().toastMsg(String(e));
+      if (request === scanSeq.current) {
+        setReports(null);
+        setScanError(String(e));
+      }
     } finally {
       if (request === scanSeq.current) setBusy(false);
     }
@@ -68,7 +73,8 @@ export function ScannerTab({ inst }: { inst: Instance }) {
     return () => { ++scanSeq.current; };
   }, [rescan, mode]);
 
-  const danger = reports?.filter((r) => r.level === 'danger') ?? [];
+  const danger = reports?.filter((r) => r.level === 'danger' && !r.unverified) ?? [];
+  const unverified = reports?.filter((r) => r.unverified) ?? [];
   const suspicious = reports?.filter((r) => r.level === 'suspicious') ?? [];
   const clean = reports?.filter((r) => r.level === 'ok') ?? [];
 
@@ -145,6 +151,7 @@ export function ScannerTab({ inst }: { inst: Instance }) {
           </div>
         </div>
         <Toggle
+          label={t('Сканер модов')}
           on={enabled}
           onClick={() => useStore.getState().setConfig({ ...s.config, scannerEnabled: !enabled })}
         />
@@ -181,7 +188,8 @@ export function ScannerTab({ inst }: { inst: Instance }) {
         </button>
       </div>
 
-      {reports === null && <div className="hint">{busy ? t('Сканирование…') : ''}</div>}
+      {scanError && <p role="alert">{t('Проверку не удалось завершить.')} {scanError}</p>}
+      {reports === null && busy && <div className="hint">{t('Сканирование…')}</div>}
 
       {reports !== null && (
         <div className="panel" style={{ padding: '6px 18px' }}>
@@ -193,6 +201,11 @@ export function ScannerTab({ inst }: { inst: Instance }) {
             <span className="lab" style={{ color: 'var(--warn, #d9a63a)' }}>
               {t('подозрительных: {n}', { n: suspicious.length })}
             </span>
+            {unverified.length > 0 && (
+              <span className="lab" style={{ color: 'var(--warn)' }}>
+                {t('не проверено: {n}', { n: unverified.length })}
+              </span>
+            )}
             <span className="lab" style={{ color: 'var(--pri)' }}>
               {t('чистых: {n}', { n: clean.length })}
             </span>
@@ -217,9 +230,13 @@ export function ScannerTab({ inst }: { inst: Instance }) {
                     {r.file}
                   </span>
                   <div className="hint">
-                    {t(LEVEL_LABEL[r.level] ?? r.level)}
-                    {r.offlineLookup ? t(' · каталоги были недоступны') : ''}
-                    {r.knownHash ? t(' · хеш найден в каталоге') : t(' · хеш не найден в каталогах')}
+                    {r.unverified ? t('Архив не удалось полностью проверить') : t(LEVEL_LABEL[r.level] ?? r.level)}
+                    {r.incomplete && !r.unverified ? t(' · проверка неполная') : ''}
+                    {r.knownHash
+                      ? t(' · хеш найден в каталоге')
+                      : r.offlineLookup
+                        ? t(' · проверка хеша в каталогах недоступна')
+                        : r.sha256 ? t(' · хеш не найден в каталогах') : ''}
                     {r.allowed ? t(' · исключён из проверок') : ''}
                   </div>
                 </div>
@@ -228,7 +245,9 @@ export function ScannerTab({ inst }: { inst: Instance }) {
                     className="lab"
                     style={{
                       color:
-                        r.level === 'danger'
+                        r.unverified
+                          ? 'var(--warn)'
+                          : r.level === 'danger'
                           ? 'var(--err, #d9503f)'
                           : r.level === 'suspicious'
                             ? 'var(--warn)'
@@ -236,7 +255,7 @@ export function ScannerTab({ inst }: { inst: Instance }) {
                       fontWeight: 600,
                     }}
                   >
-                    {r.score}
+                    {r.unverified ? '—' : r.score}
                   </span>
                 </div>
               </div>
@@ -269,7 +288,7 @@ export function ScannerTab({ inst }: { inst: Instance }) {
                     </div>
                   ))}
                   <div className="row g8" style={{ marginTop: 10, flexWrap: 'wrap' }}>
-                    {r.level !== 'ok' && s.config.aiScanner && (
+                    {r.level !== 'ok' && !r.unverified && s.config.aiScanner && (
                       <button
                         className="btn sm"
                         disabled={aiNotes[r.sha256] === null}
@@ -282,7 +301,7 @@ export function ScannerTab({ inst }: { inst: Instance }) {
                             : t('ИИ-заметка')}
                       </button>
                     )}
-                    {r.level === 'danger' && (
+                    {r.level === 'danger' && !r.unverified && (
                       <button
                         className="btn sm"
                         onClick={() =>
@@ -339,7 +358,7 @@ export function ScannerTab({ inst }: { inst: Instance }) {
           </label>
           <div className="panel" style={{ padding: '6px 18px' }}>
             <div className="hint" style={{ padding: '8px 0' }}>
-              {t('Файлы, заблокированные параноидальным режимом. Они не удаляются и не запускаются с игрой.')}
+              {t('Файлы, перемещённые сканером. Они не запускаются с игрой.')}
             </div>
             {quarantine.map((name) => (
               <div

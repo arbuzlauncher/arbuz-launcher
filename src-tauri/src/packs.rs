@@ -6,7 +6,7 @@
 
 use crate::catalog::curseforge;
 use crate::catalog::PACK_ID;
-use crate::content;
+use crate::content::{self, transaction::{ScratchDir, Transaction}};
 use crate::error::{err, AppError, Res};
 use crate::ftb;
 use crate::http::{download_all, Dl, Progress};
@@ -16,7 +16,7 @@ use crate::state::AppState;
 use crate::store;
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter};
@@ -35,20 +35,22 @@ const MAX_INDEX_JSON: u64 = 32 * 1024 * 1024;
 async fn count_instances() -> usize {
     let mut n = 0usize;
     if let Ok(mut rd) = tokio::fs::read_dir(paths::instances_dir()).await {
-        while let Ok(Some(_)) = rd.next_entry().await {
-            n += 1;
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            if paths::validate_instance_id(&entry.file_name().to_string_lossy()).is_ok() {
+                n += 1;
+            }
         }
     }
     n
 }
 
-/// Создаёт профиль под сборку и готовит стандартные папки.
-async fn create_profile(
+/// Стейджинг в том же каталоге: профиль виден только после сборки и публикации.
+pub(crate) async fn stage_profile(
     name: &str,
     mc: &str,
     loader: Loader,
     loader_version: Option<String>,
-) -> Res<Instance> {
+) -> Res<(Instance, ScratchDir)> {
     let count = count_instances().await;
     let id = Uuid::new_v4().simple().to_string();
     let instance = Instance {
@@ -77,12 +79,17 @@ async fn create_profile(
         pack: None,
         game_dir: None,
     };
-    tokio::fs::create_dir_all(paths::instance_dir(&id)).await?;
-    let game = paths::instance_minecraft_dir(&id);
+    let work = ScratchDir::new(&paths::instances_dir(), "profile")?;
+    let game = work.path().join("minecraft");
     for sub in ["mods", "config", "saves", "resourcepacks", "shaderpacks", "logs"] {
         tokio::fs::create_dir_all(game.join(sub)).await?;
     }
-    store::write_json_atomic(&paths::instance_json(&id), &instance).await?;
+    Ok((instance, work))
+}
+
+pub(crate) async fn publish_profile(instance: Instance, work: ScratchDir) -> Res<Instance> {
+    store::write_json_atomic(&work.path().join("instance.json"), &instance).await?;
+    tokio::fs::rename(work.path(), paths::instance_dir(&instance.id)).await?;
     Ok(instance)
 }
 
@@ -117,42 +124,32 @@ fn extract_dirs(path: &Path, prefixes: &[&str], dest: &Path) -> Res<()> {
     let f = std::fs::File::open(path)?;
     let mut z = zip::ZipArchive::new(f)?;
     let mut total: u64 = 0;
-    for i in 0..z.len() {
-        let e = z.by_index(i)?;
-        let raw = e.name().replace('\\', "/");
-
-        let mut rest: Option<String> = None;
-        for p in prefixes {
-            let pre = format!("{p}/");
-            if let Some(r) = raw.strip_prefix(pre.as_str()) {
-                rest = Some(r.to_string());
-                break;
+    // Общее, затем клиентское: порядок записей ZIP не определяет приоритет.
+    for prefix in prefixes {
+        let prefix = format!("{prefix}/");
+        for i in 0..z.len() {
+            let e = z.by_index(i)?;
+            let raw = e.name().replace('\\', "/");
+            let Some(rest) = raw.strip_prefix(&prefix) else { continue };
+            let Some(rel) = content::safe_rel(rest) else { continue };
+            let out = dest.join(rel);
+            if e.is_dir() {
+                std::fs::create_dir_all(&out)?;
+                continue;
             }
-        }
-        let Some(rest) = rest else {
-            continue;
-        };
-        let Some(rel) = content::safe_rel(&rest) else {
-            continue;
-        };
-        let out = dest.join(rel);
-
-        if e.is_dir() {
-            std::fs::create_dir_all(&out)?;
-            continue;
-        }
-        let declared = e.size();
-        if declared > MAX_UNPACK_FILE || total.saturating_add(declared) > MAX_UNPACK_TOTAL {
-            return err("Содержимое сборки слишком большое");
-        }
-        if let Some(p) = out.parent() {
-            std::fs::create_dir_all(p)?;
-        }
-        let mut w = std::fs::File::create(&out)?;
-        let copied = std::io::copy(&mut e.take(MAX_UNPACK_FILE), &mut w)?;
-        total = total.saturating_add(copied);
-        if total > MAX_UNPACK_TOTAL {
-            return err("Содержимое сборки слишком большое");
+            let declared = e.size();
+            if declared > MAX_UNPACK_FILE || total.saturating_add(declared) > MAX_UNPACK_TOTAL {
+                return err("Содержимое сборки слишком большое");
+            }
+            if let Some(p) = out.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            let mut w = std::fs::File::create(&out)?;
+            let copied = std::io::copy(&mut e.take(MAX_UNPACK_FILE + 1), &mut w)?;
+            total = total.saturating_add(copied);
+            if copied != declared || copied > MAX_UNPACK_FILE || total > MAX_UNPACK_TOTAL {
+                return err("Размер записи не совпадает с индексом архива");
+            }
         }
     }
     Ok(())
@@ -208,45 +205,142 @@ fn loader_from_deps(deps: &Value) -> (Loader, Option<String>) {
     (Loader::Vanilla, None)
 }
 
-/// Для Forge номер версии записывается как `{mc}-{версия}` (ТЗ §11).
-fn forge_version(mc: &str, loader: Loader, v: Option<String>) -> Option<String> {
+/// Forge хранится с MC-префиксом внутри профиля и без него в манифестах.
+pub(crate) fn forge_short<'a>(mc: &str, version: &'a str) -> &'a str {
+    let prefix = format!("{mc}-");
+    let mut short = version.trim();
+    while let Some(rest) = short.strip_prefix(&prefix) {
+        short = rest;
+    }
+    short
+}
+
+pub(crate) fn forge_version(mc: &str, loader: Loader, v: Option<String>) -> Option<String> {
     match (loader, v) {
-        (Loader::Forge, Some(v)) => Some(format!("{mc}-{v}")),
-        (_, v) => v,
+        (Loader::Forge, Some(v)) => {
+            let short = forge_short(mc, &v);
+            (!short.is_empty()).then(|| format!("{mc}-{short}"))
+        }
+        (_, v) => v.filter(|v| !v.trim().is_empty()),
     }
 }
 
-// ---------------------------------------------------------------------------
-// Импорт архива сборки
-// ---------------------------------------------------------------------------
+struct ArchiveIndex {
+    mrpack: bool,
+    data: Value,
+}
 
-/// Определяет тип сборки по содержимому архива и импортирует её.
+impl ArchiveIndex {
+    async fn read(zip: &Path) -> Res<Option<Self>> {
+        let zip = zip.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            if let Some(data) = zip_json(&zip, "modrinth.index.json")? {
+                return Ok(Some(Self { mrpack: true, data }));
+            }
+            Ok(zip_json(&zip, "manifest.json")?.map(|data| Self { mrpack: false, data }))
+        })
+        .await?
+    }
+
+    fn runtime(&self) -> Res<(String, Loader, Option<String>)> {
+        let path = if self.mrpack { "/dependencies/minecraft" } else { "/minecraft/version" };
+        let mc = self.data.pointer(path).and_then(Value::as_str)
+            .map(str::trim).filter(|s| !s.is_empty())
+            .ok_or_else(|| AppError::Msg("В сборке не указана версия Minecraft".into()))?;
+        let (loader, lv) = if self.mrpack {
+            loader_from_deps(self.data.get("dependencies").unwrap_or(&Value::Null))
+        } else {
+            let declared = self.data.pointer("/minecraft/modLoaders").and_then(Value::as_array);
+            let id = declared.and_then(|items| items.iter()
+                .find(|m| m.get("primary").and_then(Value::as_bool) == Some(true))
+                .or_else(|| items.first()))
+                .and_then(|m| m.get("id").and_then(Value::as_str));
+            match id {
+                Some(id) => {
+                    let Some((name, version)) = id.split_once('-') else {
+                        return err("В сборке указан некорректный загрузчик");
+                    };
+                    let loader = match name {
+                        "forge" => Loader::Forge,
+                        "fabric" => Loader::Fabric,
+                        "quilt" => Loader::Quilt,
+                        "neoforge" => Loader::Neoforge,
+                        _ => return err(format!("Неизвестный загрузчик сборки: {name}")),
+                    };
+                    (loader, Some(version.to_string()))
+                }
+                None => (Loader::Vanilla, None),
+            }
+        };
+        let lv = forge_version(mc, loader, lv);
+        Ok((mc.to_string(), loader, lv))
+    }
+
+    async fn stage(&self, app: &AppHandle, state: &AppState, zip: &Path, stage: &Path) -> Res<Vec<String>> {
+        let (dls, paths) = if self.mrpack {
+            index_files(stage, &self.data)?
+        } else {
+            cf_manifest_files(state, &self.data, stage).await?
+        };
+        if !dls.is_empty() {
+            download_all(app, &state.http, PACK_ID, dls, 0.0, 90.0).await?;
+        }
+        let prefixes = if self.mrpack {
+            vec!["overrides".to_string(), "client-overrides".to_string()]
+        } else {
+            let prefix = self.data.get("overrides").and_then(Value::as_str)
+                .unwrap_or("overrides").replace('\\', "/");
+            // Пустой путь здесь означает, что слоя overrides нет.
+            let prefix = prefix.trim_end_matches('/');
+            if prefix.is_empty() { Vec::new() } else { vec![prefix.to_string()] }
+        };
+        let zip = zip.to_path_buf();
+        let stage = stage.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let refs: Vec<_> = prefixes.iter().map(String::as_str).collect();
+            extract_dirs(&zip, &refs, &stage)
+        })
+        .await??;
+        Ok(paths)
+    }
+}
+
+/// Определяет формат архива и публикует только целиком импортированный профиль.
 pub async fn import_pack(app: &AppHandle, state: &AppState, path: &str) -> Res<Instance> {
-    let p = PathBuf::from(path);
-    if !p.is_file() {
+    let zip = PathBuf::from(path);
+    if !zip.is_file() {
         return err("Файл сборки не найден");
     }
-
-    let probe = p.clone();
-    let index = tokio::task::spawn_blocking(move || zip_json(&probe, "modrinth.index.json")).await??;
-    if let Some(index) = index {
-        return import_mrpack(app, state, &p, index).await;
+    if let Some(index) = ArchiveIndex::read(&zip).await? {
+        return install_archive(app, state, &zip, index, None).await;
     }
 
-    let probe2 = p.clone();
-    let manifest = tokio::task::spawn_blocking(move || zip_json(&probe2, "manifest.json")).await??;
-    if let Some(m) = manifest {
-        return import_curseforge(app, state, &p, m).await;
+    let probe = zip.clone();
+    if tokio::task::spawn_blocking(move || zip_has(&probe, "mmc-pack.json")).await?? {
+        return import_multimc(&zip).await;
     }
-
-    // MultiMC / Prism: распаковываем как есть и импортируем папку инстанса.
-    let probe3 = p.clone();
-    let mmc = tokio::task::spawn_blocking(move || zip_has(&probe3, "mmc-pack.json")).await??;
-    if mmc {
-        return import_multimc(&p).await;
-    }
-
     err("Это не сборка Modrinth (.mrpack), CurseForge или MultiMC (.zip)")
+}
+
+async fn install_archive(
+    app: &AppHandle,
+    state: &AppState,
+    zip: &Path,
+    index: ArchiveIndex,
+    mut reference: Option<crate::models::PackRef>,
+) -> Res<Instance> {
+    let name = index.data.get("name").and_then(Value::as_str)
+        .map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Сборка");
+    let (mc, loader, version) = index.runtime()?;
+    let (mut instance, work) = stage_profile(name, &mc, loader, version).await?;
+    let paths = index.stage(app, state, zip, &work.path().join("minecraft")).await?;
+    if let Some(reference) = reference.as_mut() {
+        reference.files = paths;
+    }
+    instance.pack = reference;
+    let instance = publish_profile(instance, work).await?;
+    let _ = app.emit("progress", Progress { id: PACK_ID.into(), pct: 100.0 });
+    Ok(instance)
 }
 
 /// Есть ли в архиве запись с таким именем.
@@ -260,237 +354,119 @@ fn zip_has(path: &Path, name: &str) -> Res<bool> {
 /// MultiMC / Prism: архив распаковывается во временную папку и читается
 /// тем же кодом, что и обычный импорт инстанса из папки.
 async fn import_multimc(zip: &Path) -> Res<Instance> {
-    let tmp = paths::tmp_dir().join(format!("mmc-{}", Uuid::new_v4().simple()));
-    tokio::fs::create_dir_all(&tmp).await?;
-    let z = zip.to_path_buf();
-    let dest = tmp.clone();
-    let unpacked = tokio::task::spawn_blocking(move || extract_all(&z, &dest)).await?;
-    let out = match unpacked {
-        Ok(()) => crate::prism::import(&tmp.to_string_lossy()).await,
-        Err(e) => Err(e),
-    };
-    let _ = tokio::fs::remove_dir_all(&tmp).await;
-    out
-}
-
-/// Импорт Modrinth `.mrpack`.
-async fn import_mrpack(app: &AppHandle, state: &AppState, zip: &Path, index: Value) -> Res<Instance> {
-    let name = index
-        .get("name")
-        .and_then(|x| x.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("Сборка")
-        .to_string();
-    let deps = index.get("dependencies").cloned().unwrap_or(Value::Null);
-    let mc = deps.get("minecraft").and_then(|x| x.as_str()).unwrap_or("").to_string();
-    if mc.is_empty() {
-        return err("В сборке не указана версия Minecraft");
-    }
-    let (loader, lv) = loader_from_deps(&deps);
-    let inst = create_profile(&name, &mc, loader, forge_version(&mc, loader, lv)).await?;
-    let game = paths::instance_minecraft_dir(&inst.id);
-
-    let (dls, _) = index_files(&game, &index)?;
-    if !dls.is_empty() {
-        download_all(app, &state.http, PACK_ID, dls, 0.0, 90.0).await?;
-    }
-
-    let zip2 = zip.to_path_buf();
-    let dest = game.clone();
-    tokio::task::spawn_blocking(move || {
-        extract_dirs(&zip2, &["overrides", "client-overrides"], &dest)
-    })
-    .await??;
-
-    let _ = app.emit("progress", Progress { id: PACK_ID.into(), pct: 100.0 });
-    Ok(inst)
+    let tmp = ScratchDir::new(&paths::tmp_dir(), "mmc")?;
+    let zip = zip.to_path_buf();
+    let dest = tmp.path().to_path_buf();
+    tokio::task::spawn_blocking(move || extract_all(&zip, &dest)).await??;
+    crate::prism::import(&tmp.path().to_string_lossy()).await
 }
 
 /// Файлы из `modrinth.index.json`: что скачать и какие пути они займут.
-fn index_files(game: &Path, index: &Value) -> Res<(Vec<Dl>, Vec<String>)> {    let mut dls: Vec<Dl> = Vec::new();
-    let mut paths: Vec<String> = Vec::new();
-    if let Some(files) = index.get("files").and_then(|x| x.as_array()) {
-        for f in files {
-            if f.pointer("/env/client").and_then(|x| x.as_str()) == Some("unsupported") {
-                continue;
+fn index_files(game: &Path, index: &Value) -> Res<(Vec<Dl>, Vec<String>)> {
+    let files = index.get("files").and_then(Value::as_array)
+        .ok_or_else(|| AppError::Msg("В индексе Modrinth нет списка файлов".into()))?;
+    let mut dls = Vec::new();
+    let mut paths = BTreeSet::new();
+    for file in files {
+        if file.pointer("/env/client").and_then(Value::as_str) == Some("unsupported") {
+            continue;
+        }
+        let rel = file.get("path").and_then(Value::as_str).and_then(content::safe_rel)
+            .ok_or_else(|| AppError::Msg("В индексе Modrinth недопустимый путь файла".into()))?;
+        let url = file.pointer("/downloads/0").and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AppError::Msg(format!("В индексе Modrinth нет адреса для {}", rel.display())))?;
+        let key = content::rel_slash(&rel);
+        if !paths.insert(key.clone()) {
+            return err(format!("Файл {key} дважды указан в индексе сборки"));
+        }
+        let sha1 = file.pointer("/hashes/sha1").and_then(Value::as_str)
+            .filter(|s| !s.is_empty()).map(str::to_string);
+        dls.push(Dl {
+            url: url.to_string(),
+            path: game.join(rel),
+            sha1,
+            sha256: None,
+            size: file.get("fileSize").and_then(Value::as_u64).unwrap_or(0),
+        });
+    }
+    Ok((dls, paths.into_iter().collect()))
+}
+
+fn cf_required_files(manifest: &Value) -> Res<BTreeMap<i64, bool>> {
+    let files = manifest.get("files").and_then(Value::as_array)
+        .ok_or_else(|| AppError::Msg("В манифесте CurseForge нет списка файлов".into()))?;
+    let mut required = BTreeMap::new();
+    for file in files {
+        let needed = file.get("required").and_then(Value::as_bool).unwrap_or(true);
+        match file.get("fileID").and_then(Value::as_i64).filter(|id| *id > 0) {
+            Some(id) => {
+                let need: &mut bool = required.entry(id).or_default();
+                *need |= needed;
             }
-            let Some(rel) = f.get("path").and_then(|x| x.as_str()) else {
-                continue;
-            };
-            let Some(url) = f.pointer("/downloads/0").and_then(|x| x.as_str()) else {
-                continue;
-            };
-            if url.is_empty() {
-                continue;
-            }
-            let sha1 = f
-                .pointer("/hashes/sha1")
-                .and_then(|x| x.as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let size = f.get("fileSize").and_then(|x| x.as_u64()).unwrap_or(0);
-            dls.push(Dl {
-                url: url.to_string(),
-                path: content::safe_join(game, rel)?,
-                sha1,
-                sha256: None,
-                size,
-            });
-            paths.push(rel.to_string());
+            None if needed => return err("Не указан ID обязательного файла CurseForge"),
+            None => {}
         }
     }
-    Ok((dls, paths))
+    Ok(required)
 }
 
-/// Только пути файлов из `modrinth.index.json`.
-fn index_paths(index: &Value) -> Vec<String> {
-    index
-        .get("files")
-        .and_then(|x| x.as_array())
-        .map(|fs| {
-            fs.iter()
-                .filter(|f| f.pointer("/env/client").and_then(|x| x.as_str()) != Some("unsupported"))
-                .filter_map(|f| f.get("path").and_then(|x| x.as_str()).map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Файлы сборки CurseForge по `manifest.json`: что скачать и куда положить.
+/// Собирает точный список до загрузки файлов. Отсутствие обязательного ID
+/// в неполном ответе CurseForge не означает успешную установку.
 async fn cf_manifest_files(
     state: &AppState,
     manifest: &Value,
     game: &Path,
 ) -> Res<(Vec<Dl>, Vec<String>)> {
-    let mut ids: Vec<i64> = Vec::new();
-    if let Some(files) = manifest.get("files").and_then(|x| x.as_array()) {
-        for f in files {
-            if let Some(id) = f.get("fileID").and_then(|x| x.as_i64()) {
-                ids.push(id);
-            }
-        }
-    }
-    if ids.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
-    }
-
+    let required = cf_required_files(manifest)?;
+    let ids: Vec<_> = required.keys().copied().collect();
     let (api, key) = curseforge::endpoint(state).await;
-    let mut dls: Vec<Dl> = Vec::new();
-    let mut paths: Vec<String> = Vec::new();
-    // CurseForge принимает не больше 50 id за раз, а в сборках бывает и 300 модов.
+    let mut dls = Vec::new();
+    let mut paths = BTreeSet::new();
+    let mut resolved = BTreeSet::new();
     for chunk in ids.chunks(50) {
-        let v: Value = curseforge::post(state, &format!("{api}/mods/files"), &key)
+        let result: Value = curseforge::post(state, &format!("{api}/mods/files"), &key)
             .json(&serde_json::json!({ "fileIds": chunk }))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-
-        if let Some(arr) = v.get("data").and_then(|x| x.as_array()) {
-            for f in arr {
-                let fid = f.get("id").and_then(|x| x.as_i64()).unwrap_or(0);
-                let fname = f.get("fileName").and_then(|x| x.as_str()).unwrap_or("");
-                if fname.is_empty() {
-                    continue;
-                }
-                let url = match f.get("downloadUrl").and_then(|x| x.as_str()) {
-                    Some(u) if !u.is_empty() && (key.is_some() || curseforge::is_cdn_url(u)) => {
-                        u.to_string()
-                    }
-                    _ => curseforge::forgecdn_url(fid, fname),
-                };
-                let sha1 = f
-                    .get("hashes")
-                    .and_then(|x| x.as_array())
-                    .and_then(|a| {
-                        a.iter()
-                            .find(|h| h.get("algo").and_then(|x| x.as_u64()) == Some(1))
-                    })
-                    .and_then(|h| h.get("value").and_then(|x| x.as_str()))
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                let size = f.get("fileLength").and_then(|x| x.as_u64()).unwrap_or(0);
-                let rel = format!("mods/{fname}");
-                dls.push(Dl {
-                    url,
-                    path: content::safe_join(game, &rel)?,
-                    sha1,
-                    sha256: None,
-                    size,
-                });
-                paths.push(rel);
+            .send().await?.error_for_status()?.json().await?;
+        let Some(files) = result.get("data").and_then(Value::as_array) else { continue };
+        for file in files {
+            let Some(id) = file.get("id").and_then(Value::as_i64).filter(|id| chunk.contains(id)) else { continue };
+            let Some(name) = file.get("fileName").and_then(Value::as_str)
+                .filter(|s| !s.contains(['/', '\\']) && !content::bad_component(s)) else { continue };
+            if !resolved.insert(id) {
+                continue;
             }
+            let rel = format!("mods/{name}");
+            if !paths.insert(rel.clone()) {
+                return err(format!("Несколько файлов CurseForge претендуют на {rel}"));
+            }
+            let url = match file.get("downloadUrl").and_then(Value::as_str) {
+                Some(u) if !u.is_empty() && (key.is_some() || curseforge::is_cdn_url(u)) => u.to_string(),
+                _ => curseforge::forgecdn_url(id, name),
+            };
+            let sha1 = file.get("hashes").and_then(Value::as_array)
+                .and_then(|items| items.iter().find(|h| h.get("algo").and_then(Value::as_u64) == Some(1)))
+                .and_then(|h| h.get("value").and_then(Value::as_str))
+                .filter(|s| !s.is_empty()).map(str::to_string);
+            dls.push(Dl {
+                url,
+                path: content::safe_join(game, &rel)?,
+                sha1,
+                sha256: None,
+                size: file.get("fileLength").and_then(Value::as_u64).unwrap_or(0),
+            });
         }
     }
-    Ok((dls, paths))
+    validate_cf_files(&required, &resolved)?;
+    Ok((dls, paths.into_iter().collect()))
 }
 
-/// Импорт CurseForge `.zip` по `manifest.json`.
-async fn import_curseforge(
-    app: &AppHandle,
-    state: &AppState,
-    zip: &Path,
-    manifest: Value,
-) -> Res<Instance> {
-    let name = manifest
-        .get("name")
-        .and_then(|x| x.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("Сборка")
-        .to_string();
-    let mc = manifest
-        .pointer("/minecraft/version")
-        .and_then(|x| x.as_str())
-        .unwrap_or("")
-        .to_string();
-    if mc.is_empty() {
-        return err("В сборке не указана версия Minecraft");
+fn validate_cf_files(required: &BTreeMap<i64, bool>, resolved: &BTreeSet<i64>) -> Res<()> {
+    let missing: Vec<_> = required.iter().filter(|(id, needed)| **needed && !resolved.contains(id))
+        .map(|(id, _)| id.to_string()).collect();
+    if missing.is_empty() { Ok(()) } else {
+        err(format!("CurseForge не отдал обязательные файлы: {}", missing.join(", ")))
     }
-
-    // `id` загрузчика вида "forge-47.2.0": префикс до первого дефиса.
-    let mut loader = Loader::Vanilla;
-    let mut lv: Option<String> = None;
-    if let Some(mls) = manifest.pointer("/minecraft/modLoaders").and_then(|x| x.as_array()) {
-        let pick = mls
-            .iter()
-            .find(|m| m.get("primary").and_then(|x| x.as_bool()).unwrap_or(false))
-            .or_else(|| mls.first());
-        if let Some(m) = pick {
-            if let Some(id) = m.get("id").and_then(|x| x.as_str()) {
-                let (pre, ver) = id.split_once('-').unwrap_or((id, ""));
-                loader = match pre {
-                    "forge" => Loader::Forge,
-                    "fabric" => Loader::Fabric,
-                    "quilt" => Loader::Quilt,
-                    "neoforge" => Loader::Neoforge,
-                    _ => Loader::Vanilla,
-                };
-                lv = if ver.is_empty() { None } else { Some(ver.to_string()) };
-            }
-        }
-    }
-
-    let inst = create_profile(&name, &mc, loader, forge_version(&mc, loader, lv)).await?;
-    let game = paths::instance_minecraft_dir(&inst.id);
-
-    let (dls, _) = cf_manifest_files(state, &manifest, &game).await?;
-    if !dls.is_empty() {
-        download_all(app, &state.http, PACK_ID, dls, 0.0, 90.0).await?;
-    }
-
-    let prefix = manifest
-        .get("overrides")
-        .and_then(|x| x.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("overrides")
-        .to_string();
-    let zip2 = zip.to_path_buf();
-    let dest = game.clone();
-    tokio::task::spawn_blocking(move || extract_dirs(&zip2, &[prefix.as_str()], &dest)).await??;
-
-    let _ = app.emit("progress", Progress { id: PACK_ID.into(), pct: 100.0 });
-    Ok(inst)
 }
 
 /// Версия сборки, доступная к установке (ТЗ §11).
@@ -763,9 +739,8 @@ async fn curseforge_pack(
 }
 
 /// Скачивает файл сборки во временную папку.
-async fn save_pack_file(app: &AppHandle, state: &AppState, f: &PackFile) -> Res<PathBuf> {
-    let tmp = paths::tmp_dir();
-    tokio::fs::create_dir_all(&tmp).await?;
+async fn save_pack_file(app: &AppHandle, state: &AppState, f: &PackFile) -> Res<(PathBuf, ScratchDir)> {
+    let work = ScratchDir::new(&paths::tmp_dir(), "download")?;
     // Имя файла приходит из ответа каталога — берём только basename.
     let fname = Path::new(&f.filename)
         .file_name()
@@ -774,7 +749,7 @@ async fn save_pack_file(app: &AppHandle, state: &AppState, f: &PackFile) -> Res<
     if fname.is_empty() || content::bad_component(fname) {
         return err("Недопустимое имя файла сборки");
     }
-    let file = tmp.join(fname);
+    let file = work.path().join(fname);
     download_all(
         app,
         &state.http,
@@ -790,7 +765,7 @@ async fn save_pack_file(app: &AppHandle, state: &AppState, f: &PackFile) -> Res<
         100.0,
     )
     .await?;
-    Ok(file)
+    Ok((file, work))
 }
 
 /// Скачивает выбранную (или последнюю) версию сборки и импортирует её.
@@ -811,45 +786,17 @@ pub async fn install_modpack(
         _ => return err("Неизвестный источник"),
     };
 
-    let file = save_pack_file(app, state, &f).await?;
-    // Список файлов версии — чтобы при обновлении убрать то, чего в сборке больше нет.
-    let mr_files = if f.filename.ends_with(".mrpack") {
-        zip_json(&file, "modrinth.index.json")
-            .ok()
-            .flatten()
-            .map(|index| index_paths(&index))
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let manifest = if f.filename.ends_with(".mrpack") {
-        None
-    } else {
-        zip_json(&file, "manifest.json").ok().flatten()
-    };
-
-    let result = import_pack(app, state, &file.to_string_lossy()).await;
-    let _ = tokio::fs::remove_file(&file).await;
-    let mut inst = result?;
-    let files = match manifest {
-        Some(m) => {
-            let game = paths::instance_minecraft_dir(&inst.id);
-            cf_manifest_files(state, &m, &game)
-                .await
-                .map(|(_, p)| p)
-                .unwrap_or_default()
-        }
-        None => mr_files,
-    };
-    inst.pack = Some(crate::models::PackRef {
+    let (file, _work) = save_pack_file(app, state, &f).await?;
+    let index = ArchiveIndex::read(&file).await?
+        .ok_or_else(|| AppError::Msg("В архиве отсутствует манифест сборки".into()))?;
+    let reference = crate::models::PackRef {
         source: source.to_string(),
         project_id: project_id.to_string(),
         version_id: f.version_id,
         version_name: f.version_name,
-        files,
-    });
-    store::write_instance(&inst).await?;
-    Ok(inst)
+        files: Vec::new(),
+    };
+    install_archive(app, state, &file, index, Some(reference)).await
 }
 
 /// Установка сборки FTB: API отдаёт не архив, а список файлов версии.
@@ -882,7 +829,7 @@ async fn install_ftb(
     } else {
         pack_name
     };
-    let inst = create_profile(
+    let (mut inst, work) = stage_profile(
         profile_name,
         &version.mc_version,
         version.loader,
@@ -890,13 +837,12 @@ async fn install_ftb(
     )
     .await?;
     let detail = ftb::version_json(state, project_id, &version.id).await?;
-    let game = paths::instance_minecraft_dir(&inst.id);
+    let game = work.path().join("minecraft");
     let (dls, files) = ftb_downloads(&detail, &game)?;
     if !dls.is_empty() {
         download_all(app, &state.http, PACK_ID, dls, 0.0, 90.0).await?;
     }
 
-    let mut inst = inst;
     if let Some(java) = version.java_major {
         inst.java_major = java;
     }
@@ -907,7 +853,7 @@ async fn install_ftb(
         version_name: version.name,
         files,
     });
-    store::write_instance(&inst).await?;
+    let inst = publish_profile(inst, work).await?;
     let _ = app.emit(
         "progress",
         Progress {
@@ -1222,6 +1168,10 @@ pub async fn apply_update(
     id: &str,
     version_id: &str,
 ) -> Res<Instance> {
+    let operation = state.lock_profile_operation(id).await;
+    if state.running.lock().await.contains_key(id) {
+        return err("Завершите игру перед обновлением сборки");
+    }
     let mut inst = store::read_instance(id).await?;
     let Some(pack) = inst.pack.clone() else {
         return err("Профиль создан не из сборки — обновлять нечего");
@@ -1229,114 +1179,79 @@ pub async fn apply_update(
     if pack.project_id.is_empty() {
         return err("У сборки не записан проект каталога — обновите её вручную");
     }
-    if pack.source == "ftb" {
-        let list = ftb::versions(state, &pack.project_id).await?;
-        let Some(v) = list.iter().find(|v| v.id == version_id) else {
-            return err("Версия сборки FTB не найдена");
-        };
-        let detail = ftb::version_json(state, &pack.project_id, version_id).await?;
-        let game = paths::instance_minecraft_dir(id);
-        let (dls, paths) = ftb_downloads(&detail, &game)?;
-        if !dls.is_empty() {
-            download_all(app, &state.http, PACK_ID, dls, 0.0, 90.0).await?;
-        }
-        for old in &pack.files {
-            if paths.iter().any(|p| p == old) {
-                continue;
-            }
-            if let Ok(p) = content::safe_join(&game, old) {
-                let _ = tokio::fs::remove_file(&p).await;
-            }
-        }
-        inst.mc_version = v.mc_version.clone();
-        inst.loader = v.loader;
-        inst.loader_version = forge_version(
-            &v.mc_version,
-            v.loader,
-            v.loader_version.clone(),
-        );
-        if let Some(java) = v.java_major {
-            inst.java_major = java;
-        }
-        inst.pack = Some(crate::models::PackRef {
-            source: "ftb".into(),
-            project_id: pack.project_id.clone(),
-            version_id: version_id.to_string(),
-            version_name: v.name.clone(),
-            files: paths,
-        });
-        store::write_instance(&inst).await?;
-        let _ = app.emit(
-            "progress",
-            Progress {
-                id: PACK_ID.into(),
-                pct: 100.0,
-            },
-        );
-        return Ok(inst);
-    }
-    let f = match pack.source.as_str() {
-        "modrinth" => modrinth_pack(state, &pack.project_id, Some(version_id)).await?,
-        "curseforge" => curseforge_pack(state, &pack.project_id, Some(version_id)).await?,
-        _ => return err("Неизвестный источник сборки"),
-    };
-    let file = save_pack_file(app, state, &f).await?;
+
     let game = paths::instance_minecraft_dir(id);
-
-    // Что скачать из новой версии: mrpack и CurseForge-архив устроены по-разному.
-    let prepared: Res<(Vec<Dl>, Vec<String>)> = async {
-        if f.filename.ends_with(".mrpack") {
-            let index = zip_json(&file, "modrinth.index.json")?
-                .ok_or_else(|| AppError::Msg("В сборке нет modrinth.index.json".into()))?;
-            index_files(&game, &index)
+    let tx = Transaction::new(&game)?;
+    let (files, mc, loader, loader_version, java, version_id, version_name) =
+        if pack.source == "ftb" {
+            let list = ftb::versions(state, &pack.project_id).await?;
+            let Some(version) = list.into_iter().find(|v| v.id == version_id) else {
+                return err("Версия сборки FTB не найдена");
+            };
+            let detail = ftb::version_json(state, &pack.project_id, version_id).await?;
+            let (dls, files) = ftb_downloads(&detail, tx.stage())?;
+            if !dls.is_empty() {
+                download_all(app, &state.http, PACK_ID, dls, 0.0, 90.0).await?;
+            }
+            let lv = forge_version(&version.mc_version, version.loader, version.loader_version);
+            (files, version.mc_version, version.loader, lv, version.java_major, version.id, version.name)
         } else {
-            let manifest = zip_json(&file, "manifest.json")?
-                .ok_or_else(|| AppError::Msg("В сборке нет manifest.json".into()))?;
-            cf_manifest_files(state, &manifest, &game).await
+            let f = match pack.source.as_str() {
+                "modrinth" => modrinth_pack(state, &pack.project_id, Some(version_id)).await?,
+                "curseforge" => curseforge_pack(state, &pack.project_id, Some(version_id)).await?,
+                _ => return err("Неизвестный источник сборки"),
+            };
+            let (zip, _download) = save_pack_file(app, state, &f).await?;
+            let index = ArchiveIndex::read(&zip).await?
+                .ok_or_else(|| AppError::Msg("Манифест новой версии сборки не найден".into()))?;
+            let (mc, loader, lv) = index.runtime()?;
+            let files = index.stage(app, state, &zip, tx.stage()).await?;
+            (files, mc, loader, lv, None, f.version_id, f.version_name)
+        };
+
+    let mut removed = BTreeSet::new();
+    let incoming: BTreeSet<_> = files.iter().cloned().collect();
+    for key in &pack.files {
+        let key = content::rel_slash(&content::safe_rel(key)
+            .ok_or_else(|| AppError::Msg("Недопустимый путь в установленной сборке".into()))?);
+        if !incoming.contains(&key) {
+            removed.insert(key.clone());
+            removed.insert(format!("{key}.disabled"));
         }
     }
-    .await;
-
-    let (dls, paths) = match prepared {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = tokio::fs::remove_file(&file).await;
-            return Err(e);
-        }
-    };
-    if !dls.is_empty() {
-        download_all(app, &state.http, PACK_ID, dls, 0.0, 90.0).await?;
-    }
-
-    let zip2 = file.clone();
-    let dest = game.clone();
-    let unpacked = tokio::task::spawn_blocking(move || {
-        extract_dirs(&zip2, &["overrides", "client-overrides"], &dest)
-    })
-    .await?;
-    let _ = tokio::fs::remove_file(&file).await;
-    unpacked?;
-
-    // Файлы, которые ставила прошлая версия и которых нет в новой, убираем.
-    for old in &pack.files {
-        if paths.iter().any(|p| p == old) {
-            continue;
-        }
-        if let Ok(p) = content::safe_join(&game, old) {
-            let _ = tokio::fs::remove_file(&p).await;
+    // Preserve a user's disabled choice when the archive retains the same entry.
+    for key in &files {
+        let disabled = format!("{key}.disabled");
+        let live = content::safe_join(&game, &disabled)?;
+        if live.is_file() && !content::safe_join(&game, key)?.is_file() {
+            let source = content::safe_join(tx.stage(), key)?;
+            tokio::fs::rename(source, content::safe_join(tx.stage(), &disabled)?).await?;
         }
     }
 
+    if let Some(java) = java {
+        inst.java_major = java;
+    } else if inst.mc_version != mc && inst.java_path.is_none() {
+        inst.java_major = default_java(&mc);
+    }
+    inst.mc_version = mc;
+    inst.loader = loader;
+    inst.loader_version = loader_version;
     inst.pack = Some(crate::models::PackRef {
         source: pack.source,
         project_id: pack.project_id,
-        version_id: f.version_id,
-        version_name: f.version_name,
-        files: paths,
+        version_id,
+        version_name,
+        files,
     });
-    store::write_instance(&inst).await?;
+    let meta = paths::instance_json(id);
+    let instance = tokio::task::spawn_blocking(move || {
+        let _operation = operation;
+        tx.commit(removed, &meta, &inst)?;
+        Ok::<_, AppError>(inst)
+    }).await??;
     let _ = app.emit("progress", Progress { id: PACK_ID.into(), pct: 100.0 });
-    Ok(inst)
+    Ok(instance)
 }
 
 #[cfg(test)]
@@ -1402,6 +1317,51 @@ mod tests {
         assert_eq!(files, vec!["config/a.toml".to_string(), "mods/c.jar".to_string()]);
         assert_eq!(dls.len(), 2);
         assert_eq!(dls[0].path, Path::new("game/config/a.toml"));
+    }
+
+    #[test]
+    fn curseforge_bulk_requires_reference_set() {
+        let manifest = serde_json::json!({"files":[
+            {"fileID":11,"required":true},
+            {"fileID":12,"required":false},
+            {"fileID":13}
+        ]});
+        let files = cf_required_files(&manifest).unwrap();
+        assert!(validate_cf_files(&files, &BTreeSet::from([11, 12])).unwrap_err().to_string().contains("13"));
+        assert!(validate_cf_files(&files, &BTreeSet::from([11, 13])).is_ok());
+    }
+
+    #[test]
+    fn client_override_wins_even_if_first_in_zip() {
+        use std::io::Write;
+        let temp = ScratchDir::new(&std::env::temp_dir(), "override-test").unwrap();
+        let zip = temp.path().join("test.zip");
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(&zip).unwrap());
+        for (path, contents) in [
+            ("client-overrides/config/sample.txt", b"client".as_slice()),
+            ("overrides/config/sample.txt", b"global".as_slice()),
+            ("custom/config/other.txt", b"custom".as_slice()),
+        ] {
+            writer.start_file(path, zip::write::SimpleFileOptions::default()).unwrap();
+            writer.write_all(contents).unwrap();
+        }
+        writer.finish().unwrap();
+        let profile = temp.path().join("game");
+        extract_dirs(&zip, &["overrides", "client-overrides"], &profile).unwrap();
+        assert_eq!(std::fs::read(profile.join("config/sample.txt")).unwrap(), b"client");
+        extract_dirs(&zip, &["custom"], &profile).unwrap();
+        assert_eq!(std::fs::read(profile.join("config/other.txt")).unwrap(), b"custom");
+    }
+
+    #[test]
+    fn forge_pack_export_id_is_short_and_normalization_is_idempotent() {
+        assert_eq!(forge_short("1.20.1", "1.20.1-47.2.0"), "47.2.0");
+        assert_eq!(forge_version("1.20.1", Loader::Forge, Some("1.20.1-1.20.1-47.2.0".into())),
+            Some("1.20.1-47.2.0".into()));
+        let index = ArchiveIndex { mrpack: false, data: serde_json::json!({
+            "minecraft":{"version":"1.20.1","modLoaders":[{"id":"forge-47.2.0","primary":true}]}
+        })};
+        assert_eq!(index.runtime().unwrap(), ("1.20.1".into(), Loader::Forge, Some("1.20.1-47.2.0".into())));
     }
 
     #[test]

@@ -183,7 +183,7 @@ special fields:
 | `cancel: true` | hooks documented as cancellable | cancel the action |
 | `message` | together with `cancel` | error text shown to the user |
 | `config` | `config.before_save` | replace the saved config |
-| `instance` | `instance.update.before` | replace the profile |
+| `instance` | `instance.update.before` | modify editable profile settings; identity and runtime metadata are retained |
 | `token` | `auth.token` | token used to launch the game |
 | `url` | `auth.skin` | skin URL |
 | `note` | `ai.dependencies.plan` | note appended to the dependency plan |
@@ -632,7 +632,7 @@ cancellable hook to stop the action.
 | `auth.token` | launch token requested | `accountId`, `provider`, `name` |
 | `auth.skin.before/after` | skin requested | `id`, `skin` |
 | `auth.microsoft.begin` | Microsoft device flow started | — |
-| `auth.microsoft.begin.after` | device code received | `code` |
+| `auth.microsoft.begin.after` | device code received | `code` (browser display and timing fields only) |
 | `auth.microsoft.poll` | device flow polling | `interval` |
 | `auth.microsoft.cancel` | device flow cancelled | — |
 
@@ -737,8 +737,9 @@ pnpm installer
 ```
 
 `fetch-python.ps1` downloads embeddable Python and places `python3.dll`,
-`python312.dll` and `python312.zip` into `src-tauri/python-runtime`. The installer
-copies them next to `arbuz-launcher.exe`, and the launcher sets `PYTHONHOME`.
+the rest of the embeddable runtime into `src-tauri/python-runtime/windows`.
+The packages keep the bootstrap DLLs and complete runtime next to the executable,
+and the launcher locates its own Python standard library.
 
 On Linux and macOS the system Python is used (development headers are required
 to compile).

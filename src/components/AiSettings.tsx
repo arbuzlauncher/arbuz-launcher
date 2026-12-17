@@ -112,8 +112,12 @@ export function AiSettings() {
     });
     if (changed) setAiKey('');
     setAiModelText('');
-    await flushConfig();
-    await loadAiModels();
+    try {
+      await flushConfig();
+      await loadAiModels();
+    } catch (e) {
+      useStore.getState().toastMsg(String(e));
+    }
   };
 
   const reloadModels = async () => {
@@ -126,6 +130,8 @@ export function AiSettings() {
           ? t('Доступно моделей: {n}', { n: list.length })
           : t('Список моделей недоступен — можно ввести вручную'),
       );
+    } catch (e) {
+      useStore.getState().toastMsg(String(e));
     } finally {
       setAiBusy(false);
     }
@@ -148,7 +154,7 @@ export function AiSettings() {
     <>
       <div className="sw">
         <span>{t('ИИ-ассистент сборок')}</span>
-        <Toggle on={c.aiBuilder} onClick={() => set({ aiBuilder: !c.aiBuilder })} />
+        <Toggle label={t('ИИ-ассистент сборок')} on={c.aiBuilder} onClick={() => set({ aiBuilder: !c.aiBuilder })} />
       </div>
       <div className="hint" style={{ paddingBottom: 12 }}>
         {t('Кнопка «ИИ-сборка» в «Установках»: ассистент подбирает моды, ресурс-паки и шейдеры по описанию и сам скачивает их в новый профиль.')}

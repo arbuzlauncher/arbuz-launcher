@@ -116,7 +116,7 @@ export function BottomBar() {
           type="button"
           className="btn"
           title={t('Контент')}
-          onClick={() => s.set({ view: 'p', sel: inst.id, tab: 'mods', menu: false })}
+          onClick={() => s.set({ view: 'p', sel: inst.id, tab: 'mods', sec: 'c', menu: false })}
         >
           {monet ? <MaterialIcon name="extension" size={22} /> : <Icon name="modpacks" size={18} />}
         </button>

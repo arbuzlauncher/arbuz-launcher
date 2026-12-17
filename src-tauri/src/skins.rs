@@ -343,6 +343,7 @@ mod tests {
             kind,
             name: name.to_string(),
             note: String::new(),
+            plugin_provider: None,
         }
     }
 

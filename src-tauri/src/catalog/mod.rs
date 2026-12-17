@@ -2,10 +2,12 @@
 
 pub mod curseforge;
 pub mod modrinth;
+mod install;
+pub(crate) use install::{install_all, Request as InstallRequest};
 
-use crate::content::{self, ContentMeta};
+use crate::content;
 use crate::error::{err, Res};
-use crate::models::{Instance, Loader};
+use crate::models::Loader;
 use crate::state::AppState;
 use crate::store;
 use serde::{Deserialize, Serialize};
@@ -309,7 +311,7 @@ pub async fn fill_icons(c: &reqwest::Client, items: &mut [content::ContentItem])
     }
 }
 
-/// Установка элемента каталога в профиль.
+/// Установка элемента каталога (включая его обязательные зависимости).
 pub async fn install(
     app: &AppHandle,
     state: &AppState,
@@ -319,55 +321,11 @@ pub async fn install(
     kind: &str,
     world: Option<String>,
 ) -> Res<()> {
-    let inst: Instance = store::read_instance(instance_id).await?;
-
-    let hook = crate::plugins::call_hook(
-        "mod.download.before",
-        &serde_json::json!({
-            "instanceId": instance_id,
-            "source": source,
-            "projectId": project_id,
-            "kind": kind,
-        }),
-    );
-    if hook
-        .iter()
-        .any(|r| r.result.get("cancel").and_then(|v| v.as_bool()).unwrap_or(false))
-    {
-        return err("Загрузка отменена плагином");
-    }
-
-    // Мод без загрузчика не заработает: в ванильном профиле его некуда ставить.
-    if kind == "mod" && loader_slug(inst.loader).is_none() {
-        return err(
-            "В ванильном профиле нет загрузчика модов. Создайте профиль с Fabric, Forge, Quilt или NeoForge",
-        );
-    }
-
-    let dir = dest_dir(kind, world.as_deref())?;
-    let mut meta: ContentMeta = content::load_meta(instance_id).await;
-
-    match source {
-        "modrinth" => modrinth::install(app, state, &inst, project_id, kind, &dir, &mut meta).await?,
-        "curseforge" => curseforge::install(app, state, &inst, project_id, kind, &dir, &mut meta).await?,
-        _ => return err("Неизвестный источник"),
-    }
-
-    // Автоматическая проверка Fractureiser сразу после скачивания.
-    if kind == "mod" && state.config.lock().await.fractureiser_guard {
-        crate::scanner::fractureiser::guard_profile(instance_id).await?;
-    }
-    let _ = crate::plugins::call_hook(
-        "mod.download.after",
-        &serde_json::json!({
-            "instanceId": instance_id,
-            "source": source,
-            "projectId": project_id,
-            "kind": kind,
-        }),
-    );
-
-    content::save_meta(instance_id, &meta).await
+    install_all(app, state, instance_id, vec![InstallRequest {
+        source: source.into(), project: project_id.into(),
+        kind: kind.into(), world, version: None, enabled: None,
+    }]).await?;
+    Ok(())
 }
 
 /// Обновления для файлов, установленных через Modrinth.
@@ -385,81 +343,32 @@ pub async fn check_updates(state: &AppState, id: &str) -> Res<Vec<UpdateInfo>> {
         .collect())
 }
 
-/// Скачивает найденные обновления, удаляет старые файлы, правит content.json.
-/// `only` — какие файлы обновлять; пустой список значит «все найденные».
+/// Обновляет выбранные версии и их зависимости одним планом, сохраняя
+/// физическое состояние .disabled и изоляцию каждого элемента.
 pub async fn apply_updates(
     app: &AppHandle,
     state: &AppState,
     id: &str,
     only: Vec<String>,
 ) -> Res<u32> {
-    let inst: Instance = store::read_instance(id).await?;
-    let mut meta = content::load_meta(id).await;
+    let operation = state.lock_profile_operation(id).await;
+    if state.running.lock().await.contains_key(id) {
+        return err("Завершите игру перед обновлением контента");
+    }
+    let inst = store::read_instance(id).await?;
+    let meta: content::ContentMeta = store::read_json(&crate::paths::instance_content_json(id)).await?;
     let found = modrinth::resolve_updates(state, &inst, &meta).await?;
-    if found.is_empty() {
-        return Ok(0);
-    }
-
-    let game = crate::paths::instance_minecraft_dir(id);
-    let mut n = 0u32;
+    let mut requests = Vec::new();
     for (file, new) in found {
-        if !only.is_empty() && !only.iter().any(|f| *f == file) {
+        if !only.is_empty() && !only.contains(&file) {
             continue;
         }
-        let Some(entry) = meta.files.get(&file).cloned() else {
-            continue;
-        };
-        // Имя файла могло измениться вместе с версией — кладём рядом со старым.
-        let dir = match file.rsplit_once('/') {
-            Some((d, _)) => d.to_string(),
-            None => String::new(),
-        };
-        let rel = if dir.is_empty() {
-            new.filename.clone()
-        } else {
-            format!("{dir}/{}", new.filename)
-        };
-        let path = content::safe_join(&game, &rel)?;
-        let dl = crate::http::Dl {
-            url: new.url.clone(),
-            path,
-            sha1: if new.sha1.is_empty() {
-                None
-            } else {
-                Some(new.sha1.clone())
-            },
-            sha256: None,
-            size: new.size,
-        };
-        crate::http::download_all(
-            app,
-            &state.http,
-            &content_progress_id(id),
-            vec![dl],
-            0.0,
-            100.0,
-        )
-        .await?;
-
-        // Старый файл убираем, если имя изменилось.
-        if rel != file {
-            if let Ok(old) = content::safe_join(&game, &file) {
-                let _ = tokio::fs::remove_file(&old).await;
-            }
-            meta.files.remove(&file);
-        }
-        meta.files.insert(
-            rel,
-            content::Entry {
-                source: entry.source,
-                project_id: entry.project_id,
-                version_id: new.version_id,
-                sha1: new.sha1,
-            },
-        );
-        n += 1;
+        let Some(entry) = meta.files.get(&file) else { continue };
+        let (kind, world) = install::update_target(&file)?;
+        requests.push(InstallRequest {
+            source: entry.source.clone(), project: entry.project_id.clone(),
+            kind, world, version: Some(new.version_id), enabled: None,
+        });
     }
-
-    content::save_meta(id, &meta).await?;
-    Ok(n)
+    install::install_locked(app, state, &inst, requests, operation).await
 }

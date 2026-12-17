@@ -40,13 +40,17 @@ No telemetry, no account required for offline play, and no forced mod updates.
 
 Releases: https://github.com/arbuzlauncher/arbuz-launcher/releases
 
-- **Windows** — `Arbuz-Launcher-<version>-windows-x64-setup.exe` (installer) or
-  `...-windows-x64-portable.exe` (single file). The per-user installer defaults to
-  `%USERPROFILE%\arbuz-launcher`; all-users installation requests elevation only
-  when needed.
+- **Windows** — `Arbuz-Launcher-<version>-windows-x64-setup-v2.exe` or
+  `...-windows-x64-portable.zip`. For portable use, extract the **whole** archive
+  to a folder, then run `arbuz-launcher.exe` next to its DLLs and Python runtime.
+  The per-user installer defaults to `%USERPROFILE%\arbuz-launcher`. An all-users
+  setup needs administrator approval; its updater links to the manual installer
+  rather than silently switching modes. Uninstall preserves launcher data.
 - **macOS** — `...-macos-universal.dmg`, works on Apple Silicon and Intel.
 - **Linux** — `...-linux-x86_64.AppImage`, `...-linux-amd64.deb`,
-  `...-linux-x86_64.rpm` or `...-linux-x86_64.tar.xz` (binary + `.desktop` file).
+  `...-linux-x86_64.rpm` or `...-linux-x86_64.tar.xz` (extract the whole runtime).
+  The binaries target Ubuntu 22.04-compatible systems. The release packages
+  include the Python runtime; distribution WebKit/GTK requirements still apply.
 
 Launcher data (profiles, plugins, themes, configs) is stored in the platform data
 directory by default. The portable build keeps everything next to the executable.
@@ -107,11 +111,22 @@ pnpm tauri build --no-bundle
 pnpm installer
 ```
 
-The script downloads embeddable Python and places `python3.dll`, `python312.dll`
-and `python312.zip` into `src-tauri/python-runtime`. The installer copies them
-next to `arbuz-launcher.exe`; the launcher sets `PYTHONHOME` automatically.
-On Linux and macOS the system Python is used (development headers are required
-to compile).
+The Windows script checks the pinned CPython download and stages the full
+embeddable runtime (including standard extensions such as SSL and sockets).
+The executable must remain next to its bootstrap DLLs and `python-runtime/`.
+Local Linux/macOS **development** uses system Python and its development
+headers. Release CI stages the runtime used for linking and packages its
+standard library and native modules.
+
+### Test a release without publishing
+
+Run the **Build** workflow manually, leave **publish** unchecked, and optionally
+set a version (for example `1.0.11-dev.rc1`). The output ZIPs are in **Actions →
+Artifacts**, not GitHub Releases. CI uses the same version for filenames and
+binaries, runs an import smoke test from the packaged binaries, and does not
+write tags in this mode. PRs also build without publishing. For publishing
+manually, select **publish** from main/master only; prereleases are marked as
+such and tags are written after packaging succeeds.
 
 ## Documentation
 

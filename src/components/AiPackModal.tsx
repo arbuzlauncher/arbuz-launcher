@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { api, type Loader, type PackPlan, type PlanItem } from '../lib/api';
 import { useT } from '../lib/i18n';
 import { LOADER_LABEL } from '../lib/labels';
-import { applyInstance, useStore } from '../store';
+import { applyInstance, mergePendingInstanceEdits, useStore } from '../store';
 
 const LOADERS: Loader[] = ['fabric', 'neoforge', 'forge', 'quilt'];
 
@@ -150,7 +150,7 @@ export function AiPackModal({ open, onClose }: { open: boolean; onClose: () => v
 
       const fresh = await api.listInstances().catch(() => null);
       const st = useStore.getState();
-      if (fresh) st.set({ instances: fresh });
+      if (fresh) st.set({ instances: mergePendingInstanceEdits(fresh) });
       st.set({ view: 'p', sel: inst.id, sec: 'g' });
       st.toastMsg(t('Сборка готова: {name}', { name: profile }));
       onClose();

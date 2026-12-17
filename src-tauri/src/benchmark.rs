@@ -25,6 +25,7 @@ struct Sample {
 
 /// Активный прогон.
 struct Run {
+    generation: u64,
     id: String,
     world: Option<String>,
     started: Instant,
@@ -73,12 +74,15 @@ struct BenchFile {
 }
 
 /// Начинает прогон: вызывается до запуска игры. Один прогон за раз.
-pub fn start(id: &str, world: Option<&str>) -> Res<()> {
+pub fn start(id: &str, world: Option<&str>) -> Res<u64> {
     let mut guard = RUN.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_some() {
         return crate::error::err("Бенчмарк уже идёт");
     }
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let generation = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     *guard = Some(Run {
+        generation,
         id: id.to_string(),
         world: world.map(str::to_string),
         started: Instant::now(),
@@ -87,17 +91,15 @@ pub fn start(id: &str, world: Option<&str>) -> Res<()> {
         samples: Vec::new(),
         sys: sysinfo::System::new(),
     });
-    Ok(())
+    Ok(generation)
 }
 
-/// Отменяет прогон без сохранения (запуск не получился).
-pub fn cancel() {
-    *RUN.lock().unwrap_or_else(|e| e.into_inner()) = None;
-}
-
-/// Активен ли какой-нибудь прогон (для сэмплера).
-pub fn active() -> bool {
-    RUN.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+/// Discard only the matching reservation before Java acquired a PID.
+pub(crate) fn cancel_if_pending(id: &str) {
+    let mut guard = RUN.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().is_some_and(|run| run.id == id && run.pid == 0) {
+        *guard = None;
+    }
 }
 
 /// Идёт ли сейчас бенчмарк этого профиля.
@@ -129,11 +131,11 @@ pub fn on_log(id: &str, line: &str) {
 }
 
 /// Один тик сэмплера (вызывается из задачи с интервалом).
-pub fn tick() {
+pub fn tick(generation: u64) -> bool {
     let mut guard = RUN.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(r) = guard.as_mut() else { return };
+    let Some(r) = guard.as_mut().filter(|r| r.generation == generation) else { return false };
     if r.pid == 0 {
-        return;
+        return true;
     }
     let pid = sysinfo::Pid::from_u32(r.pid);
     r.sys.refresh_process(pid);
@@ -143,6 +145,7 @@ pub fn tick() {
             cpu_pct: p.cpu_usage(),
         });
     }
+    true
 }
 
 /// Считает агрегаты из сэмплов (ram_mb, cpu_pct).
@@ -204,10 +207,15 @@ fn save_run(id: &str, run: &BenchRun) -> Res<()> {
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
     file.runs.push(run.clone());
-    file.runs.truncate(100);
+    retain_latest(&mut file.runs, 100);
     let data = serde_json::to_vec_pretty(&file)?;
     std::fs::write(&path, data)?;
     Ok(())
+}
+
+fn retain_latest<T>(runs: &mut Vec<T>, count: usize) {
+    let excess = runs.len().saturating_sub(count);
+    runs.drain(..excess);
 }
 
 /// Прошлые прогоны профиля, свежие сверху.
@@ -226,6 +234,13 @@ pub fn list(id: &str) -> Res<Vec<BenchRun>> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn history_retains_latest_hundred_including_new_sample() {
+        let mut runs: Vec<_> = (0..=100).collect();
+        retain_latest(&mut runs, 100);
+        assert_eq!(runs, (1..=100).collect::<Vec<_>>());
+    }
 
     #[test]
     fn marker_line_is_detected() {
@@ -278,9 +293,9 @@ mod tests {
 
         // После завершения можно стартовать снова; отмена чистит состояние.
         assert!(start(id, None).is_ok());
-        cancel();
+        cancel_if_pending(id);
         assert!(start(id, None).is_ok());
-        cancel();
+        cancel_if_pending(id);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

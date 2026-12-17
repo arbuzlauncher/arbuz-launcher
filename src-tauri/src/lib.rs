@@ -46,6 +46,53 @@ use state::AppState;
 /// нельзя: иконки не будет и лаунчер не вернуть — закрываемся по-настоящему.
 static TRAY_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+// Renderer settings are debounced; native close and tray quit use the same
+// acknowledgement as the on-screen Close action before ending the process.
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+static EXIT_FLUSH_READY: AtomicBool = AtomicBool::new(false);
+static EXIT_FLUSH_SEQ: AtomicU64 = AtomicU64::new(1);
+static EXIT_FLUSH_PENDING: AtomicU64 = AtomicU64::new(0);
+
+fn request_launcher_exit(app: &tauri::AppHandle) {
+    use tauri::Emitter;
+    if !EXIT_FLUSH_READY.load(Ordering::Acquire) {
+        // The renderer has not enabled the settings UI yet.
+        app.exit(0);
+        return;
+    }
+    let ticket = EXIT_FLUSH_SEQ.fetch_add(1, Ordering::Relaxed);
+    if EXIT_FLUSH_PENDING.compare_exchange(0, ticket, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return;
+    }
+    if app.emit("launcher-before-exit", ticket).is_err() {
+        EXIT_FLUSH_PENDING.store(0, Ordering::Release);
+        show_main(app);
+        return;
+    }
+    // A renderer interruption does not discard unsaved data or prevent future attempts.
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        let _ = EXIT_FLUSH_PENDING.compare_exchange(ticket, 0, Ordering::AcqRel, Ordering::Acquire);
+    });
+}
+
+#[tauri::command]
+fn launcher_exit_flush_ready() {
+    EXIT_FLUSH_READY.store(true, Ordering::Release);
+}
+
+#[tauri::command]
+fn launcher_exit_flush_result(app: tauri::AppHandle, ticket: u64, saved: bool) {
+    if ticket == 0 || EXIT_FLUSH_PENDING.compare_exchange(ticket, 0, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return;
+    }
+    if saved {
+        app.exit(0);
+    } else {
+        show_main(&app);
+    }
+}
+
 /// Показывает главное окно (из трея или по клику по иконке).
 fn show_main(app: &tauri::AppHandle) {
     use tauri::Manager;
@@ -56,32 +103,58 @@ fn show_main(app: &tauri::AppHandle) {
     }
 }
 
-/// Python для плагинов: ищем портативный runtime рядом с exe или в данных и
-/// выставляем PYTHONHOME до первого обращения PyO3 к интерпретатору.
-fn setup_python_home() {
+/// Configure the shipped interpreter before any plugin calls into PyO3.
+fn setup_python_home(allow_external: bool) -> Option<std::path::PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("python-runtime"));
+            #[cfg(target_os = "linux")]
+            candidates.push(dir.join("../lib/Arbuz Launcher/python-runtime"));
+            #[cfg(target_os = "macos")]
+            if let Some(version) = option_env!("ARBUZ_BUNDLE_PYTHON_VER") {
+                candidates.push(dir.join("../Frameworks/Python.framework/Versions").join(version));
+            }
             candidates.push(dir.to_path_buf());
         }
     }
-    candidates.push(paths::python_dir());
+    if allow_external { candidates.push(paths::python_dir()); }
     for dir in candidates {
         let zip = dir.join("python312.zip");
-        let lib = dir.join("Lib");
-        if zip.is_file() || lib.is_dir() {
+        let unpacked = option_env!("ARBUZ_BUNDLE_PYTHON_VER").is_some_and(|version| {
+            dir.join("lib").join(format!("python{version}")).join("encodings/__init__.py").is_file()
+        });
+        if zip.is_file() || dir.join("Lib/encodings/__init__.py").is_file() || unpacked {
+            let dir = dir.canonicalize().unwrap_or(dir);
             std::env::set_var("PYTHONHOME", &dir);
+            std::env::set_var("PYTHONNOUSERSITE", "1");
+            std::env::remove_var("PYTHONPATH");
+            #[cfg(windows)]
             if zip.is_file() {
-                std::env::set_var("PYTHONPATH", &zip);
+                let plain_zip = dir.join("python312.zip");
+                if let Ok(paths) = std::env::join_paths([&plain_zip, &dir]) {
+                    std::env::set_var("PYTHONPATH", paths);
+                }
             }
-            return;
+            return Some(dir);
         }
     }
+    None
 }
 
 pub fn run() {
-    setup_python_home();
+    let smoke = std::env::args_os().skip(1).any(|arg| arg == "--packaging-smoke-test");
+    let python_home = setup_python_home(!smoke);
+    // CI calls the freshly packaged entry point without opening a WebView,
+    // creating user data, accessing a network or executing a launcher plugin.
+    if smoke {
+        let ok = python_home.is_some() && pyo3::Python::with_gil(|py| {
+            ["encodings", "json", "zipfile", "socket", "ssl", "ctypes"]
+                .iter()
+                .all(|module| py.import(*module).is_ok())
+        });
+        std::process::exit(if ok { 0 } else { 1 });
+    }
     tauri::Builder::default()
         // Должен быть первым плагином: второй запуск не создаёт окно,
         // а поднимает уже работающий лаунчер.
@@ -118,7 +191,7 @@ pub fn run() {
                                     let _ = w.hide();
                                 }
                             } else {
-                                handle.exit(0);
+                                request_launcher_exit(&handle);
                             }
                         });
                     }
@@ -145,7 +218,7 @@ pub fn run() {
                                 let _ = w.hide();
                             }
                         }
-                        "quit" => app.exit(0),
+                        "quit" => request_launcher_exit(app),
                         _ => {}
                     })
                     .on_tray_icon_event(|tray, event| {
@@ -203,6 +276,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            launcher_exit_flush_ready,
+            launcher_exit_flush_result,
             commands::get_config,
             commands::set_config,
             commands::export_settings,

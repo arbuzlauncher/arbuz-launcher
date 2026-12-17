@@ -87,6 +87,7 @@ pub async fn login(http: &reqwest::Client, login: &str, password: &str) -> Res<A
         kind: AccountKind::Elyby,
         name: profile.name,
         note: "ely.by".to_string(),
+        plugin_provider: None,
     };
     if super::list().await?.iter().all(|a| a.id != acc.id) {
         super::add(acc.clone()).await?;
@@ -97,8 +98,8 @@ pub async fn login(http: &reqwest::Client, login: &str, password: &str) -> Res<A
 
 /// Актуальный access-токен: проверяем через `/validate`, при отказе обновляем.
 pub async fn token(http: &reqwest::Client, acc: &Account) -> Res<String> {
-    let secret = super::secret_get(&acc.id)
-        .ok_or_else(|| AppError::Msg("Нет данных входа Ely.by — войдите заново".into()))?;
+    let secret = super::secret_get_checked(&acc.id)?
+        .ok_or_else(|| AppError::AuthExpired("Нет данных входа Ely.by — войдите заново".into()))?;
 
     let access = secret
         .get("accessToken")
@@ -106,18 +107,20 @@ pub async fn token(http: &reqwest::Client, acc: &Account) -> Res<String> {
         .unwrap_or("")
         .to_string();
     if access.is_empty() {
-        return err("Нет данных входа Ely.by — войдите заново");
+        return Err(AppError::AuthExpired("Нет данных входа Ely.by — войдите заново".into()));
     }
 
-    let ok = http
+    let validate = http
         .post(format!("{AUTH}/validate"))
         .json(&json!({ "accessToken": access }))
         .send()
-        .await?
-        .status()
-        == reqwest::StatusCode::NO_CONTENT;
-    if ok {
+        .await?;
+    if validate.status() == reqwest::StatusCode::NO_CONTENT {
         return Ok(access);
+    }
+    if !matches!(validate.status(), reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN) {
+        validate.error_for_status()?;
+        return err("Неожиданный ответ при проверке сессии");
     }
 
     let client = secret
@@ -135,9 +138,10 @@ pub async fn token(http: &reqwest::Client, acc: &Account) -> Res<String> {
         .send()
         .await?;
 
-    if !r.status().is_success() {
-        return err("Сессия Ely.by истекла — войдите заново");
+    if matches!(r.status(), reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN) {
+        return Err(AppError::AuthExpired("Сессия Ely.by истекла — войдите заново".into()));
     }
+    let r = r.error_for_status()?;
     let resp: AuthResponse = r.json().await?;
     let token = resp.access_token;
     super::secret_set(

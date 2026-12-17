@@ -98,9 +98,9 @@ export function SyncTab({ inst }: { inst: Instance }) {
       <div className="sw" style={{ marginTop: 14 }}>
         <div>
           <b style={{ fontWeight: 500 }}>{t('Список серверов (servers.dat)')}</b>
-          <div className="hint">{t('Переносить список серверов главного профиля; старый файл остаётся как servers.dat.bak-sync')}</div>
+          <div className="hint">{t('Переносить список серверов главного профиля; исходный файл сохраняется один раз как servers.dat.bak-sync')}</div>
         </div>
-        <Toggle on={sync.serversDat} onClick={() => setSync({ serversDat: !sync.serversDat })} />
+        <Toggle label={t('Список серверов (servers.dat)')} on={sync.serversDat} onClick={() => setSync({ serversDat: !sync.serversDat })} />
       </div>
 
       {sync.master && (

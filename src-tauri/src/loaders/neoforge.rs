@@ -84,20 +84,26 @@ pub async fn install(
     id: &str,
     inst: &Instance,
     version: &str,
+    java_major: u8,
     lo: f32,
     hi: f32,
-) -> Res<String> {
+    kill: &mut tokio::sync::oneshot::Receiver<()>,
+) -> Res<Option<String>> {
     install_with_installer(
         app,
         state,
         id,
         inst,
-        format!("{MAVEN}/releases/net/neoforged/neoforge/{version}/neoforge-{version}-installer.jar"),
+        format!(
+            "{MAVEN}/releases/net/neoforged/neoforge/{version}/neoforge-{version}-installer.jar"
+        ),
         format!("neoforge-{version}-installer.jar"),
         version.to_string(),
         "NeoForge",
+        java_major,
         lo,
         hi,
+        kill,
     )
     .await
 }

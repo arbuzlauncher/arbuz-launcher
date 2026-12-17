@@ -225,10 +225,6 @@ pub fn version_jar(id: &str) -> PathBuf {
     version_dir(id).join(format!("{id}.jar"))
 }
 
-pub fn launcher_profiles() -> PathBuf {
-    shared_dir().join("launcher_profiles.json")
-}
-
 // instances/
 pub fn instances_dir() -> PathBuf {
     root().join("instances")
@@ -322,5 +318,31 @@ mod tests {
         assert!(validate_instance_id("0123456789abcdef").is_err());
         assert!(validate_instance_id("0123456789abcdef0123456789abcdeg").is_err());
         assert!(validate_instance_id("").is_err());
+    }
+}
+
+/// Private sibling directory for staged files. Publishing with rename keeps
+/// incomplete artifacts out of cache lookups; cancellation cleans staging.
+pub(crate) struct TempDir(PathBuf);
+
+impl TempDir {
+    pub(crate) fn new_in(parent: &Path, purpose: &str) -> std::io::Result<Self> {
+        std::fs::create_dir_all(parent)?;
+        let path = parent.join(format!(
+            ".arbuz-{purpose}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }

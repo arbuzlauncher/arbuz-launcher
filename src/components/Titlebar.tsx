@@ -1,6 +1,6 @@
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useT } from '../lib/i18n';
-import { flushConfig, useStore } from '../store';
+import { flushPendingSaves, useStore } from '../store';
 
 export function Titlebar() {
   const win = getCurrentWindow();
@@ -70,7 +70,7 @@ export function Titlebar() {
           aria-label="Close"
           onClick={() => {
             // Успеть записать настройки, изменённые меньше 300 мс назад.
-            void flushConfig().then(() => win.close());
+            void flushPendingSaves().then(() => win.close()).catch((error) => useStore.getState().toastMsg(String(error)));
           }}
         >
           <svg viewBox="0 0 12 12">

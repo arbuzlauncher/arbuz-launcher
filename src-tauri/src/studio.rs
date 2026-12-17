@@ -1501,6 +1501,24 @@ fn remote_entry(rel: &str, e: &crate::content::Entry) -> Option<(String, String)
     Some((url, e.sha1.clone()))
 }
 
+/// Для списка .mrpack обязательны оба хеша; читаем файл потоково.
+fn pack_file_hashes(path: &Path) -> Res<(String, String, u64)> {
+    use sha2::Digest;
+    let mut sha1 = sha1::Sha1::new();
+    let mut sha512 = sha2::Sha512::new();
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = [0; 32 * 1024];
+    let mut size = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 { break; }
+        sha1.update(&buf[..n]);
+        sha512.update(&buf[..n]);
+        size += n as u64;
+    }
+    Ok((hex::encode(sha1.finalize()), hex::encode(sha512.finalize()), size))
+}
+
 /// Моды, ресурспаки и шейдеры модпаки описывают ссылками; конфиги кладут внутрь.
 fn declarable(rel: &str) -> bool {
     ["mods/", "resourcepacks/", "shaderpacks/"]
@@ -1555,11 +1573,13 @@ fn write_pack(
             }
             continue;
         }
-        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let mut hashes = serde_json::Map::new();
-        if !sha1.is_empty() {
-            hashes.insert("sha1".into(), json!(sha1));
+        let (actual_sha1, sha512, size) = pack_file_hashes(&path)?;
+        if sha1.is_empty() || !sha1.eq_ignore_ascii_case(&actual_sha1) {
+            // Отредактированный локальный файл уже не совпадает с файлом CDN.
+            local.push((rel, path));
+            continue;
         }
+        let hashes = json!({ "sha1": actual_sha1, "sha512": sha512 });
         let env = if rel.starts_with("mods/") {
             json!({ "client": "required", "server": "required" })
         } else {
@@ -1567,7 +1587,7 @@ fn write_pack(
         };
         remote.push(json!({
             "path": rel,
-            "hashes": Value::Object(hashes),
+            "hashes": hashes,
             "downloads": [url],
             "fileSize": size,
             "env": env,
@@ -1601,7 +1621,12 @@ fn write_pack(
                 Loader::Vanilla => "",
             };
             if !key.is_empty() {
-                deps.insert(key.into(), json!(v));
+                let version = if inst.loader == Loader::Forge {
+                    crate::packs::forge_short(&inst.mc_version, v)
+                } else {
+                    v.as_str()
+                };
+                deps.insert(key.into(), json!(version));
             }
         }
         let summary = if manifest.summary.trim().is_empty() {

@@ -5,7 +5,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { api, type BenchRun, type Instance } from '../lib/api';
 import { onBenchDone } from '../lib/events';
 import { useT } from '../lib/i18n';
-import { isRunning, playInstance } from '../lib/launch';
+import { isRunning, startProfile } from '../lib/launch';
 import { useStore } from '../store';
 
 const fmtDate = (unix: number): string => {
@@ -60,14 +60,7 @@ export function BenchTab({ inst }: { inst: Instance }) {
     if (running) return;
     setBusy(true);
     try {
-      await api.benchmarkStart(inst.id, world || null);
-    } catch (e) {
-      useStore.getState().toastMsg(String(e));
-      setBusy(false);
-      return;
-    }
-    try {
-      await playInstance(inst.id, world || null);
+      await startProfile(inst.id, world || null, null, true);
     } finally {
       setBusy(false);
     }

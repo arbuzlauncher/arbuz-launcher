@@ -6,7 +6,13 @@ $root = Split-Path -Parent $PSScriptRoot
 
 $conf = Get-Content (Join-Path $root 'src-tauri\tauri.conf.json') -Raw | ConvertFrom-Json
 $version = [string]$conf.version
-$quad = (($version -split '\.') + @('0', '0', '0'))[0..3] -join '.'
+$quad = (& node --input-type=module -e "import { releaseVersion } from './scripts/release-version.mjs'; process.stdout.write(releaseVersion(process.argv[1]).windowsVersion)" $version)
+if ($LASTEXITCODE -ne 0 -or $quad -notmatch '^\d+\.\d+\.\d+\.\d+$') { throw 'Invalid Windows resource version' }
+foreach ($required in 'python3.dll', 'python312.dll', 'python312.zip', '_ssl.pyd', '_socket.pyd') {
+  if (-not (Test-Path -LiteralPath (Join-Path $root "src-tauri\python-runtime\windows\$required") -PathType Leaf)) {
+    throw "Python runtime not staged: $required; run scripts/fetch-python.ps1"
+  }
+}
 
 $exe = Join-Path $root 'src-tauri\target\release\arbuz-launcher.exe'
 if (-not (Test-Path $exe)) {

@@ -100,6 +100,7 @@ export function AnimSettings() {
               <div className="hint">{t('Переходы экранов, появление списков и модальных окон')}</div>
             </div>
             <Toggle
+              label={t('Анимации интерфейса')}
               on={animOn}
               onClick={() =>
                 save(
@@ -239,7 +240,7 @@ export function AnimSettings() {
               {CATS.map(([key, label]) => (
                 <div className="sw" key={key}>
                   <span>{t(label)}</span>
-                  <Toggle on={a[key] as boolean} onClick={() => custom({ [key]: !a[key] } as Partial<AnimConfig>)} />
+                  <Toggle label={t(label)} on={a[key] as boolean} onClick={() => custom({ [key]: !a[key] } as Partial<AnimConfig>)} />
                 </div>
               ))}
             </div>

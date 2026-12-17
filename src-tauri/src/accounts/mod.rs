@@ -3,7 +3,7 @@ pub mod littleskin;
 pub mod microsoft;
 pub mod offline;
 
-use crate::error::{err, Res};
+use crate::error::{err, AppError, Res};
 use crate::models::{Account, Config};
 use crate::{paths, store};
 
@@ -61,22 +61,34 @@ fn split_parts(text: &str) -> Vec<String> {
 
 /// Секреты аккаунта в системном хранилище (`keyring`), значение — JSON-строка.
 pub(crate) fn secret_get(id: &str) -> Option<serde_json::Value> {
-    let head = keyring::Entry::new(SERVICE, id).ok()?.get_password().ok()?;
+    secret_get_checked(id).ok().flatten()
+}
+
+/// Distinguish an unavailable keyring from a genuinely missing credential.
+pub(crate) fn secret_get_checked(id: &str) -> Res<Option<serde_json::Value>> {
+    let head = match keyring::Entry::new(SERVICE, id)?.get_password() {
+        Ok(value) => value,
+        Err(keyring::Error::NoEntry) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
     let text = match head.strip_prefix(PARTS_PREFIX) {
         Some(n) => {
-            let count: usize = n.parse().ok()?;
-            if count == 0 || count > MAX_PARTS {
-                return None;
-            }
+            let count = n.parse::<usize>().ok().filter(|n| *n > 0 && *n <= MAX_PARTS)
+                .ok_or_else(|| AppError::AuthExpired("Хранилище аккаунта повреждено — войдите заново".into()))?;
             let mut joined = String::new();
             for i in 0..count {
-                joined.push_str(&keyring::Entry::new(SERVICE, &part_key(id, i)).ok()?.get_password().ok()?);
+                match keyring::Entry::new(SERVICE, &part_key(id, i))?.get_password() {
+                    Ok(value) => joined.push_str(&value),
+                    Err(keyring::Error::NoEntry) => return Ok(None),
+                    Err(error) => return Err(error.into()),
+                }
             }
             joined
         }
         None => head,
     };
-    serde_json::from_str(&text).ok()
+    Ok(Some(serde_json::from_str(&text)
+        .map_err(|_| AppError::AuthExpired("Хранилище аккаунта повреждено — войдите заново".into()))?))
 }
 
 /// Токен аккаунта, созданного плагином: `{"token": "...", "provider": "..."}`.

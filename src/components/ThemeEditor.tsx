@@ -221,6 +221,7 @@ export function ThemeEditor({ open, onClose }: { open: boolean; onClose: () => v
               <span className="hint">{t('Скругление')}</span>
               <input
                 type="range"
+                aria-label={t('Скругление')}
                 min={0}
                 max={26}
                 step={1}
@@ -232,7 +233,7 @@ export function ThemeEditor({ open, onClose }: { open: boolean; onClose: () => v
             </div>
             <div className="sw">
               <span>{t('Мягкие формы')}</span>
-              <Toggle on={c.soft} onClick={() => save({ soft: !c.soft })} />
+              <Toggle label={t('Мягкие формы')} on={c.soft} onClick={() => save({ soft: !c.soft })} />
             </div>
 
             <h2>{t('Шрифт')}</h2>
@@ -258,6 +259,7 @@ export function ThemeEditor({ open, onClose }: { open: boolean; onClose: () => v
               <span className="hint">{t('Текст')}</span>
               <input
                 type="range"
+                aria-label={t('Текст')}
                 min={0.85}
                 max={1.3}
                 step={0.01}
@@ -271,6 +273,7 @@ export function ThemeEditor({ open, onClose }: { open: boolean; onClose: () => v
               <span className="hint">{t('Кнопки')}</span>
               <input
                 type="range"
+                aria-label={t('Кнопки')}
                 min={0.8}
                 max={1.3}
                 step={0.01}
@@ -284,6 +287,7 @@ export function ThemeEditor({ open, onClose }: { open: boolean; onClose: () => v
               <span className="hint">{t('Отступы')}</span>
               <input
                 type="range"
+                aria-label={t('Отступы')}
                 min={0.85}
                 max={1.3}
                 step={0.01}
@@ -297,6 +301,7 @@ export function ThemeEditor({ open, onClose }: { open: boolean; onClose: () => v
               <span className="hint">{t('Сайдбар')}</span>
               <input
                 type="range"
+                aria-label={t('Сайдбар')}
                 min={190}
                 max={320}
                 step={2}

@@ -13,10 +13,12 @@ export function UpdatesTab({ inst }: { inst: Instance }) {
   const [busy, setBusy] = useState(false);
   /** Проверку запускает игрок — сами по себе обновления не ищутся. */
   const [checked, setChecked] = useState(false);
+  const [loadError, setLoadError] = useState('');
   const [found, setFound] = useState<UpdateInfo[]>([]);
   const [pick, setPick] = useState<Record<string, boolean>>({});
   const [packUpd, setPackUpd] = useState<PackUpdate | null>(null);
   const [packChecked, setPackChecked] = useState(false);
+  const [packError, setPackError] = useState('');
 
   // Имена и иконки модов берём из уже просканированного контента профиля.
   useEffect(() => {
@@ -25,14 +27,18 @@ export function UpdatesTab({ inst }: { inst: Instance }) {
 
   const check = useCallback(async () => {
     setBusy(true);
+    setChecked(false);
+    setLoadError('');
+    setFound([]);
+    setPick({});
     try {
       const list = await api.checkUpdates(inst.id);
       setFound(list);
       setPick(Object.fromEntries(list.map((u) => [u.file, true])));
-    } catch (e) {
-      useStore.getState().toastMsg(String(e));
-    } finally {
       setChecked(true);
+    } catch (e) {
+      setLoadError(String(e));
+    } finally {
       setBusy(false);
     }
   }, [inst.id]);
@@ -59,12 +65,15 @@ export function UpdatesTab({ inst }: { inst: Instance }) {
   const checkPack = useCallback(async () => {
     if (!inst.pack) return;
     setBusy(true);
+    setPackChecked(false);
+    setPackError('');
+    setPackUpd(null);
     try {
       setPackUpd(await api.packUpdate(inst.id));
-    } catch (e) {
-      useStore.getState().toastMsg(String(e));
-    } finally {
       setPackChecked(true);
+    } catch (e) {
+      setPackError(String(e));
+    } finally {
       setBusy(false);
     }
   }, [inst.id, inst.pack]);
@@ -101,7 +110,7 @@ export function UpdatesTab({ inst }: { inst: Instance }) {
           <div style={{ minWidth: 0 }}>
             <b>{t('Моды и контент')}</b>
             <div className="hint">
-              {checked && found.length === 0
+              {loadError ? <span role="alert">{loadError}</span> : checked && found.length === 0
                 ? t('Обновлений нет — всё уже свежее.')
                 : found.length > 0
                   ? t('Доступно обновлений: {n}', { n: found.length })
@@ -168,6 +177,7 @@ export function UpdatesTab({ inst }: { inst: Instance }) {
                   {t('Доступна новая версия: {v}', { v: packUpd.versionName })}
                 </div>
               )}
+              {packError && <p className="hint" role="alert">{packError}</p>}
               {packChecked && !packUpd && (
                 <div className="hint" style={{ marginTop: 6 }}>
                   {t('Обновлений сборки нет — у вас последняя версия.')}

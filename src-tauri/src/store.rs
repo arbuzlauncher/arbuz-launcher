@@ -29,8 +29,28 @@ pub async fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Res<()> 
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("data");
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
-    let data = serde_json::to_string_pretty(value)?;
-    if let Err(e) = tokio::fs::write(&tmp, data).await {
+    use tokio::io::AsyncWriteExt;
+    let data = serde_json::to_vec_pretty(value)?;
+    #[cfg(windows)]
+    let protection = if path == paths::config_file() || path == paths::accounts_file() {
+        Some(crate::sandbox::PROTECTED_FILES_GATE.lock().await)
+    } else {
+        None
+    };
+    let mut file = tokio::fs::OpenOptions::new().create_new(true).write(true).open(&tmp).await?;
+    // On Windows, label the empty temporary file before writing sensitive data.
+    #[cfg(windows)]
+    if protection.is_some() && crate::sandbox::protected_sessions_active() && !crate::sandbox::protect_secret(&tmp) {
+        drop(file);
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return err("Не удалось защитить файл настроек игры");
+    }
+    let written = async {
+        file.write_all(&data).await?;
+        file.flush().await
+    }.await;
+    drop(file);
+    if let Err(e) = written {
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(e.into());
     }

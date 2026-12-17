@@ -97,12 +97,48 @@ fn split_args(s: &str) -> Vec<String> {
     out
 }
 
-/// Minecraft версии `mc` не младше `min_minor.min_patch`.
-fn mc_at_least(mc: &str, min_minor: u32, min_patch: u32) -> bool {
-    let p: Vec<u32> = mc.split('.').filter_map(|x| x.parse().ok()).collect();
-    let minor = p.get(1).copied().unwrap_or(0);
-    let patch = p.get(2).copied().unwrap_or(0);
-    minor > min_minor || (minor == min_minor && patch >= min_patch)
+/// Quick Play is described by the release metadata, not its naming scheme.
+fn quick_play_supported(args: &[crate::mojang::rules::Arg], feature: &str) -> bool {
+    args.iter().any(|arg| match arg {
+        crate::mojang::rules::Arg::Ruled { rules, .. } => rules.iter().any(|r| {
+            r.action == "allow" && r.features.as_ref().and_then(|f| f.get(feature)) == Some(&true)
+        }),
+        _ => false,
+    })
+}
+
+fn legacy_server_address(server: &str) -> (&str, &str) {
+    if let Some(bracketed) = server.strip_prefix('[') {
+        if let Some((host, port)) = bracketed.split_once(']') {
+            return (
+                host,
+                port.strip_prefix(':')
+                    .filter(|p| p.parse::<u16>().is_ok())
+                    .unwrap_or("25565"),
+            );
+        }
+    }
+    match server.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') && port.parse::<u16>().is_ok() => (host, port),
+        _ => (server, "25565"),
+    }
+}
+
+/// Save the repository-published checksum for versioned Maven artifacts.
+/// A fully verified cache can then start without a live Maven provider.
+async fn maven_sha1(http: &reqwest::Client, url: &str, local: &Path) -> Res<String> {
+    let name = local.file_name().unwrap_or_default().to_string_lossy();
+    let cache = local.with_file_name(format!("{name}.arbuz-checksum.json"));
+    let saved: Option<(String, String)> = crate::store::read_json(&cache).await.unwrap_or_default();
+    if let Some((_, sha)) = saved.filter(|(source, s)| {
+        source == url && s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+    }) {
+        return Ok(sha);
+    }
+    let sha = crate::http::fetch_sha1(http, url).await
+        .ok_or_else(|| AppError::Msg(format!("Нет проверенной контрольной суммы библиотеки {name}; подключитесь к сети для установки или восстановления.")))?;
+    crate::store::write_json_atomic(&cache, &(url, &sha)).await?;
+    Ok(sha)
 }
 
 /// Распаковка нативных jar-ов: пропускаем `META-INF/` и пути из `exclude`,
@@ -155,14 +191,8 @@ pub async fn launch(
     server: Option<String>,
     scan_override: bool,
 ) -> Res<()> {
-    // A. Профиль и активный аккаунт.
-    let acc = crate::accounts::active()
-        .await?
-        .ok_or_else(|| AppError::Msg("Выберите аккаунт".into()))?;
-
-    // B. Загрузчик устанавливается на шаге F, когда уже известен id профиля.
-
-    // C. Канал остановки и регистрация запущенного профиля.
+    // Reserve the profile before account/launcher work so the frontend can
+    // deliver a cancellation as soon as the backend accepts the launch.
     let (kill_tx, mut kill_rx) = tokio::sync::oneshot::channel::<()>();
     let inst = {
         let _operation = state.lock_profile_operation(&id).await;
@@ -170,21 +200,61 @@ pub async fn launch(
         if running.contains_key(&id) {
             return err("Профиль уже запущен");
         }
-        // Serialize the profile snapshot with deletion and game-directory changes.
-        let inst = store::read_instance(&id).await?;
+        let inst = match store::read_instance(&id).await {
+            Ok(inst) => inst,
+            Err(e) => {
+                crate::benchmark::cancel_if_pending(&id);
+                return Err(e);
+            }
+        };
+        if let Err(e) = crate::content::transaction::require_ready(&paths::instance_minecraft_dir(&id)) {
+            crate::benchmark::cancel_if_pending(&id);
+            return Err(e);
+        }
         running.insert(id.clone(), Some(kill_tx));
         inst
     };
+    let _ = app.emit("launch-ready", GameStart { id: id.clone() });
 
-    let result = run(&app, state, &id, &inst, &acc, world, server, scan_override, &mut kill_rx).await;
-    state.game_pids.lock().await.remove(&id);
+    let result = match step(crate::accounts::active(), &mut kill_rx).await {
+        None => Ok(Outcome::Cancelled),
+        Some(Ok(Some(acc))) => {
+            run(
+                &app,
+                state,
+                &id,
+                &inst,
+                &acc,
+                world,
+                server,
+                scan_override,
+                &mut kill_rx,
+            )
+            .await
+        }
+        Some(Ok(None)) => err("Выберите аккаунт"),
+        Some(Err(e)) => Err(e),
+    };
+    let started = state.game_pids.lock().await.remove(&id).is_some();
 
-    // Бенчмарк (если идёт): считаем итоги до очистки PID.
-    if crate::benchmark::is_running(id.as_str()) {
-        let mods = std::fs::read_dir(paths::instance_minecraft_dir(id.as_str()).join("mods"))
-            .map(|rd| rd.flatten().filter(|e| e.path().is_file()).count() as u32)
+    if !started {
+        crate::benchmark::cancel_if_pending(&id);
+    } else if crate::benchmark::is_running(&id) {
+        let mods = std::fs::read_dir(paths::instance_minecraft_dir(&id).join("mods"))
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| {
+                        e.path().is_file()
+                            && e.path()
+                                .extension()
+                                .is_some_and(|x| x.eq_ignore_ascii_case("jar"))
+                    })
+                    .count() as u32
+            })
             .unwrap_or(0);
-        if let Some(run) = crate::benchmark::finish(id.as_str(), &inst.mc_version, inst.loader.label(), mods) {
+        if let Some(run) =
+            crate::benchmark::finish(&id, &inst.mc_version, inst.loader.label(), mods)
+        {
             let _ = app.emit("bench-done", run);
         }
     }
@@ -249,7 +319,13 @@ async fn run(
     kill_rx: &mut tokio::sync::oneshot::Receiver<()>,
 ) -> Res<Outcome> {
     // E. Начало.
-    let _ = app.emit("progress", Progress { id: id.to_string(), pct: 0.0 });
+    let _ = app.emit(
+        "progress",
+        Progress {
+            id: id.to_string(),
+            pct: 0.0,
+        },
+    );
 
     // Плагины могут отменить запуск (например, свой родительский контроль).
     let hook = crate::plugins::call_hook(
@@ -291,64 +367,119 @@ async fn run(
         crate::sync::apply_before_launch(id, &sync).await?;
     }
 
-    // F. (0 → 30) version.json и client jar.
-    // Для модового загрузчика сначала ставим его профиль и сливаем с vanilla.
-    let vanilla = matches!(inst.loader, Loader::Vanilla);
-    let jar_lo = if vanilla { 0.0 } else { 10.0 };
-
-    let version_id = if vanilla {
-        inst.mc_version.clone()
+    // F. Resolve the real base before selecting Java/loader and keep the client
+    // source attached to the hierarchy node that owns it.
+    use crate::mojang::versions;
+    let base = step_or_cancel!(kill_rx, versions::merged(&state.http, &inst.mc_version));
+    let required = base
+        .java_version
+        .as_ref()
+        .map(|j| j.major_version)
+        .unwrap_or(0);
+    let initial_java = crate::java::required_major(inst.java_major, required)?;
+    let explicit_java = inst
+        .java_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+    if let Some(path) = explicit_java {
+        step_or_cancel!(kill_rx, crate::java::verify_java(Path::new(path), required));
+    }
+    let (vj, jar_lo) = if matches!(inst.loader, Loader::Vanilla) {
+        (base, 0.0)
     } else {
-        let installed = step_or_cancel!(
-            kill_rx,
-            crate::loaders::install(app, state, id, inst, 0.0, 10.0)
-        );
-        // Выбранную версию загрузчика фиксируем в instance.json (ТЗ §7.6).
+        // The installer directly observes cancellation, terminates the child,
+        // and waits for it before dropping the shared install guard.
+        let installed =
+            match crate::loaders::install(app, state, id, inst, initial_java, 0.0, 10.0, kill_rx)
+                .await?
+            {
+                Some(installed) => installed,
+                None => return Ok(Outcome::Cancelled),
+            };
         if inst.loader_version.as_deref() != Some(installed.loader_version.as_str()) {
+            let _operation = state.lock_profile_operation(id).await;
             let mut fresh = store::read_instance(id).await?;
-            fresh.loader_version = Some(installed.loader_version.clone());
-            store::write_instance(&fresh).await?;
+            // Do not overwrite another loader choice saved during this launch.
+            if fresh.mc_version == inst.mc_version
+                && fresh.loader.label() == inst.loader.label()
+                && fresh.loader_version == inst.loader_version
+            {
+                fresh.loader_version = Some(installed.loader_version);
+                store::write_instance(&fresh).await?;
+            }
         }
-        installed.profile_id
+        (
+            step_or_cancel!(
+                kill_rx,
+                versions::merged(&state.http, &installed.profile_id)
+            ),
+            10.0,
+        )
     };
 
-    let vj = step_or_cancel!(
-        kill_rx,
-        crate::mojang::versions::merged(&state.http, &version_id)
-    );
-
-    // Проверяем требуемую Java сразу: иначе пользователь узнает о ней только
-    // после скачивания сотен мегабайт ассетов.
-    let required_java = vj.java_version.as_ref().map(|j| j.major_version).unwrap_or(0);
-    if let Some(path) = inst.java_path.as_ref().filter(|p| !p.trim().is_empty()) {
-        crate::java::verify_java(std::path::Path::new(path), required_java).await?;
-    } else if (inst.java_major as u32) < required_java {
-        return err(format!(
-            "Для Minecraft {} нужна Java {}. Выберите её в «Настройках» профиля.",
-            inst.mc_version, required_java
-        ));
+    let required_java = vj
+        .java_version
+        .as_ref()
+        .map(|j| j.major_version)
+        .unwrap_or(required);
+    let java_major = crate::java::required_major(inst.java_major, required_java)?;
+    if required_java != required {
+        if let Some(path) = explicit_java {
+            step_or_cancel!(
+                kill_rx,
+                crate::java::verify_java(Path::new(path), required_java)
+            );
+        }
     }
 
-    let mut client_items: Vec<Dl> = Vec::new();
-    if let Some(c) = vj.downloads.as_ref().and_then(|d| d.client.as_ref()) {
-        client_items.push(Dl {
-            url: c.url.clone(),
-            path: paths::version_jar(&inst.mc_version),
-            sha1: c.sha1.clone(),
-            sha256: None,
-            size: c.size,
-        });
+    let client = vj
+        .client
+        .as_ref()
+        .ok_or_else(|| AppError::Msg("У версии Minecraft нет клиентского JAR".into()))?;
+    if let Some(download) = &client.download {
+        step_or_cancel!(
+            kill_rx,
+            download_all(
+                app,
+                &state.http,
+                id,
+                vec![Dl {
+                    url: download.url.clone(),
+                    path: client.path.clone(),
+                    sha1: download.sha1.clone(),
+                    sha256: None,
+                    size: download.size,
+                }],
+                jar_lo,
+                30.0
+            )
+        );
+    } else if !client.path.is_file() {
+        return err("Импортированный клиентский JAR больше не найден");
     }
-    step_or_cancel!(
-        kill_rx,
-        download_all(app, &state.http, id, client_items, jar_lo, 30.0)
-    );
 
     // G. (30 → 65) библиотеки и нативы.
+    let server = server.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let game_args = vj
+        .arguments
+        .as_ref()
+        .map(|a| a.game.as_slice())
+        .unwrap_or(&[]);
+    let quick_world =
+        world.is_some() && quick_play_supported(game_args, "is_quick_play_singleplayer");
+    let quick_server = !quick_world
+        && server.is_some()
+        && quick_play_supported(game_args, "is_quick_play_multiplayer");
+    if world.is_some() && !quick_world {
+        return err("Эта версия Minecraft не поддерживает прямой вход в мир. Запустите игру и выберите мир в меню.");
+    }
     let mut feats: HashMap<&str, bool> = HashMap::new();
     feats.insert("has_custom_resolution", false);
     feats.insert("is_demo_user", false);
-    feats.insert("has_quick_plays_support", false);
+    feats.insert("has_quick_plays_support", quick_world || quick_server);
+    feats.insert("is_quick_play_singleplayer", quick_world);
+    feats.insert("is_quick_play_multiplayer", quick_server);
 
     let mut lib_items: Vec<Dl> = Vec::new();
     let mut cp_entries: Vec<(String, PathBuf)> = Vec::new();
@@ -430,11 +561,11 @@ async fn run(
             };
             let abs = paths::libraries_dir().join(&rel);
             let url = format!("{base}{rel}");
-            let sha1 = crate::http::fetch_sha1(&state.http, &url).await;
+            let sha1 = step_or_cancel!(kill_rx, maven_sha1(&state.http, &url, &abs));
             lib_items.push(Dl {
                 url,
                 path: abs.clone(),
-                sha1,
+                sha1: Some(sha1),
                 sha256: None,
                 size: 0,
             });
@@ -455,7 +586,7 @@ async fn run(
             cp.push(p);
         }
     }
-    cp.push(paths::version_jar(&inst.mc_version));
+    cp.push(client.path.clone());
     let sep = if cfg!(windows) { ";" } else { ":" };
     let classpath = cp
         .iter()
@@ -476,42 +607,46 @@ async fn run(
     })
     .await??;
 
-    // J. (65 → 90) ассеты.
+    // J. (65 → 90) assets, including named views for old clients.
+    let mut game_assets = paths::assets_dir();
     if let Some(ai) = &vj.asset_index {
-        let list = step_or_cancel!(
+        let mut plan = step_or_cancel!(
             kill_rx,
             crate::mojang::assets::plan(app, &state.http, id, ai, 65.0)
         );
+        let jobs = std::mem::take(&mut plan.downloads);
         step_or_cancel!(
             kill_rx,
-            download_all(app, &state.http, id, list, 66.0, 90.0)
+            download_all(app, &state.http, id, jobs, 66.0, 90.0)
         );
+        game_assets = plan.game_assets();
+        // Wait for this scoped filesystem operation before releasing the
+        // profile, even if Stop arrives during the final copy.
+        tokio::task::spawn_blocking(move || plan.materialize_legacy()).await??;
     }
 
     // K. (90 → 95) Java.
-    let java: PathBuf = match inst.java_path.as_ref().filter(|p| !p.trim().is_empty()) {
+    let java: PathBuf = match explicit_java {
         Some(p) => PathBuf::from(p),
         None => step_or_cancel!(
             kill_rx,
-            crate::java::ensure_java(app, &state.http, id, inst.java_major, 90.0, 95.0)
+            crate::java::ensure_java(app, &state.http, id, java_major, 90.0, 95.0)
         ),
     };
 
     // L. Токен.
     let token: String = match acc.kind {
         AccountKind::Offline => "0".to_string(),
-        AccountKind::Elyby => step_or_cancel!(
-            kill_rx,
-            crate::accounts::elyby::token(&state.http, acc)
-        ),
+        AccountKind::Elyby => {
+            step_or_cancel!(kill_rx, crate::accounts::elyby::token(&state.http, acc))
+        }
         AccountKind::Littleskin => step_or_cancel!(
             kill_rx,
             crate::accounts::littleskin::token(&state.http, acc)
         ),
-        AccountKind::Microsoft => step_or_cancel!(
-            kill_rx,
-            crate::accounts::microsoft::token(&state.http, acc)
-        ),
+        AccountKind::Microsoft => {
+            step_or_cancel!(kill_rx, crate::accounts::microsoft::token(&state.http, acc))
+        }
         AccountKind::Plugin => {
             let provider = crate::accounts::plugin_provider(&acc.id).unwrap_or_default();
             let results = crate::plugins::call_hook(
@@ -544,10 +679,7 @@ async fn run(
     let authlib: Option<(&str, PathBuf)> = match injector_url {
         Some(url) => Some((
             url,
-            step_or_cancel!(
-                kill_rx,
-                crate::accounts::elyby::injector(&state.http)
-            ),
+            step_or_cancel!(kill_rx, crate::accounts::elyby::injector(&state.http)),
         )),
         None => None,
     };
@@ -558,7 +690,9 @@ async fn run(
     subst.insert("version_name", vj.id.clone());
     subst.insert(
         "game_directory",
-        paths::instance_minecraft_dir(id).to_string_lossy().to_string(),
+        paths::instance_minecraft_dir(id)
+            .to_string_lossy()
+            .to_string(),
     );
     subst.insert(
         "assets_root",
@@ -573,6 +707,27 @@ async fn run(
     );
     subst.insert("auth_uuid", acc.id.clone());
     subst.insert("auth_access_token", token.clone());
+    subst.insert(
+        "auth_session",
+        if matches!(acc.kind, AccountKind::Offline) {
+            token.clone()
+        } else {
+            format!("token:{}:{}", token, acc.id.replace('-', ""))
+        },
+    );
+    subst.insert("game_assets", game_assets.to_string_lossy().into_owned());
+    subst.insert(
+        "quickPlayPath",
+        paths::instance_minecraft_dir(id)
+            .join("arbuz-quick-play.json")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    subst.insert("quickPlaySingleplayer", world.clone().unwrap_or_default());
+    subst.insert(
+        "quickPlayMultiplayer",
+        server.unwrap_or_default().to_string(),
+    );
     subst.insert("clientid", "arbuz-launcher".to_string());
     subst.insert("auth_xuid", "0".to_string());
     subst.insert(
@@ -592,7 +747,7 @@ async fn run(
         natives_dir.to_string_lossy().to_string(),
     );
     subst.insert("launcher_name", "Arbuz Launcher".to_string());
-    subst.insert("launcher_version", "1.0.0".to_string());
+    subst.insert("launcher_version", env!("CARGO_PKG_VERSION").to_string());
     subst.insert("classpath", classpath.clone());
     subst.insert("classpath_separator", sep.to_string());
     subst.insert(
@@ -624,58 +779,6 @@ async fn run(
         args.push("-cp".to_string());
         args.push(classpath.clone());
     }
-    // 5. Главный класс.
-    let main_class = match &vj.main_class {
-        Some(m) => m.clone(),
-        None => return err("В версии нет mainClass"),
-    };
-    args.push(main_class);
-    // 6. Игровые аргументы.
-    if let Some(pargs) = &vj.arguments {
-        for a in crate::mojang::rules::flat(&pargs.game, &feats) {
-            args.push(crate::mojang::rules::subst(&a, &subst));
-        }
-    } else if let Some(ma) = &vj.minecraft_arguments {
-        for a in ma.split(' ') {
-            args.push(crate::mojang::rules::subst(a, &subst));
-        }
-    }
-    // 7. Окно.
-    if inst.fullscreen {
-        args.push("--fullscreen".to_string());
-    } else {
-        args.push("--width".to_string());
-        args.push(inst.width.to_string());
-        args.push("--height".to_string());
-        args.push(inst.height.to_string());
-    }
-    // 8. Запуск прямо в мир (1.20+).
-    if let Some(w) = &world {
-        if mc_at_least(&inst.mc_version, 1, 20) {
-            args.push("--quickPlaySingleplayer".to_string());
-            args.push(w.clone());
-        }
-    }
-    // 8b. Запуск прямо на сервер.
-    if let Some(s) = &server {
-        let s = s.trim();
-        if !s.is_empty() {
-            if mc_at_least(&inst.mc_version, 1, 20) {
-                args.push("--quickPlayMultiplayer".to_string());
-                args.push(s.to_string());
-            } else {
-                let (host, port) = match s.rsplit_once(':') {
-                    Some((h, p)) if p.parse::<u16>().is_ok() => (h, p),
-                    _ => (s, "25565"),
-                };
-                args.push("--server".to_string());
-                args.push(host.to_string());
-                args.push("--port".to_string());
-                args.push(port.to_string());
-            }
-        }
-    }
-
     #[cfg(windows)]
     let (guard, clipboard) = {
         let (on, lvl, clipboard) = {
@@ -689,35 +792,74 @@ async fn run(
         let has_isolated = !crate::content::load_meta(id).await.isolated.is_empty();
         (crate::sandbox::level_of(on, &lvl, has_isolated), clipboard)
     };
-    #[cfg(not(windows))]
-    let _guard = "off";
-
-    // Песочница: TEMP всегда внутри профиля, чтобы JVM и нативы не лезли
-    // в medium-%TEMP%. На strict ещё и HOME/APPDATA/LOCALAPPDATA → container,
-    // чтобы мод не видел реальные пути профиля.
     #[cfg(windows)]
-    let mut sandbox_temp: Option<std::path::PathBuf> = None;
-    #[cfg(windows)]
-    if guard != "off" {
+    let sandbox_temp = if guard != crate::sandbox::OFF {
         let cbox = paths::instance_dir(id).join("container");
         let ctemp = cbox.join("temp");
-        let _ = std::fs::create_dir_all(&ctemp);
+        tokio::fs::create_dir_all(&ctemp).await?;
+        // These are VM options. Keep them ahead of the Java main class.
         args.push(format!("-Djava.io.tmpdir={}", ctemp.display()));
-        // JVM пишет hsperfdata в %TEMP% (medium) — low-процессу туда нельзя.
         args.push("-XX:-UsePerfData".into());
-        if guard == "strict" {
+        if guard == crate::sandbox::STRICT {
             for d in ["home", "appdata", "local"] {
-                let _ = std::fs::create_dir_all(cbox.join(d));
+                tokio::fs::create_dir_all(cbox.join(d)).await?;
             }
             args.push(format!("-Duser.home={}", cbox.join("home").display()));
         }
-        sandbox_temp = Some(ctemp);
+        Some(ctemp)
+    } else {
+        None
+    };
+
+    // 5. Главный класс.
+    let main_class = match &vj.main_class {
+        Some(m) => m.clone(),
+        None => return err("В версии нет mainClass"),
+    };
+    args.push(main_class);
+    // 6. Игровые аргументы.
+    if let Some(pargs) = &vj.arguments {
+        for a in crate::mojang::rules::flat(&pargs.game, &feats) {
+            args.push(crate::mojang::rules::subst(&a, &subst));
+        }
+    } else if let Some(ma) = &vj.minecraft_arguments {
+        for a in split_args(ma) {
+            args.push(crate::mojang::rules::subst(&a, &subst));
+        }
+    }
+    // 7. Окно.
+    if inst.fullscreen {
+        args.push("--fullscreen".to_string());
+    } else {
+        args.push("--width".to_string());
+        args.push(inst.width.to_string());
+        args.push("--height".to_string());
+        args.push(inst.height.to_string());
+    }
+    // Legacy multiplayer argument syntax only when Quick Play is absent.
+    if !quick_world && !quick_server {
+        if let Some(server) = server {
+            let (host, port) = legacy_server_address(server);
+            args.extend([
+                "--server".to_string(),
+                host.to_string(),
+                "--port".to_string(),
+                port.to_string(),
+            ]);
+        }
     }
 
-    // Файловую изоляцию готовим до старта: icacls может идти несколько секунд,
-    // а игра не должна успеть создать файлы в medium-папке.
+    // Keep replacements of sensitive launcher files protected while Java runs.
     #[cfg(windows)]
-    let sandbox_ready = crate::sandbox::prepare(guard, id);
+    let _protection = if guard != crate::sandbox::OFF {
+        let _files = crate::sandbox::PROTECTED_FILES_GATE.lock().await;
+        let active = crate::sandbox::ProtectedSession::begin();
+        let profile_id = id.to_string();
+        tokio::task::spawn_blocking(move || crate::sandbox::prepare(guard, &profile_id)).await??;
+        Some(active)
+    } else {
+        None
+    };
 
     // O. Процесс.
     let mut cmd = tokio::process::Command::new(&java);
@@ -731,7 +873,7 @@ async fn run(
         cmd.env("TEMP", t).env("TMP", t);
     }
     #[cfg(windows)]
-    if guard == "strict" {
+    if guard == crate::sandbox::STRICT {
         let cbox = paths::instance_dir(id).join("container");
         cmd.env("HOME", cbox.join("home"))
             .env("USERPROFILE", cbox.join("home"))
@@ -739,7 +881,14 @@ async fn run(
             .env("LOCALAPPDATA", cbox.join("local"));
     }
     #[cfg(windows)]
-    cmd.creation_flags(0x08000000);
+    cmd.creation_flags(
+        crate::sandbox::CREATE_NO_WINDOW
+            | if guard == crate::sandbox::OFF {
+                0
+            } else {
+                crate::sandbox::CREATE_SUSPENDED
+            },
+    );
     // A stop request during argument/sandbox preparation must not start Java.
     match kill_rx.try_recv() {
         Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
@@ -748,20 +897,32 @@ async fn run(
     let mut child = cmd.spawn()?;
 
     #[cfg(windows)]
-    if guard != "off" {
-        if let Some(h) = child.raw_handle() {
-            crate::sandbox::apply(h, guard, sandbox_ready, clipboard);
+    let _isolation_job = if guard != crate::sandbox::OFF {
+        let result = match (child.raw_handle(), child.id()) {
+            (Some(handle), Some(pid)) => {
+                crate::sandbox::apply_and_resume(handle, pid, guard, clipboard)
+            }
+            _ => err("Не удалось получить остановленный процесс Java для изоляции"),
+        };
+        match result {
+            Ok(job) => Some(job),
+            Err(e) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(e);
+            }
         }
-    }
-    state.game_pids.lock().await.insert(id.to_string(), child.id().unwrap_or(0));
+    } else {
+        None
+    };
+    state
+        .game_pids
+        .lock()
+        .await
+        .insert(id.to_string(), child.id().unwrap_or(0));
     crate::benchmark::on_pid(id, child.id().unwrap_or(0));
     crate::logs::journal_start(id);
-    let _ = app.emit(
-        "game-start",
-        GameStart {
-            id: id.to_string(),
-        },
-    );
+    let _ = app.emit("game-start", GameStart { id: id.to_string() });
     let _ = crate::plugins::call_hook(
         "game.start",
         &serde_json::json!({ "instanceId": id, "name": inst.name, "mcVersion": inst.mc_version }),
@@ -839,7 +1000,13 @@ async fn run(
     }
 
     // P. Готово к игре.
-    let _ = app.emit("progress", Progress { id: id.to_string(), pct: 100.0 });
+    let _ = app.emit(
+        "progress",
+        Progress {
+            id: id.to_string(),
+            pct: 100.0,
+        },
+    );
 
     // Q. Ожидание завершения.
     let start = std::time::Instant::now();
@@ -860,11 +1027,15 @@ async fn run(
     // уже после game-exit и снова «оживят» завершённый профиль.
     for mut h in readers {
         // Descendant processes can inherit stdout/stderr and keep the pipes open.
-        if tokio::time::timeout(std::time::Duration::from_secs(2), &mut h).await.is_err() {
+        if tokio::time::timeout(std::time::Duration::from_secs(2), &mut h)
+            .await
+            .is_err()
+        {
             h.abort();
             let _ = h.await;
         }
     }
+    let _operation = state.lock_profile_operation(id).await;
     let mut fresh = store::read_instance(id).await?;
     fresh.playtime_sec += elapsed;
     let key = chrono::Local::now().format("%Y-%m-%d").to_string();
@@ -876,5 +1047,43 @@ async fn run(
         Ok(Outcome::Cancelled)
     } else {
         Ok(Outcome::Done(status.and_then(|s| s.code())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supports_quick_play_from_year_numbered_metadata() {
+        let meta: crate::mojang::versions::VersionJson = serde_json::from_str(r#"{
+            "id":"26.2", "arguments":{"game":[
+                {"rules":[{"action":"allow","features":{"is_quick_play_singleplayer":true}}],"value":["--quickPlaySingleplayer","${quickPlaySingleplayer}"]}
+            ]}, "javaVersion":{"majorVersion":25}
+        }"#).unwrap();
+        let args = meta.arguments.unwrap().game;
+        assert!(quick_play_supported(&args, "is_quick_play_singleplayer"));
+        assert!(!quick_play_supported(&args, "is_quick_play_multiplayer"));
+        assert!(!quick_play_supported(&[], "is_quick_play_singleplayer"));
+        assert_eq!(
+            crate::java::required_major(21, meta.java_version.unwrap().major_version).unwrap(),
+            25
+        );
+    }
+
+    #[test]
+    fn legacy_join_understands_ipv6() {
+        assert_eq!(
+            legacy_server_address("example.invalid:25566"),
+            ("example.invalid", "25566")
+        );
+        assert_eq!(
+            legacy_server_address("2001:db8::1"),
+            ("2001:db8::1", "25565")
+        );
+        assert_eq!(
+            legacy_server_address("[2001:db8::1]:25566"),
+            ("2001:db8::1", "25566")
+        );
     }
 }

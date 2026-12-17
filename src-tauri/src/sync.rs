@@ -11,16 +11,85 @@ use crate::paths;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
+use tokio::io::AsyncWriteExt;
 
 /// Атомарная запись байтов: временный файл + rename (как у JSON в store).
 pub(crate) async fn write_bytes_atomic(path: &Path, data: &[u8]) -> Res<()> {
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    tokio::fs::create_dir_all(parent).await?;
+    let tmp = parent.join(format!(".arbuz-sync-{}.tmp", uuid::Uuid::new_v4().simple()));
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .await?;
+    let result = async {
+        file.write_all(data).await?;
+        file.sync_all().await?;
+        drop(file);
+        tokio::fs::rename(&tmp, path).await
     }
-    let tmp = path.with_extension("arbuz-tmp");
-    tokio::fs::write(&tmp, data).await?;
-    tokio::fs::rename(&tmp, path).await?;
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+    result?;
     Ok(())
+}
+
+async fn read_optional(path: &Path) -> Res<Option<Vec<u8>>> {
+    match tokio::fs::read(path).await {
+        Ok(data) => Ok(Some(data)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn ensure_original_backup(path: &Path, data: &[u8]) -> Res<()> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(m) if m.is_file() => return Ok(()),
+        Ok(_) => {
+            return crate::error::err(format!("Путь резервной копии занят: {}", path.display()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    // A profile has at most one start in preparation. Create the backup with
+    // exclusive creation anyway, so concurrent jobs can never overwrite it.
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .await?;
+    let result = async {
+        file.write_all(data).await?;
+        file.sync_all().await
+    }
+    .await;
+    drop(file);
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    result?;
+    Ok(())
+}
+
+async fn sync_server_list(src: &Path, dst: &Path) -> Res<()> {
+    let Some(incoming) = read_optional(src).await? else {
+        return Ok(());
+    };
+    if let Some(old) = read_optional(dst).await? {
+        if old == incoming {
+            return Ok(());
+        }
+        let backup = dst.with_file_name("servers.dat.bak-sync");
+        // Don't touch the live file if the original cannot be safely kept.
+        ensure_original_backup(&backup, &old).await?;
+    }
+    write_bytes_atomic(dst, &incoming).await
 }
 
 /// Настройки синхронизации (в config.json).
@@ -107,6 +176,7 @@ pub async fn apply_before_launch(id: &str, st: &SyncSettings) -> Res<()> {
         return Ok(());
     }
     crate::paths::validate_instance_id(id)?;
+    crate::paths::validate_instance_id(&st.master)?;
 
     // options.txt: подмешиваем выбранные ключи.
     if !st.keys.is_empty() {
@@ -131,14 +201,7 @@ pub async fn apply_before_launch(id: &str, st: &SyncSettings) -> Res<()> {
     if st.servers_dat {
         let src = paths::instance_minecraft_dir(&st.master).join("servers.dat");
         let dst = paths::instance_minecraft_dir(id).join("servers.dat");
-        if tokio::fs::metadata(&src).await.is_ok() {
-            if tokio::fs::metadata(&dst).await.is_ok() {
-                let bak = paths::instance_minecraft_dir(id).join("servers.dat.bak-sync");
-                let _ = tokio::fs::copy(&dst, &bak).await;
-            }
-            let bytes = tokio::fs::read(&src).await?;
-            write_bytes_atomic(&dst, &bytes).await?;
-        }
+        sync_server_list(&src, &dst).await?;
     }
     Ok(())
 }
@@ -147,8 +210,44 @@ pub async fn apply_before_launch(id: &str, st: &SyncSettings) -> Res<()> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn repeated_server_list_sync_keeps_original_backup() {
+        let dir = std::env::temp_dir().join(format!("arbuz-sync-test-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let src = dir.join("master.dat");
+        let dst = dir.join("servers.dat");
+        let backup = dir.join("servers.dat.bak-sync");
+        tokio::fs::write(&dst, b"original").await.unwrap();
+        tokio::fs::write(&src, b"one").await.unwrap();
+        sync_server_list(&src, &dst).await.unwrap();
+        sync_server_list(&src, &dst).await.unwrap();
+        tokio::fs::write(&src, b"two").await.unwrap();
+        sync_server_list(&src, &dst).await.unwrap();
+        assert_eq!(tokio::fs::read(&dst).await.unwrap(), b"two");
+        assert_eq!(tokio::fs::read(&backup).await.unwrap(), b"original");
+        tokio::fs::remove_dir_all(&dir).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unavailable_backup_leaves_destination_unchanged() {
+        let dir = std::env::temp_dir().join(format!("arbuz-sync-test-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(dir.join("servers.dat.bak-sync"))
+            .await
+            .unwrap();
+        let src = dir.join("master.dat");
+        let dst = dir.join("servers.dat");
+        tokio::fs::write(&dst, b"original").await.unwrap();
+        tokio::fs::write(&src, b"new").await.unwrap();
+        assert!(sync_server_list(&src, &dst).await.is_err());
+        assert_eq!(tokio::fs::read(&dst).await.unwrap(), b"original");
+        tokio::fs::remove_dir_all(&dir).await.unwrap();
+    }
+
     fn opts(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
-        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
     }
 
     #[test]
@@ -156,7 +255,10 @@ mod tests {
         let text = "# комментарий\nfov:70.0\nkey_key.forward:key.keyboard.w\n\nбез двоеточия\n";
         let m = parse_options(text);
         assert_eq!(m.get("fov").map(String::as_str), Some("70.0"));
-        assert_eq!(m.get("key_key.forward").map(String::as_str), Some("key.keyboard.w"));
+        assert_eq!(
+            m.get("key_key.forward").map(String::as_str),
+            Some("key.keyboard.w")
+        );
         assert_eq!(m.len(), 2);
     }
 
@@ -188,5 +290,4 @@ mod tests {
         // renderDistance не тронут.
         assert_eq!(target.get("renderDistance").map(String::as_str), Some("12"));
     }
-
 }

@@ -1,14 +1,13 @@
 //! Modrinth (ТЗ §10.1).
 
 use super::{loader_slug, push_link, str_arr, str_of, CatalogItem, NewFile, ProjectDetails, SearchArgs, SearchResult};
-use crate::content::{self, ContentMeta, Entry};
+use super::install::{Dependency, ProviderFile};
+use crate::content::ContentMeta;
 use crate::error::{err, Res};
-use crate::http::{download_all, Dl};
 use crate::models::Instance;
 use crate::state::AppState;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
-use tauri::AppHandle;
+use std::collections::HashMap;
 
 const API: &str = "https://api.modrinth.com/v2";
 
@@ -218,78 +217,66 @@ fn new_file(v: &Value) -> Option<NewFile> {
     })
 }
 
-/// Установка проекта вместе с обязательными зависимостями.
-pub async fn install(
-    app: &AppHandle,
-    state: &AppState,
+/// Разрешаем конкретный релиз и его зависимости до скачивания файлов.
+pub(super) async fn resolve_install(
+    c: &reqwest::Client,
     inst: &Instance,
-    project_id: &str,
+    project: &str,
     kind: &str,
-    dir: &str,
-    meta: &mut ContentMeta,
-) -> Res<()> {
-    let game = crate::paths::instance_minecraft_dir(&inst.id);
-    let mut visited: HashSet<String> = HashSet::new();
-    let mut queue: Vec<String> = vec![project_id.to_string()];
-
-    while let Some(pid) = queue.pop() {
-        if !visited.insert(pid.clone()) {
-            continue;
-        }
-        let list = versions(&state.http, &pid, kind, inst).await?;
-        let Some(ver) = pick_version(&list, kind, inst) else {
-            return err("У проекта нет версии, совместимой с этим профилем");
-        };
-        let Some(file) = new_file(ver) else {
-            return err("У версии нет файла для скачивания");
-        };
-
-        let rel = format!("{dir}/{}", file.filename);
-        let path = content::safe_join(&game, &rel)?;
-        let dl = Dl {
-            url: file.url.clone(),
-            path,
-            sha1: if file.sha1.is_empty() {
-                None
-            } else {
-                Some(file.sha1.clone())
-            },
-            sha256: None,
-            size: file.size,
-        };
-        download_all(
-            app,
-            &state.http,
-            &super::content_progress_id(&inst.id),
-            vec![dl],
-            0.0,
-            100.0,
-        )
-        .await?;
-        meta.files.insert(
-            rel,
-            Entry {
-                source: "modrinth".into(),
-                project_id: pid.clone(),
-                version_id: file.version_id,
-                sha1: file.sha1,
-            },
-        );
-
-        // Обязательные зависимости ставим рекурсивно (ТЗ §10.1, п. 5).
-        if let Some(deps) = ver.get("dependencies").and_then(|x| x.as_array()) {
-            for d in deps {
-                if str_of(d, "dependency_type") != "required" {
-                    continue;
-                }
-                let dep = str_of(d, "project_id");
-                if !dep.is_empty() && !visited.contains(&dep) {
-                    queue.push(dep);
-                }
+    version: Option<&str>,
+) -> Res<ProviderFile> {
+    let candidate = match version {
+        Some(id) => {
+            let url = format!("{API}/version/{}", urlencoding::encode(id));
+            let v: Value = c.get(url).send().await?.error_for_status()?.json().await?;
+            if !compatible(&v, kind, inst) {
+                return err(format!("Версия Modrinth {id} несовместима с этим профилем"));
             }
+            if v.get("id").and_then(Value::as_str) != Some(id)
+                || (!project.is_empty() && v.get("project_id").and_then(Value::as_str) != Some(project))
+            {
+                return err("Версия Modrinth не принадлежит запрошенному проекту");
+            }
+            v
+        }
+        None if project.is_empty() => return err("В зависимости Modrinth не указан проект или версия"),
+        None => {
+            let list = versions(c, project, kind, inst).await?;
+            let Some(v) = pick_version(&list, kind, inst) else {
+                return err(format!("У проекта Modrinth {project} нет версии для этого профиля"));
+            };
+            v.clone()
+        }
+    };
+    let pid = str_of(&candidate, "project_id");
+    let Some(file) = new_file(&candidate).filter(|f| !f.version_id.is_empty() && !pid.is_empty()) else {
+        return err("У версии Modrinth нет файла для скачивания");
+    };
+    Ok(ProviderFile { project: pid, file, deps: read_dependencies(&candidate)? })
+}
+
+fn read_dependencies(version: &Value) -> Res<Vec<Dependency>> {
+    let mut out = Vec::new();
+    if let Some(dependencies) = version.get("dependencies").and_then(Value::as_array) {
+        for dep in dependencies {
+            let required = match dep.get("dependency_type").and_then(Value::as_str) {
+                Some("required") => true,
+                Some("incompatible") => false,
+                _ => continue,
+            };
+            let project = str_of(dep, "project_id");
+            let version = dep.get("version_id").and_then(Value::as_str)
+                .filter(|s| !s.is_empty()).map(str::to_string);
+            if project.is_empty() && version.is_none() {
+                if required {
+                    return err("В обязательной зависимости Modrinth нет ID");
+                }
+                continue;
+            }
+            out.push(Dependency { project, version, required });
         }
     }
-    Ok(())
+    Ok(out)
 }
 
 /// Иконки проектов с CDN Modrinth: `project_id -> url`.
@@ -405,4 +392,24 @@ pub async fn project(c: &reqwest::Client, id: &str) -> Res<ProjectDetails> {
         icon_url: v.get("icon_url").and_then(|x| x.as_str()).map(str::to_string),
         links,
     })
+}
+#[cfg(test)]
+mod dependency_tests {
+    use super::*;
+
+    #[test]
+    fn read_dependencies_retains_version_only_pins() {
+        let version = serde_json::json!({"dependencies":[
+            {"project_id":null,"version_id":"pinned","dependency_type":"required"},
+            {"project_id":"required-project","version_id":null,"dependency_type":"required"},
+            {"project_id":"conflict","version_id":"only-this","dependency_type":"incompatible"},
+            {"project_id":"optional","dependency_type":"optional"}
+        ]});
+        let links = read_dependencies(&version).unwrap();
+        assert_eq!(links.len(), 3);
+        assert!(links[0].project.is_empty() && links[0].required);
+        assert_eq!(links[0].version.as_deref(), Some("pinned"));
+        assert!(!links[2].required);
+    }
+
 }

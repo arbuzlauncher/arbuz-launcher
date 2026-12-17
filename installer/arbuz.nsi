@@ -20,9 +20,6 @@ ManifestDPIAware true
 !define APP_NAME "Arbuz Launcher"
 !define APP_EXE "arbuz-launcher.exe"
 !define APP_PUBLISHER "Arbuz"
-!define APP_DATA "$PROFILE\arbuz-launcher"
-!define APP_DATA_BESIDE "$INSTDIR\arbuz-launcher"
-!define APP_DATA_OLD "$APPDATA\Arbuz Launcher"
 !define APP_KEY "Software\${APP_PUBLISHER}\${APP_NAME}"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
 
@@ -117,8 +114,6 @@ LangString ShortcutsTitle ${LANG_ENGLISH} "Shortcuts"
 LangString ShortcutsTitle ${LANG_RUSSIAN} "Ярлыки"
 LangString ShortcutsSubtitle ${LANG_ENGLISH} "Choose which shortcuts to create."
 LangString ShortcutsSubtitle ${LANG_RUSSIAN} "Выберите, какие ярлыки создать."
-LangString AskData ${LANG_ENGLISH} "Also delete settings, profiles, worlds and accounts?"
-LangString AskData ${LANG_RUSSIAN} "Удалить также настройки, профили, миры и аккаунты?"
 LangString Busy ${LANG_ENGLISH} "The launcher is running. Close it and try again."
 LangString Busy ${LANG_RUSSIAN} "Лаунчер запущен. Закройте его и повторите."
 LangString AlreadyInstalled ${LANG_ENGLISH} "${APP_NAME} is already installed:$\r$\n$ExistingDir$\r$\n$\r$\nYes — reinstall and keep settings.$\r$\nNo — uninstall.$\r$\nCancel — exit."
@@ -159,6 +154,8 @@ Var SmCheckbox
 Var DtCheckbox
 Var ModeRadioAll
 Var ModeRadioCur
+Var StageDir
+Var BackupDir
 
 ; Права администратора есть только у действительно повышенного процесса:
 ; проверяем записью в системную папку (у обычного пользователя её нет).
@@ -220,6 +217,29 @@ Function .onInit
   StrCpy $Elevated 0
   StrCpy $StartMenuChk 1
   StrCpy $DesktopChk 0
+
+  ; An in-app update must identify the exact registered per-user install.
+  ; It must never fall back to HKLM or create a new install.
+  ${GetOptions} $CMDLINE "/update-current-user" $0
+  ${IfNot} ${Errors}
+    ReadRegStr $0 HKCU "${APP_KEY}" "InstallDir"
+    ReadRegStr $1 HKCU "${APP_KEY}" "InstallMode"
+    ReadEnvStr $2 "ARBUZ_UPDATE_INSTALL_DIR"
+    ${IfNot} ${Silent}
+    ${OrIf} $0 == ""
+    ${OrIf} $1 != "CurrentUser"
+    ${OrIf} $0 != $2
+      SetErrorLevel 2
+      Quit
+    ${EndIf}
+    IfFileExists "$0\${APP_EXE}" +3
+      SetErrorLevel 2
+      Quit
+    StrCpy $INSTDIR $0
+    ; A quiet update does not recreate shortcuts the user did not ask for.
+    StrCpy $StartMenuChk 0
+    Return
+  ${EndIf}
 
   ; Перезапуск с правами администратора: язык, папка и ярлыки приходят
   ; из командной строки, мастер сразу переходит к установке.
@@ -312,28 +332,33 @@ Function un.onInit
   Call un.DetectElevated
   !insertmacro MUI_UNGETLANGUAGE
 
-  ReadRegStr $0 HKLM "${UNINST_KEY}" "InstallMode"
-  ${If} $0 == "AllUsers"
+  ; NSIS initializes $INSTDIR to the directory of the invoked uninstaller.
+  ; Compare that directory to registrations; never assign another install's
+  ; directory from registry data. This supports an old install with no marker.
+  ReadRegStr $0 HKCU "${APP_KEY}" "InstallDir"
+  ReadRegStr $1 HKLM "${APP_KEY}" "InstallDir"
+  ${If} $INSTDIR == $0
+  ${AndIf} $INSTDIR != $1
+    StrCpy $InstallMode "CurrentUser"
+  ${ElseIf} $INSTDIR == $1
+  ${AndIf} $INSTDIR != $0
     StrCpy $InstallMode "AllUsers"
-    ReadRegStr $INSTDIR HKLM "${APP_KEY}" "InstallDir"
   ${Else}
-    ReadRegStr $0 HKCU "${UNINST_KEY}" "InstallMode"
-    ${If} $0 == "AllUsers"
-      StrCpy $InstallMode "AllUsers"
-      ReadRegStr $INSTDIR HKCU "${APP_KEY}" "InstallDir"
-    ${Else}
-      StrCpy $InstallMode "CurrentUser"
-      ReadRegStr $INSTDIR HKCU "${APP_KEY}" "InstallDir"
-    ${EndIf}
+    MessageBox MB_OK|MB_ICONSTOP "This folder does not identify a unique Arbuz Launcher installation." /SD IDOK
+    SetErrorLevel 2
+    Quit
   ${EndIf}
 
   ${If} $InstallMode == "AllUsers"
     ${If} $IsAdmin != 1
+      IfSilent refused_uninstall
       ClearErrors
-      ExecShell "runas" "$INSTDIR\uninstall.exe" "/elevated"
-      ${If} ${Errors}
-        MessageBox MB_OK|MB_ICONSTOP "$(NeedAdmin)"
-      ${EndIf}
+      ExecShell "runas" "$INSTDIR\uninstall.exe" ""
+      IfErrors refused_uninstall
+      Quit
+      refused_uninstall:
+      MessageBox MB_OK|MB_ICONSTOP "$(NeedAdmin)" /SD IDOK
+      SetErrorLevel 2
       Quit
     ${EndIf}
     SetShellVarContext all
@@ -450,34 +475,136 @@ Function RunLauncher
   ${EndIf}
 FunctionEnd
 
+!macro BackupPayload ITEM CHECK
+  ${If} ${FileExists} "$INSTDIR\${CHECK}"
+    ClearErrors
+    Rename "$INSTDIR\${ITEM}" "$BackupDir\${ITEM}"
+    IfErrors install_backup_failed
+  ${EndIf}
+!macroend
+
+!macro PublishPayload ITEM
+  ClearErrors
+  Rename "$StageDir\${ITEM}" "$INSTDIR\${ITEM}"
+  IfErrors install_publish_failed
+!macroend
+
+!macro RestorePayload ITEM CHECK
+  ${If} ${FileExists} "$BackupDir\${CHECK}"
+    ClearErrors
+    Rename "$BackupDir\${ITEM}" "$INSTDIR\${ITEM}"
+  ${EndIf}
+!macroend
+
+!macro RemovePublishedFile ITEM
+  ${IfNot} ${FileExists} "$StageDir\${ITEM}"
+    Delete "$INSTDIR\${ITEM}"
+  ${EndIf}
+!macroend
+
 Section "Install"
   ${If} $InstallMode == "AllUsers"
   ${AndIf} $IsAdmin != 1
-    MessageBox MB_ICONSTOP "$(NeedAdminInstall)"
+    MessageBox MB_OK|MB_ICONSTOP "$(NeedAdminInstall)" /SD IDOK
+    SetErrorLevel 2
     Abort
   ${EndIf}
 
   SetShellVarContext current
   ${If} $InstallMode == "AllUsers"
     SetShellVarContext all
+    ReadRegStr $0 HKCU "${APP_KEY}" "InstallDir"
+  ${Else}
+    ReadRegStr $0 HKLM "${APP_KEY}" "InstallDir"
+  ${EndIf}
+  ${If} $0 != ""
+  ${AndIf} $0 == $INSTDIR
+    MessageBox MB_OK|MB_ICONSTOP "This folder belongs to a different installation scope." /SD IDOK
+    SetErrorLevel 2
+    Abort
   ${EndIf}
 
+  ; Extract and verify on the same volume before touching the installed copy.
   SetOutPath $INSTDIR
-
-  IfFileExists "$INSTDIR\${APP_EXE}" 0 files_free
-    Delete "$INSTDIR\${APP_EXE}"
-    IfFileExists "$INSTDIR\${APP_EXE}" 0 files_free
-      MessageBox MB_ICONSTOP "$(Busy)"
-      Abort
-  files_free:
-
+  ClearErrors
+  GetTempFileName $StageDir "$INSTDIR"
+  IfErrors install_stage_failed
+  Delete "$StageDir"
+  SetOutPath "$StageDir"
   File "/oname=${APP_EXE}" "${ROOT}\src-tauri\target\release\${APP_EXE}"
-  !if /FileExists "${ROOT}\src-tauri\python-runtime\python3.dll"
-    File "/oname=python3.dll" "${ROOT}\src-tauri\python-runtime\python3.dll"
-    File "/oname=python312.dll" "${ROOT}\src-tauri\python-runtime\python312.dll"
-    File "/oname=python312.zip" "${ROOT}\src-tauri\python-runtime\python312.zip"
-  !endif
-  WriteUninstaller "$INSTDIR\uninstall.exe"
+  File "${ROOT}\src-tauri\python-runtime\windows\python3.dll"
+  File "${ROOT}\src-tauri\python-runtime\windows\python312.dll"
+  File "${ROOT}\src-tauri\python-runtime\windows\vcruntime140.dll"
+  File "${ROOT}\src-tauri\python-runtime\windows\vcruntime140_1.dll"
+  WriteUninstaller "$StageDir\uninstall.exe"
+  FileOpen $0 "$StageDir\arbuz-install-scope" w
+  IfErrors install_stage_failed
+  FileWrite $0 "$InstallMode"
+  FileClose $0
+  SetOutPath "$StageDir\python-runtime"
+  File /r "${ROOT}\src-tauri\python-runtime\windows\*.*"
+  IfErrors install_stage_failed
+  IfFileExists "$StageDir\python-runtime\_ssl.pyd" +2
+    Goto install_stage_failed
+  SetOutPath "$INSTDIR"
+  GetTempFileName $BackupDir "$INSTDIR"
+  IfErrors install_stage_failed
+  Delete "$BackupDir"
+  CreateDirectory "$BackupDir"
+  IfErrors install_stage_failed
+
+  !insertmacro BackupPayload "${APP_EXE}" "${APP_EXE}"
+  !insertmacro BackupPayload "python3.dll" "python3.dll"
+  !insertmacro BackupPayload "python312.dll" "python312.dll"
+  !insertmacro BackupPayload "vcruntime140.dll" "vcruntime140.dll"
+  !insertmacro BackupPayload "vcruntime140_1.dll" "vcruntime140_1.dll"
+  !insertmacro BackupPayload "uninstall.exe" "uninstall.exe"
+  !insertmacro BackupPayload "arbuz-install-scope" "arbuz-install-scope"
+  !insertmacro BackupPayload "python-runtime" "python-runtime\*.*"
+
+  !insertmacro PublishPayload "python-runtime"
+  !insertmacro PublishPayload "python3.dll"
+  !insertmacro PublishPayload "python312.dll"
+  !insertmacro PublishPayload "vcruntime140.dll"
+  !insertmacro PublishPayload "vcruntime140_1.dll"
+  !insertmacro PublishPayload "uninstall.exe"
+  !insertmacro PublishPayload "arbuz-install-scope"
+  !insertmacro PublishPayload "${APP_EXE}"
+  RMDir /r "$StageDir"
+  RMDir /r "$BackupDir"
+  Goto install_payload_ready
+
+  install_publish_failed:
+    !insertmacro RemovePublishedFile "${APP_EXE}"
+    !insertmacro RemovePublishedFile "python3.dll"
+    !insertmacro RemovePublishedFile "python312.dll"
+    !insertmacro RemovePublishedFile "vcruntime140.dll"
+    !insertmacro RemovePublishedFile "vcruntime140_1.dll"
+    !insertmacro RemovePublishedFile "uninstall.exe"
+    !insertmacro RemovePublishedFile "arbuz-install-scope"
+    ${IfNot} ${FileExists} "$StageDir\python-runtime\*.*"
+      RMDir /r "$INSTDIR\python-runtime"
+    ${EndIf}
+  install_backup_failed:
+    !insertmacro RestorePayload "${APP_EXE}" "${APP_EXE}"
+    !insertmacro RestorePayload "python3.dll" "python3.dll"
+    !insertmacro RestorePayload "python312.dll" "python312.dll"
+    !insertmacro RestorePayload "vcruntime140.dll" "vcruntime140.dll"
+    !insertmacro RestorePayload "vcruntime140_1.dll" "vcruntime140_1.dll"
+    !insertmacro RestorePayload "uninstall.exe" "uninstall.exe"
+    !insertmacro RestorePayload "arbuz-install-scope" "arbuz-install-scope"
+    !insertmacro RestorePayload "python-runtime" "python-runtime\*.*"
+    ; Preserve any backup that could not be restored.
+    RMDir "$BackupDir"
+  install_stage_failed:
+    SetOutPath "$INSTDIR"
+    ${If} $StageDir != ""
+      RMDir /r "$StageDir"
+    ${EndIf}
+    MessageBox MB_OK|MB_ICONSTOP "$(Busy)" /SD IDOK
+    SetErrorLevel 1
+    Abort
+  install_payload_ready:
 
   ${If} $StartMenuChk == 1
     CreateDirectory "$SMPROGRAMS\${APP_NAME}"
@@ -509,6 +636,10 @@ Section "Uninstall"
   Delete "$INSTDIR\python3.dll"
   Delete "$INSTDIR\python312.dll"
   Delete "$INSTDIR\python312.zip"
+  Delete "$INSTDIR\vcruntime140.dll"
+  Delete "$INSTDIR\vcruntime140_1.dll"
+  Delete "$INSTDIR\arbuz-install-scope"
+  RMDir /r "$INSTDIR\python-runtime"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
 
@@ -520,13 +651,6 @@ Section "Uninstall"
   DeleteRegKey SHCTX "${APP_KEY}"
   DeleteRegKey /ifempty SHCTX "Software\${APP_PUBLISHER}"
 
-  IfSilent keep
-  MessageBox MB_YESNO|MB_ICONQUESTION "$(AskData)" IDNO keep
-    ; Данные лежат рядом с exe, в профиле пользователя и в старом AppData.
-    RMDir /r "${APP_DATA_BESIDE}"
-    RMDir /r "${APP_DATA}"
-    RMDir /r "${APP_DATA_OLD}"
-    StrCmp "$INSTDIR" "${APP_DATA}" 0 keep
-      RMDir /r "$INSTDIR"
-  keep:
+  ; User data may be shared with another install or a portable copy.
+  ; Uninstall only these program files and leave all user data untouched.
 SectionEnd

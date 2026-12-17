@@ -183,6 +183,7 @@ export function PluginsPanel() {
       <div className="sw">
         <span>{t('Система плагинов')}</span>
         <Toggle
+          label={t('Система плагинов')}
           on={enabled}
           onClick={() =>
             useStore.getState().setConfig({
@@ -237,7 +238,7 @@ export function PluginsPanel() {
                   {p.error && <div className="plugin-error">{p.error}</div>}
                 </div>
                 <div className="plugin-actions">
-                  <Toggle on={p.enabled} onClick={() => void toggle(p, !p.enabled)} />
+                  <Toggle label={p.name} on={p.enabled} onClick={() => void toggle(p, !p.enabled)} />
                   <button className="btn sm" onClick={() => void remove(p)}>
                     {t('Удалить')}
                   </button>

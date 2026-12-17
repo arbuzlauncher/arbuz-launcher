@@ -165,6 +165,14 @@ export function AppSettings() {
     <>
       <div className="hd">
         <div className="lb">{t('Настройки')}</div>
+        {s.configSaveError && (
+          <div className="panel" role="alert" style={{ maxWidth: 660, padding: 12, margin: '12px 0' }}>
+            <div>{s.configSaveError}</div>
+            <button type="button" className="btn sm" onClick={() => void flushConfig().catch((e) => s.toastMsg(String(e)))}>
+              {t('Попробовать снова')}
+            </button>
+          </div>
+        )}
         <div className="ttl">{t('Внешний вид и поведение')}</div>
         <div className="tabs" />
       </div>
@@ -311,7 +319,7 @@ export function AppSettings() {
               {TOGGLES.map(([key, label]) => (
                 <div className="sw" key={key}>
                   <span>{t(label)}</span>
-                  <Toggle on={c[key]} onClick={() => set({ [key]: !c[key] } as Partial<Config>)} />
+                  <Toggle label={t(label)} on={c[key]} onClick={() => set({ [key]: !c[key] } as Partial<Config>)} />
                 </div>
               ))}
             </div>
@@ -356,26 +364,26 @@ export function AppSettings() {
         <div className="panel" style={{ padding: '6px 18px', maxWidth: 660 }}>
           <div className="sw">
             <span>{t('Включить темы')}</span>
-            <Toggle on={c.experimentalThemes} onClick={() => set({ experimentalThemes: !c.experimentalThemes, ...(c.experimentalThemes ? { style: 'flat' } : {}) })} />
+            <Toggle label={t('Включить темы')} on={c.experimentalThemes} onClick={() => set({ experimentalThemes: !c.experimentalThemes, ...(c.experimentalThemes ? { style: 'flat' } : {}) })} />
           </div>
           <ThemeEnginePanel />
           <PluginsPanel />
           <div className="sw" style={{ marginTop: 14 }}>
             <span>{t('Защита Fractureiser')}</span>
-            <Toggle on={c.fractureiserGuard} onClick={() => set({ fractureiserGuard: !c.fractureiserGuard })} />
+            <Toggle label={t('Защита Fractureiser')} on={c.fractureiserGuard} onClick={() => set({ fractureiserGuard: !c.fractureiserGuard })} />
           </div>
           <div className="hint" style={{ paddingBottom: 12 }}>
             {t('Проверяет моды при каждом запуске лаунчера, после скачивания и перед стартом игры. Заражённые файлы отправляются в карантин профиля.')}
           </div>
           <div className="sw">
             <span>{t('Включить анимации')}</span>
-            <Toggle on={c.anim.enabled} onClick={() => set({ anim: { ...c.anim, enabled: !c.anim.enabled } })} />
+            <Toggle label={t('Включить анимации')} on={c.anim.enabled} onClick={() => set({ anim: { ...c.anim, enabled: !c.anim.enabled } })} />
           </div>
           {(c.lang === 'ru' || c.lang === 'en') && (
             <>
               <div className="sw">
                 <span>{t('Ускоритель лаунчера')}</span>
-                <Toggle on={c.launcherAccel} onClick={() => set({ launcherAccel: !c.launcherAccel })} />
+                <Toggle label={t('Ускоритель лаунчера')} on={c.launcherAccel} onClick={() => set({ launcherAccel: !c.launcherAccel })} />
               </div>
               <div className="hint" style={{ paddingBottom: 12 }}>
                 {t('Если сборки медленно скачиваются, включите эту функцию.')}
@@ -384,7 +392,7 @@ export function AppSettings() {
           )}
           <div className="sw">
             <span>{t('Использовать прокси')}</span>
-            <Toggle on={c.proxyEnabled} onClick={() => set({ proxyEnabled: !c.proxyEnabled })} />
+            <Toggle label={t('Использовать прокси')} on={c.proxyEnabled} onClick={() => set({ proxyEnabled: !c.proxyEnabled })} />
           </div>
           {c.proxyEnabled && (
             <>
@@ -456,7 +464,7 @@ export function AppSettings() {
           <AiSettings />
           <div className="sw">
             <span>{t('Включить изоляцию')}</span>
-            <Toggle on={c.modIsolationEnabled} onClick={() => set({ modIsolationEnabled: !c.modIsolationEnabled })} />
+            <Toggle label={t('Включить изоляцию')} on={c.modIsolationEnabled} onClick={() => set({ modIsolationEnabled: !c.modIsolationEnabled })} />
           </div>
           <div className="hint" style={{ paddingBottom: 12 }}>
             {t('Игра запускается в песочнице: мод не может писать за пределами папки профиля. На стандартном и жёстком уровнях он ещё и не может запускать другие программы.')}
@@ -464,6 +472,8 @@ export function AppSettings() {
           <div className="sw" style={{ opacity: c.modIsolationEnabled ? 1 : 0.45 }}>
             <span>{t('Запретить буфер обмена')}</span>
             <Toggle
+              label={t('Запретить буфер обмена')}
+              disabled={!c.modIsolationEnabled}
               on={c.modIsolationClipboard}
               onClick={() => {
                 if (c.modIsolationEnabled) set({ modIsolationClipboard: !c.modIsolationClipboard });
@@ -494,7 +504,7 @@ export function AppSettings() {
           </div>
           <div className="sw">
             <span>{t('Сканер модов')}</span>
-            <Toggle on={c.scannerEnabled} onClick={() => set({ scannerEnabled: !c.scannerEnabled })} />
+            <Toggle label={t('Сканер модов')} on={c.scannerEnabled} onClick={() => set({ scannerEnabled: !c.scannerEnabled })} />
           </div>
           <div className="hint" style={{ paddingBottom: 4 }}>
             {t('Перед запуском моды проверяются на подозрительные признаки: отправка данных на сторонние серверы, запуск процессов, обфускация и другое. Отчёт — во вкладке «Безопасность» профиля.')}
@@ -523,7 +533,7 @@ export function AppSettings() {
           </div>
           <div className="sw">
             <span>{t('ИИ-заметки сканера')}</span>
-            <Toggle on={c.aiScanner} onClick={() => set({ aiScanner: !c.aiScanner })} />
+            <Toggle label={t('ИИ-заметки сканера')} on={c.aiScanner} onClick={() => set({ aiScanner: !c.aiScanner })} />
           </div>
           <div className="hint" style={{ paddingBottom: 12 }}>
             {t('Внимание: для подозрительных модов найденные фрагменты кода (строки, имена классов) отправляются на сторонний ИИ-сервис, чтобы получить пояснение. Заметка не влияет на оценку сканера.')}

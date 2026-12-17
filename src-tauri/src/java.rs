@@ -1,6 +1,11 @@
 use crate::error::*;
 use crate::paths;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+type InstallLocks = tokio::sync::Mutex<HashMap<u8, Arc<tokio::sync::Mutex<()>>>>;
+static INSTALL_LOCKS: once_cell::sync::Lazy<InstallLocks> =
+    once_cell::sync::Lazy::new(|| tokio::sync::Mutex::new(HashMap::new()));
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -91,9 +96,14 @@ fn parse_major(text: &str) -> Option<u8> {
 async fn probe(path: &Path) -> Option<(u8, String)> {
     // javaw has no console output; probe its sibling java.exe instead.
     #[cfg(windows)]
-    let path = if path.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("javaw.exe")) {
+    let path = if path
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("javaw.exe"))
+    {
         path.with_file_name("java.exe")
-    } else { path.to_path_buf() };
+    } else {
+        path.to_path_buf()
+    };
     let mut cmd = tokio::process::Command::new(path);
     cmd.arg("-version").kill_on_drop(true);
     // GUI-процесс без этого флага показывает на Windows мигающее окно консоли.
@@ -102,8 +112,14 @@ async fn probe(path: &Path) -> Option<(u8, String)> {
         .await
         .ok()?
         .ok()?;
-    if !out.status.success() { return None; }
-    let text = format!("{}\n{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+    if !out.status.success() {
+        return None;
+    }
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
     let version = text
         .lines()
         .map(|l| l.trim())
@@ -164,7 +180,9 @@ pub async fn detect_javas() -> Res<Vec<JavaInstall>> {
             let p = d.join(n);
             if p.is_file() {
                 let canon = std::fs::canonicalize(&p).unwrap_or(p);
-                if is_java_home(&canon) { cands.push(canon); }
+                if is_java_home(&canon) {
+                    cands.push(canon);
+                }
             }
         }
     }
@@ -196,12 +214,25 @@ pub async fn detect_javas() -> Res<Vec<JavaInstall>> {
 /// Validate an explicitly configured executable before downloading game assets.
 pub async fn verify_java(path: &Path, required: u32) -> Res<()> {
     let Some((major, _)) = probe(path).await else {
-        return err(format!("Не удалось запустить Java по пути {}", path.display()));
+        return err(format!(
+            "Не удалось запустить Java по пути {}",
+            path.display()
+        ));
     };
     if u32::from(major) < required {
-        return err(format!("Выбранный файл Java имеет версию {major}; игре требуется Java {required} или новее"));
+        return err(format!(
+            "Выбранный файл Java имеет версию {major}; игре требуется Java {required} или новее"
+        ));
     }
     Ok(())
+}
+
+/// Managed runtimes follow the actual merged metadata, even if a profile
+/// persisted an older numeric runtime selection before switching versions.
+pub(crate) fn required_major(configured: u8, required: u32) -> Res<u8> {
+    u8::try_from(required)
+        .map(|major| configured.max(major))
+        .map_err(|_| AppError::Msg(format!("Лаунчер не поддерживает Java {required}")))
 }
 
 /// Скачивание и распаковка JRE Adoptium, если нужной версии нет локально.
@@ -213,6 +244,11 @@ pub async fn ensure_java(
     lo: f32,
     hi: f32,
 ) -> Res<PathBuf> {
+    let lock = {
+        let mut locks = INSTALL_LOCKS.lock().await;
+        Arc::clone(locks.entry(major).or_default())
+    };
+    let _operation = lock.lock().await;
     if let Some(j) = detect_javas().await?.into_iter().find(|j| j.major == major) {
         return Ok(PathBuf::from(j.path));
     }
@@ -262,9 +298,14 @@ pub async fn ensure_java(
     if pkg.checksum.len() != 64 || !pkg.checksum.bytes().all(|b| b.is_ascii_hexdigit()) {
         return err("Adoptium не отдал контрольную сумму JRE");
     }
-    let ext = if pkg.link.ends_with(".tar.gz") { "tar.gz" } else { "zip" };
+    let ext = if pkg.link.ends_with(".tar.gz") {
+        "tar.gz"
+    } else {
+        "zip"
+    };
 
-    let tmp = paths::tmp_dir().join(format!("java{major}.{ext}"));
+    let stage = Arc::new(paths::TempDir::new_in(&paths::runtimes_dir(), "jre")?);
+    let tmp = stage.path().join(format!("java{major}.{ext}"));
     crate::http::download_all(
         app,
         http,
@@ -281,27 +322,51 @@ pub async fn ensure_java(
     )
     .await?;
 
-    let dest = paths::java_dir(major);
-    tokio::fs::create_dir_all(&dest).await?;
-
-    let tmp2 = tmp.clone();
-    let dest2 = dest.clone();
+    let unpacked = stage.path().join("unpacked");
+    tokio::fs::create_dir(&unpacked).await?;
+    let unpacked_for_worker = unpacked.clone();
+    let staging_for_worker = Arc::clone(&stage);
     let found = tokio::task::spawn_blocking(move || -> Res<Option<PathBuf>> {
-        unpack(&tmp2, &dest2)?;
-        Ok(find_java(&dest2))
+        // If the launch is cancelled, keep this private staging directory
+        // alive until the blocking extractor finishes; it cannot publish.
+        let _keep_stage = staging_for_worker;
+        unpack(&tmp, &unpacked_for_worker)?;
+        Ok(find_java(&unpacked_for_worker))
     })
     .await??;
 
-    let _ = tokio::fs::remove_file(&tmp).await;
-
-    match found {
-        Some(p) => {
-            let Some((actual, _)) = probe(&p).await else { return err("Скачанная Java не запускается"); };
-            if actual != major { return err(format!("Нужна Java {major}, но найдена {actual}")); }
-            Ok(p)
-        },
-        None => err("Не удалось найти java после распаковки"),
+    let candidate =
+        found.ok_or_else(|| AppError::Msg("Не удалось найти java после распаковки".into()))?;
+    let Some((actual, _)) = probe(&candidate).await else {
+        return err("Скачанная Java не запускается");
+    };
+    if actual != major {
+        return err(format!("Нужна Java {major}, но найдена {actual}"));
     }
+    let rel = candidate
+        .strip_prefix(&unpacked)
+        .map_err(|_| AppError::Msg("Некорректный путь установленной Java".into()))?;
+    let dest = paths::java_dir(major);
+    let previous = stage.path().join("previous");
+    // No await inside this commit step: cancellation never strands the old
+    // runtime between the backup and publish renames.
+    let backup = match std::fs::rename(&dest, &previous) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    if let Err(e) = std::fs::rename(&unpacked, &dest) {
+        if backup && std::fs::rename(&previous, &dest).is_err() {
+            let recovery = stage.path().to_path_buf();
+            std::mem::forget(stage);
+            return err(format!(
+                "{e}. Прежняя Java сохранена в {}",
+                recovery.display()
+            ));
+        }
+        return Err(e.into());
+    }
+    Ok(dest.join(rel))
 }
 
 /// Распаковка архива по расширению: `.zip` или `.tar.gz`.
@@ -383,19 +448,23 @@ mod probe_tests {
     use super::*;
     #[test]
     fn version_strings() {
-        assert_eq!(parse_major("java version \"1.8.0_312\""),Some(8));
-        assert_eq!(parse_major("openjdk version \"21.0.6\""),Some(21));
-        assert_eq!(parse_major("openjdk version \"25-ea\""),Some(25));
-        assert_eq!(parse_major("not java"),None);
+        assert_eq!(parse_major("java version \"1.8.0_312\""), Some(8));
+        assert_eq!(parse_major("openjdk version \"21.0.6\""), Some(21));
+        assert_eq!(parse_major("openjdk version \"25-ea\""), Some(25));
+        assert_eq!(parse_major("not java"), None);
     }
     #[cfg(unix)]
     #[tokio::test]
     async fn probe_checks_status_and_both_streams() {
         use std::os::unix::fs::PermissionsExt;
-        let p = std::env::temp_dir().join(format!("arbuz-probe-test-{}",std::process::id()));
-        std::fs::write(&p, "#!/bin/sh\necho warning >&2\necho 'openjdk version \"21.0.6\"'\nexit 0\n").unwrap();
-        std::fs::set_permissions(&p,std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(probe(&p).await.unwrap().0,21);
+        let p = std::env::temp_dir().join(format!("arbuz-probe-test-{}", std::process::id()));
+        std::fs::write(
+            &p,
+            "#!/bin/sh\necho warning >&2\necho 'openjdk version \"21.0.6\"'\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(probe(&p).await.unwrap().0, 21);
         std::fs::write(&p, "#!/bin/sh\necho 'openjdk version \"21.0.6\"'\nexit 1\n").unwrap();
         assert!(probe(&p).await.is_none());
         std::fs::remove_file(p).unwrap();

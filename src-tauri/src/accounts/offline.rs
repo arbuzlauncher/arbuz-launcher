@@ -40,6 +40,7 @@ pub async fn add(name: &str) -> Res<Account> {
         kind: AccountKind::Offline,
         name: name.to_string(),
         note: "без интернета".to_string(),
+        plugin_provider: None,
     };
     super::add(acc.clone()).await?;
     super::set_active(&acc.id).await?;

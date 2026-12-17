@@ -24,7 +24,7 @@ pub struct AppState {
     /// Живой монитор: один sysinfo::System на процесс, чтобы cpu_usage
     /// считался между опросами, а не с нуля.
     pub monitor: std::sync::Mutex<sysinfo::System>,
-    pub ms_cancel: AtomicBool,
+    pub(crate) ms_login: Mutex<crate::accounts::microsoft::MsLoginState>,
     /// Включён ли «Ускоритель лаунчера» (локальный прокси с фрагментацией).
     pub launcher_accel: Arc<AtomicBool>,
 }
@@ -90,7 +90,7 @@ impl AppState {
             profile_operations: Mutex::new(HashMap::new()),
             game_pids: Mutex::new(HashMap::new()),
             monitor: std::sync::Mutex::new(sysinfo::System::new()),
-            ms_cancel: AtomicBool::new(false),
+            ms_login: Mutex::new(Default::default()),
             launcher_accel,
         }
     }

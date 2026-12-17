@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import { create } from 'zustand';
 import { convertFileSrc } from '@tauri-apps/api/core';
-import { api, type Account, type CatalogItem, type Config, type ContentItem, type Instance, type JavaInstall, type LauncherUpdate, type McVersion, type NewsItem, type Skin, type World } from './lib/api';
+import { api, type Account, type CatalogItem, type Config, type ContentItem, type Instance, type InstancePatch, type JavaInstall, type LauncherUpdate, type McVersion, type NewsItem, type Skin, type World } from './lib/api';
 import type { ArtTheme } from './lib/art';
 import { DEFAULT_CUSTOM, normStyle } from './lib/theme';
 import { cachedAnim } from './lib/anim';
@@ -87,6 +87,7 @@ export interface StoreState {
   /** id аккаунта -> скин (null = скина нет, рисуется Стив). */
   skins: Record<string, Skin | null>;
   config: Config;
+  configSaveError: string | null;
   javas: JavaInstall[];
   systemRamMb: number;
   dataRoot: string;
@@ -151,10 +152,8 @@ export interface StoreState {
   bv: string;
   /** Сортировка каталога: relevance | downloads | newest | updated. */
   bs: string;
-  /** Загруженные результаты каталога и их общее число. */
-  cat: CatalogItem[];
-  catTotal: number;
-  catBusy: boolean;
+  /** Проект, открытый с главной; каталог забирает его при входе. */
+  catalogTarget: CatalogItem | null;
   /** Прогресс установки сборки (id = "pack"). */
   packPct: number | null;
   packName: string;
@@ -174,18 +173,14 @@ export interface StoreState {
   toastMsg: (m: string) => void;
 }
 
-/** Таймер отложенной записи config.json (слайдеры и переключатели). */
+/** Failed saves remain dirty; callers that depend on the settings wait for a real commit. */
 let cfgTimer: number | undefined;
-/** Очередь записей: старый снимок не должен обогнать новый. */
-let cfgChain: Promise<void> = Promise.resolve();
+let cfgWrite: Promise<void> | undefined;
+let cfgRevision = 0;
+let cfgCommitted = 0;
 
-function saveConfig(cfg: Config): Promise<void> {
-  cfgChain = cfgChain.then(() =>
-    api.setConfig(cfg).catch((e) => {
-      useStore.getState().toastMsg(String(e));
-    }),
-  );
-  return cfgChain;
+function noteSaveError(error: unknown) {
+  useStore.getState().toastMsg(String(error));
 }
 
 let profileRequest = 0;
@@ -225,6 +220,7 @@ export const useStore = create<StoreState>((set, get) => {
   accounts: [],
   skins: {},
   config: DEFAULT_CONFIG,
+  configSaveError: null,
   javas: [],
   systemRamMb: 16384,
   dataRoot: '',
@@ -265,9 +261,7 @@ export const useStore = create<StoreState>((set, get) => {
   tgt: null,
   bv: '',
   bs: 'relevance',
-  cat: [],
-  catTotal: 0,
-  catBusy: false,
+  catalogTarget: null,
   packPct: null,
   packName: '',
 
@@ -291,14 +285,9 @@ export const useStore = create<StoreState>((set, get) => {
 
   set: setSafe,
   setConfig: (cfg) => {
-    // Немедленное сохранение отменяет отложенное, иначе старый снимок
-    // конфига может лечь на диск поверх нового.
-    if (cfgTimer) {
-      window.clearTimeout(cfgTimer);
-      cfgTimer = undefined;
-    }
     set({ config: cfg });
-    void saveConfig(cfg);
+    cfgRevision++;
+    void flushConfig().catch(noteSaveError);
   },
   toastMsg: (m) => {
     set({ toast: m });
@@ -312,19 +301,38 @@ export const useStore = create<StoreState>((set, get) => {
 /** Обновляет конфиг в UI сразу, а на диск пишет с задержкой (для слайдеров). */
 export function setConfigLive(cfg: Config): void {
   useStore.getState().set({ config: cfg });
-  if (cfgTimer) window.clearTimeout(cfgTimer);
+  cfgRevision++;
+  if (cfgTimer !== undefined) window.clearTimeout(cfgTimer);
   cfgTimer = window.setTimeout(() => {
     cfgTimer = undefined;
-    void saveConfig(useStore.getState().config);
+    void flushConfig().catch(noteSaveError);
   }, 300);
 }
 
-/** Досрочно пишет отложенный конфиг — перед закрытием окна или уходом в фон. */
-export function flushConfig(): Promise<void> {
-  if (!cfgTimer) return cfgChain;
-  window.clearTimeout(cfgTimer);
+/** Flush every pending edit, propagating failure instead of continuing on stale state. */
+export async function flushConfig(): Promise<void> {
+  if (cfgTimer !== undefined) window.clearTimeout(cfgTimer);
   cfgTimer = undefined;
-  return saveConfig(useStore.getState().config);
+  while (cfgWrite || cfgCommitted !== cfgRevision) {
+    if (cfgWrite) {
+      await cfgWrite;
+      continue;
+    }
+    const rev = cfgRevision;
+    const write = api.setConfig(useStore.getState().config).then(() => {
+      cfgCommitted = rev;
+      if (rev === cfgRevision) useStore.getState().set({ configSaveError: null });
+    }, (error) => {
+      useStore.getState().set({ configSaveError: String(error) });
+      throw error;
+    });
+    cfgWrite = write;
+    try {
+      await write;
+    } finally {
+      if (cfgWrite === write) cfgWrite = undefined;
+    }
+  }
 }
 
 /** Показывает подтверждение внутри лаунчера и ждёт ответа пользователя. */
@@ -378,56 +386,92 @@ export function useArtTheme(): ArtTheme {
 }
 
 const instTimers = new Map<string, number>();
+const instDirty = new Map<string, InstancePatch>();
+const instInFlight = new Map<string, InstancePatch>();
 const instWrites = new Map<string, Promise<void>>();
+const instGeneration = new Map<string, number>();
 
-function persistInstance(next: Instance): Promise<void> {
-  const prior = instWrites.get(next.id) ?? Promise.resolve();
-  const write = prior.catch(() => {}).then(() => api.updateInstance(next)).then(() => {});
-  instWrites.set(next.id, write);
-  const cleanup = () => { if (instWrites.get(next.id) === write) instWrites.delete(next.id); };
-  void write.then(cleanup, cleanup);
-  return write;
-}
-
-/** Дожидается последнего сохранения перед сканированием или запуском. */
-export function flushInstance(id: string): Promise<void> {
+function clearInstanceTimer(id: string) {
   const timer = instTimers.get(id);
-  if (!timer) return instWrites.get(id) ?? Promise.resolve();
-  window.clearTimeout(timer);
+  if (timer !== undefined) window.clearTimeout(timer);
   instTimers.delete(id);
-  const next = useStore.getState().instances.find(i => i.id === id);
-  return next ? persistInstance(next) : Promise.resolve();
 }
 
-/** Мгновенно обновляет профиль в состоянии и сохраняет его с задержкой 300 мс. */
-export function saveInstance(next: Instance): void {
-  const st = useStore.getState();
-  st.set({ instances: st.instances.map((i) => (i.id === next.id ? next : i)) });
-  const prev = instTimers.get(next.id);
-  if (prev) window.clearTimeout(prev);
-  instTimers.set(
-    next.id,
-    window.setTimeout(() => {
-      instTimers.delete(next.id);
-      persistInstance(next).catch((e) => useStore.getState().toastMsg(String(e)));
-    }, 300),
-  );
-}
-
-/** Отменяет отложенную запись профиля (перед удалением профиля). */
-export function cancelSave(id: string): void {
-  const t = instTimers.get(id);
-  if (t) {
-    window.clearTimeout(t);
-    instTimers.delete(id);
+/** Serial per-profile, field-scoped writes. Failed patches remain retryable. */
+export async function flushInstance(id: string): Promise<void> {
+  clearInstanceTimer(id);
+  for (;;) {
+    const active = instWrites.get(id);
+    if (active) {
+      await active;
+      continue;
+    }
+    const patch = instDirty.get(id);
+    if (!patch) return;
+    if (!useStore.getState().instances.some((i) => i.id === id)) {
+      instDirty.delete(id);
+      return;
+    }
+    instDirty.delete(id);
+    instInFlight.set(id, patch);
+    const generation = instGeneration.get(id);
+    const write = api.updateInstance(id, patch);
+    instWrites.set(id, write);
+    try {
+      await write;
+    } catch (error) {
+      if (generation === instGeneration.get(id)) {
+        instDirty.set(id, { ...patch, ...instDirty.get(id) });
+      }
+      throw error;
+    } finally {
+      if (instWrites.get(id) === write) {
+        instWrites.delete(id);
+        instInFlight.delete(id);
+      }
+    }
   }
 }
 
-/** Записывает профиль, возвращённый командой, и сбрасывает кэш его иконки. */
+/** Awaited from the close button and backend exit handshake, not just pagehide. */
+export async function flushPendingSaves(): Promise<void> {
+  const profiles = new Set([...instDirty.keys(), ...instWrites.keys()]);
+  await Promise.all([flushConfig(), ...Array.from(profiles, flushInstance)]);
+}
+
+export function saveInstance(id: string, patch: InstancePatch): void {
+  const st = useStore.getState();
+  if (!st.instances.some((i) => i.id === id)) return;
+  st.set({ instances: st.instances.map((i) => (i.id === id ? { ...i, ...patch } : i)) });
+  instDirty.set(id, { ...instDirty.get(id), ...patch });
+  clearInstanceTimer(id);
+  instTimers.set(id, window.setTimeout(() => {
+    instTimers.delete(id);
+    void flushInstance(id).catch(noteSaveError);
+  }, 300));
+}
+
+/** In-flight writes are serialized with deletion in the backend. */
+export function cancelSave(id: string): void {
+  clearInstanceTimer(id);
+  instDirty.delete(id);
+  instGeneration.set(id, (instGeneration.get(id) ?? 0) + 1);
+}
+
+function withPendingInstanceEdits(next: Instance): Instance {
+  return { ...next, ...instInFlight.get(next.id), ...instDirty.get(next.id) };
+}
+
+export function mergePendingInstanceEdits(list: Instance[]): Instance[] {
+  return list.map(withPendingInstanceEdits);
+}
+
+/** Reflect backend metadata without discarding still-pending local edits. */
 export function applyInstance(next: Instance): void {
   const st = useStore.getState();
+  const merged = withPendingInstanceEdits(next);
   st.set({
-    instances: st.instances.map((i) => (i.id === next.id ? next : i)),
+    instances: st.instances.map((i) => (i.id === next.id ? merged : i)),
     iconBust: { ...st.iconBust, [next.id]: (st.iconBust[next.id] ?? 0) + 1 },
   });
 }

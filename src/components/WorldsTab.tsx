@@ -4,7 +4,7 @@ import { art, artCols } from '../lib/art';
 import type { Instance, World } from '../lib/api';
 import { fmtRelative } from '../lib/format';
 import { useT } from '../lib/i18n';
-import { playInstance } from '../lib/launch';
+import { isRunning, startProfile } from '../lib/launch';
 import { useArtTheme, useStore } from '../store';
 
 /** Картинка мира: у level.dat нет биома, поэтому берём биом профиля. */
@@ -19,6 +19,7 @@ const WorldRow = memo(function WorldRow({
 }) {
   const theme = useArtTheme();
   const t = useT();
+  const running = useStore((state) => isRunning(state, inst.id));
   const svg = useMemo(
     () => art(inst.biome, index * 9 + (inst.created % 100000), 288, 180, 12, artCols(inst.biome, index, theme)),
     [inst.biome, inst.created, index, theme],
@@ -36,7 +37,7 @@ const WorldRow = memo(function WorldRow({
           {world.mode} · {fmtRelative(Math.floor(world.lastPlayedMs / 1000)).toLowerCase()} · saves/{world.dir}
         </div>
       </div>
-      <button className="btn sm" onClick={() => void playInstance(inst.id, world.dir)}>
+      <button className="btn sm" disabled={running} onClick={() => void startProfile(inst.id, world.dir)}>
         {t('Играть')}
       </button>
     </div>

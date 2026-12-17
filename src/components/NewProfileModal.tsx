@@ -28,10 +28,9 @@ export function NewProfileModal({ open, onClose }: { open: boolean; onClose: () 
       const preset = BUILTIN_ICONS.length
         ? BUILTIN_ICONS[Math.floor(Math.random() * BUILTIN_ICONS.length)].id
         : null;
-      const withIcon = { ...inst, iconPreset: preset };
       const st = useStore.getState();
-      st.set({ instances: [...st.instances, withIcon], sel: withIcon.id });
-      saveInstance(withIcon);
+      st.set({ instances: [...st.instances, inst], sel: inst.id });
+      saveInstance(inst.id, { iconPreset: preset });
       setName('');
       setVersion('');
       onClose();

@@ -299,9 +299,38 @@ fn valid_icon_name(name: &str) -> bool {
         && crate::content::safe_rel(name).is_some()
 }
 
+const EDITABLE_INSTANCE_FIELDS: &[&str] = &[
+    "name", "mcVersion", "loader", "loaderVersion", "biome", "iconPreset", "wallpaper",
+    "ramMinMb", "ramMaxMb", "javaMajor", "javaPath", "jvmArgs", "width", "height",
+    "fullscreen", "scannerMode",
+];
+
+fn merge_instance_patch(
+    instance: &Instance,
+    patch: &serde_json::Map<String, serde_json::Value>,
+) -> Res<Instance> {
+    let mut object = serde_json::to_value(instance)?;
+    let fields = object.as_object_mut().ok_or_else(|| AppError::Msg("Некорректный профиль".into()))?;
+    for (key, value) in patch {
+        if !EDITABLE_INSTANCE_FIELDS.contains(&key.as_str()) {
+            return err(format!("Недопустимое поле профиля: {key}"));
+        }
+        fields.insert(key.clone(), value.clone());
+    }
+    Ok(serde_json::from_value(object)?)
+}
+
 #[tauri::command]
-pub async fn update_instance(mut instance: Instance) -> Res<()> {
-    paths::validate_instance_id(&instance.id)?;
+pub async fn update_instance(
+    state: State<'_, AppState>,
+    id: String,
+    patch: serde_json::Map<String, serde_json::Value>,
+) -> Res<()> {
+    paths::validate_instance_id(&id)?;
+    let operation = state.lock_profile_operation(&id).await;
+    // Do not recreate a removed profile or overwrite state managed by launch/import.
+    let original = store::read_instance(&id).await?;
+    let mut instance = merge_instance_patch(&original, &patch)?;
     let hook = crate::plugins::call_hook(
         "instance.update.before",
         &serde_json::to_value(&instance).unwrap_or_default(),
@@ -313,23 +342,24 @@ pub async fn update_instance(mut instance: Instance) -> Res<()> {
         if r.result.get("cancel").and_then(|v| v.as_bool()).unwrap_or(false) {
             return err("Изменение профиля отменено плагином");
         }
-        if let Some(v) = r.result.get("instance") {
-            if let Ok(next) = serde_json::from_value::<Instance>(v.clone()) {
-                instance = next;
-            }
+        if let Some(fields) = r.result.get("instance").and_then(|v| v.as_object()) {
+            // Hooks may change settings, but cannot redirect a write or replace
+            // runtime-owned metadata from a stale plugin snapshot.
+            let editable = fields.iter()
+                .filter(|(key, _)| EDITABLE_INSTANCE_FIELDS.contains(&key.as_str()))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            instance = merge_instance_patch(&instance, &editable)?;
         }
     }
-    paths::validate_instance_id(&instance.id)?;
-    validate_java_path(instance.java_path.as_deref().unwrap_or("")).await?;
+    if instance.java_path != original.java_path {
+        validate_java_path(instance.java_path.as_deref().unwrap_or("")).await?;
+    }
     if instance.jvm_args.contains('\0') {
         return err("Недопустимые JVM-аргументы");
     }
-    if let Some(icon) = &instance.icon {
-        if !valid_icon_name(icon) {
-            return err("Некорректное имя иконки профиля");
-        }
-    }
-    store::write_json_atomic(&paths::instance_json(&instance.id), &instance).await?;
+    store::write_instance(&instance).await?;
+    drop(operation);
     let _ = crate::plugins::call_hook(
         "instance.update.after",
         &serde_json::to_value(&instance).unwrap_or_default(),
@@ -353,7 +383,6 @@ pub async fn set_instance_game_dir(state: State<'_, AppState>, id: String, path:
     }
     let mut inst = store::read_instance(&id).await?;
     crate::gamedir::switch(&mut inst, path.as_deref()).await?;
-    store::write_instance(&inst).await?;
     drop(operation);
     crate::plugins::hook(
         "instance.game_dir.after",
@@ -391,7 +420,7 @@ pub async fn delete_instance(state: State<'_, AppState>, id: String) -> Res<()> 
 }
 
 #[tauri::command]
-pub async fn set_instance_icon(id: String, source_path: String) -> Res<Instance> {
+pub async fn set_instance_icon(state: State<'_, AppState>, id: String, source_path: String) -> Res<Instance> {
     paths::validate_instance_id(&id)?;
     let src = std::path::PathBuf::from(&source_path);
     if source_path.contains("..") || !src.is_absolute() {
@@ -410,6 +439,7 @@ pub async fn set_instance_icon(id: String, source_path: String) -> Res<Instance>
         _ => return err("Файл иконки не найден"),
     }
 
+    let operation = state.lock_profile_operation(&id).await;
     let mut instance = store::read_instance(&id).await?;
 
     if let Some(old) = instance.icon.clone() {
@@ -427,7 +457,8 @@ pub async fn set_instance_icon(id: String, source_path: String) -> Res<Instance>
     tokio::fs::copy(&src, &dst).await?;
 
     instance.icon = Some(file);
-    store::write_json_atomic(&paths::instance_json(&id), &instance).await?;
+    store::write_instance(&instance).await?;
+    drop(operation);
     crate::plugins::hook(
         "instance.icon.after",
         serde_json::json!({ "id": id, "instance": &instance }),
@@ -446,6 +477,7 @@ pub async fn set_instance_icon_url(state: State<'_, AppState>, id: String, url: 
     if bytes.is_empty() || bytes.len() > 4 * 1024 * 1024 {
         return err("Иконка слишком большая");
     }
+    let operation = state.lock_profile_operation(&id).await;
     let mut instance = store::read_instance(&id).await?;
     if let Some(old) = instance.icon.clone() {
         if valid_icon_name(&old) {
@@ -458,7 +490,8 @@ pub async fn set_instance_icon_url(state: State<'_, AppState>, id: String, url: 
     tokio::fs::create_dir_all(paths::instance_dir(&id)).await?;
     tokio::fs::write(&dst, &bytes).await?;
     instance.icon = Some(file);
-    store::write_json_atomic(&paths::instance_json(&id), &instance).await?;
+    store::write_instance(&instance).await?;
+    drop(operation);
     crate::plugins::hook(
         "instance.icon.after",
         serde_json::json!({ "id": id, "instance": &instance, "url": url }),
@@ -467,8 +500,9 @@ pub async fn set_instance_icon_url(state: State<'_, AppState>, id: String, url: 
 }
 
 #[tauri::command]
-pub async fn clear_instance_icon(id: String) -> Res<Instance> {
+pub async fn clear_instance_icon(state: State<'_, AppState>, id: String) -> Res<Instance> {
     paths::validate_instance_id(&id)?;
+    let operation = state.lock_profile_operation(&id).await;
     let mut instance = store::read_instance(&id).await?;
     if let Some(old) = instance.icon.take() {
         if valid_icon_name(&old) {
@@ -478,7 +512,8 @@ pub async fn clear_instance_icon(id: String) -> Res<Instance> {
             }
         }
     }
-    store::write_json_atomic(&paths::instance_json(&id), &instance).await?;
+    store::write_instance(&instance).await?;
+    drop(operation);
     crate::plugins::hook(
         "instance.icon.after",
         serde_json::json!({ "id": id, "instance": &instance, "cleared": true }),
@@ -557,4 +592,32 @@ pub fn get_system_ram_mb() -> u64 {
     let mut sys = sysinfo::System::new();
     sys.refresh_memory();
     sys.total_memory() / 1024 / 1024
+}
+
+#[cfg(test)]
+mod profile_patch_tests {
+    use super::*;
+    #[test]
+    fn normal_edit_keeps_runtime_metadata_and_refuses_managed_keys() {
+        let saved: Instance = serde_json::from_value(serde_json::json!({
+            "id": "p", "name": "Original", "mcVersion": "1.21.1", "loader": "vanilla",
+            "loaderVersion": null, "biome": "plains", "icon": null, "ramMinMb": 512,
+            "ramMaxMb": 2048, "javaMajor": 21, "javaPath": null, "jvmArgs": "",
+            "width": 960, "height": 600, "fullscreen": false, "playtimeSec": 222,
+            "playtimeDays": {}, "lastPlayed": 27, "created": 3, "gameDir": "/latest",
+            "pack": {"source": "modrinth", "projectId": "p", "versionId": "v2", "versionName": "2"}
+        })).unwrap();
+        let rename = serde_json::json!({"name": "Edited"});
+        let next = merge_instance_patch(&saved, rename.as_object().unwrap()).unwrap();
+        assert_eq!(next.name, "Edited");
+        assert_eq!(next.playtime_sec, 222);
+        assert_eq!(next.last_played, Some(27));
+        assert_eq!(next.game_dir.as_deref(), Some("/latest"));
+        assert_eq!(next.pack.unwrap().version_id, "v2");
+        for key in ["id", "gameDir", "pack", "playtimeSec", "lastPlayed"] {
+            let mut denied = serde_json::Map::new();
+            denied.insert(key.into(), serde_json::Value::Null);
+            assert!(merge_instance_patch(&saved, &denied).is_err());
+        }
+    }
 }

@@ -12,6 +12,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom};
+use tauri::Manager;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -144,11 +146,43 @@ fn default_rules() -> Vec<Rule> {
         r("registry", "error", &["registry remapping", "missing registry", "unknown registry"], "Ошибка реестра", "Мод удалил или переименовал registry-элемент. Не удаляйте моды из существующего мира без необходимости.", &[("open_conflicts", "Проверить моды")]),
         r("optifine-sodium", "warn", &["optifine", "sodium"], "OptiFine и Sodium вместе", "Эти моды конфликтуют. Оставьте один оптимизатор.", &[("open_conflicts", "Открыть конфликты")]),
         r("stack-overflow", "error", &["stackoverflowerror"], "Переполнение стека", "Рекурсия в моде или несовместимая версия. Отключите подозрительный мод.", &[("open_conflicts", "Проверить моды")]),
-        r("loader-version", "error", &["fabric loader", "forge version", "neoforge version", "incompatible loader"], "Неподходящий загрузчик", "Версия загрузчика не подходит к версии игры или модам. Переустановите загрузчик.", &[("reinstall_loader", "Переустановить загрузчик")]),
+        r("loader-version", "error", LOADER_MISMATCH_PATTERNS, "Неподходящий загрузчик", "Версия загрузчика не подходит к версии игры или модам. Сверьте настройки профиля и требования модов.", &[("open_loader_settings", "Проверить версию загрузчика")]),
         r("mod-loading", "error", &["mod loading error", "failed to load mod", "error loading mod"], "Ошибка загрузки мода", "Один из модов не загрузился. Смотрите строку Caused by и отключите виновника.", &[("open_conflicts", "Найти мод")]),
         r("exception-thread", "warn", &["exception in thread"], "Исключение в потоке", "В логе есть исключение. Откройте полный отчёт и проверьте стек.", &[("open_crash_reports", "Открыть отчёт")]),
         r("fatal", "error", &["a fatal error", "fatal error"], "Критическая ошибка", "Игра завершилась с критической ошибкой. Проверьте crash-report.", &[("open_crash_reports", "Открыть отчёт")]),
     ]
+}
+
+const LOADER_MISMATCH_PATTERNS: &[&str] = &[
+    "incompatible loader",
+    "incompatible fabric loader",
+    "incompatible forge version",
+    "incompatible neoforge version",
+    "requires a newer version of fabric loader",
+    "requires a newer version of forge",
+    "requires a newer version of neoforge",
+    "not compatible with fabric loader",
+];
+
+fn normalize_legacy_rules(list: &mut [Rule]) {
+    for rule in list.iter_mut().filter(|r| r.id == "loader-version") {
+        rule.patterns.retain(|p| !matches!(
+            p.trim().to_ascii_lowercase().as_str(),
+            "fabric loader" | "forge version" | "neoforge version"
+        ));
+        if rule.patterns.is_empty() {
+            rule.patterns = LOADER_MISMATCH_PATTERNS.iter().map(|s| s.to_string()).collect();
+        }
+        let mut changed_fix = false;
+        for fix in rule.fixes.iter_mut().filter(|f| f.kind == "reinstall_loader") {
+            fix.kind = "open_loader_settings".to_owned();
+            fix.label = "Проверить версию загрузчика".to_owned();
+            changed_fix = true;
+        }
+        if changed_fix {
+            rule.detail = "Сверьте версию загрузчика в профиле с требованиями Minecraft и модов.".to_owned();
+        }
+    }
 }
 
 fn load_rules() -> Vec<Rule> {
@@ -156,6 +190,7 @@ fn load_rules() -> Vec<Rule> {
         if let Ok(mut list) = serde_json::from_str::<Vec<Rule>>(&raw) {
             list.retain(|r| !r.id.is_empty() && !r.patterns.is_empty());
             if !list.is_empty() {
+                normalize_legacy_rules(&mut list);
                 return list;
             }
         }
@@ -164,50 +199,58 @@ fn load_rules() -> Vec<Rule> {
 }
 
 fn newest_log(id: &str) -> Option<(PathBuf, String)> {
-    let game = paths::instance_minecraft_dir(id);
-    let crash_dir = game.join("crash-reports");
-    let mut best: Option<(SystemTime, PathBuf, String)> = None;
-    if let Ok(rd) = std::fs::read_dir(&crash_dir) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if !p.is_file() || p.extension().and_then(|x| x.to_str()) != Some("txt") {
-                continue;
-            }
-            let mt = e.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
-            if best.as_ref().map(|(b, _, _)| mt > *b).unwrap_or(true) {
-                best = Some((mt, p, "crash-report".into()));
-            }
-        }
+    newest_log_in(&paths::instance_minecraft_dir(id))
+}
+
+fn newest_log_in(game: &Path) -> Option<(PathBuf, String)> {
+    fn candidate(path: PathBuf, source: &'static str) -> Option<(SystemTime, PathBuf, &'static str)> {
+        let metadata = std::fs::metadata(&path).ok()?;
+        metadata.is_file().then(|| (metadata.modified().unwrap_or(UNIX_EPOCH), path, source))
     }
-    if best.is_some() {
-        return best.map(|(_, p, s)| (p, s));
-    }
-    for (name, source) in [("latest.log", "latest-log"), ("debug.log", "debug-log")] {
-        let p = game.join("logs").join(name);
-        if p.is_file() {
-            return Some((p, source.into()));
-        }
-    }
-    None
+
+    let latest = candidate(game.join("logs/latest.log"), "latest-log")
+        .or_else(|| candidate(game.join("logs/debug.log"), "debug-log"));
+    let crashes = std::fs::read_dir(game.join("crash-reports")).ok().into_iter()
+        .flatten().flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|x| x.to_str()) == Some("txt"))
+        .filter_map(|path| candidate(path, "crash-report"));
+    latest.into_iter().chain(crashes)
+        .max_by_key(|(mtime, _, _)| *mtime)
+        .map(|(_, path, source)| (path, source.to_string()))
 }
 
 fn read_capped(path: &Path, max: usize) -> String {
-    let Ok(bytes) = std::fs::read(path) else {
-        return String::new();
-    };
-    let slice = if bytes.len() > max { &bytes[..max] } else { &bytes[..] };
-    let end = std::str::from_utf8(slice)
-        .map(|_| slice.len())
-        .unwrap_or_else(|e| e.valid_up_to());
-    String::from_utf8_lossy(&slice[..end]).to_string()
+    fn read(path: &Path, max: usize) -> std::io::Result<String> {
+        let mut file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        let mut bytes = Vec::new();
+        if len <= max as u64 {
+            file.take(max as u64).read_to_end(&mut bytes)?;
+            return Ok(String::from_utf8_lossy(&bytes).into_owned());
+        }
+        let head = max / 4;
+        let tail = max - head;
+        (&mut file).take(head as u64).read_to_end(&mut bytes)?;
+        let head = String::from_utf8_lossy(&bytes).into_owned();
+        bytes.clear();
+        file.seek(SeekFrom::Start(len - tail as u64))?;
+        file.take(tail as u64).read_to_end(&mut bytes)?;
+        Ok(format!("{head}\n[... часть лога опущена ...]\n{}", String::from_utf8_lossy(&bytes)))
+    }
+    read(path, max).unwrap_or_default()
 }
 
 /// Применяет правила к тексту лога.
 pub fn analyze_text(text: &str) -> Vec<LogFinding> {
+    analyze_with_rules(text, load_rules())
+}
+
+fn analyze_with_rules(text: &str, rules: Vec<Rule>) -> Vec<LogFinding> {
     let low = text.to_lowercase();
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for rule in load_rules() {
+    for rule in rules {
         if !seen.insert(rule.id.clone()) {
             continue;
         }
@@ -390,6 +433,12 @@ pub async fn apply_fix(
     value: Option<&str>,
 ) -> Res<()> {
     paths::validate_instance_id(id)?;
+    let state = app.state::<crate::state::AppState>();
+    let _operation = if matches!(kind, "increase_ram" | "reset_java") {
+        Some(state.lock_profile_operation(id).await)
+    } else {
+        None
+    };
     match kind {
         "increase_ram" => {
             let mut inst = store::read_instance(id).await?;
@@ -404,11 +453,8 @@ pub async fn apply_fix(
             store::write_instance(&inst).await?;
             Ok(())
         }
-        "reinstall_loader" => {
-            let mut inst = store::read_instance(id).await?;
-            inst.loader_version = None;
-            store::write_instance(&inst).await?;
-            Ok(())
+        "reinstall_loader" | "open_loader_settings" => {
+            err("Откройте настройки загрузчика профиля. Его версия не менялась автоматически.")
         }
         "open_instance" => {
             let dir = paths::instance_minecraft_dir(id);
@@ -438,4 +484,42 @@ pub async fn apply_fix(
 
 pub fn rules_json() -> Value {
     json!(load_rules())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{File, FileTimes};
+    use std::time::Duration;
+
+    #[test]
+    fn loader_health_info_does_not_match_error_rule() {
+        let normal = "[main/INFO] Loading Minecraft 1.21.1 with Fabric Loader 0.16.14";
+        assert!(!analyze_with_rules(normal, default_rules()).iter().any(|f| f.id == "loader-version"));
+        let error = "[main/ERROR] Incompatible Fabric Loader for Minecraft 1.21.1";
+        assert!(analyze_with_rules(error, default_rules()).iter().any(|f| f.id == "loader-version"));
+        let mut rules = default_rules();
+        let old = rules.iter_mut().find(|r| r.id == "loader-version").unwrap();
+        old.patterns = vec!["fabric loader".to_owned()];
+        normalize_legacy_rules(&mut rules);
+        assert!(!analyze_with_rules(normal, rules).iter().any(|f| f.id == "loader-version"));
+    }
+
+    #[test]
+    fn newer_live_log_outranks_old_crash_and_tail_is_kept() {
+        let dir = std::env::temp_dir().join(format!("arbuz-log-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        std::fs::create_dir_all(dir.join("crash-reports")).unwrap();
+        let latest = dir.join("logs/latest.log");
+        let crash = dir.join("crash-reports/old.txt");
+        std::fs::write(&latest, format!("START{}END", "x".repeat(8192))).unwrap();
+        std::fs::write(&crash, "old").unwrap();
+        let now = SystemTime::now();
+        File::options().write(true).open(&latest).unwrap().set_times(FileTimes::new().set_modified(now)).unwrap();
+        File::options().write(true).open(&crash).unwrap().set_times(FileTimes::new().set_modified(now - Duration::from_secs(60))).unwrap();
+        assert_eq!(newest_log_in(&dir).unwrap().0, latest);
+        let sample = read_capped(&latest, 32);
+        assert!(sample.starts_with("START") && sample.ends_with("END") && sample.len() < 150);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -54,6 +54,7 @@ export function PackTab({ inst, initialMod }: { inst: Instance; initialMod: stri
   const [checking, setChecking] = useState(false);
   const [exporting, setExporting] = useState<string | null>(null);
 
+  const configRequest = useRef(0);
   const taRef = useRef<HTMLTextAreaElement>(null);
   const gutRef = useRef<HTMLDivElement>(null);
 
@@ -80,7 +81,9 @@ export function PackTab({ inst, initialMod }: { inst: Instance; initialMod: stri
   useEffect(() => {
     setSearch(initialMod ?? '');
     setSel(null);
+    configRequest.current++;
     setDoc(null);
+    setDocBusy(false);
     setText('');
     setSyntax(null);
     setHistory(null);
@@ -101,20 +104,22 @@ export function PackTab({ inst, initialMod }: { inst: Instance; initialMod: stri
 
   const openCfg = useCallback(
     async (path: string) => {
+      const request = ++configRequest.current;
       setSel(path);
+      setDoc(null);
       setDocBusy(true);
       try {
         const d = await api.readPackConfig(inst.id, path);
+        if (configRequest.current !== request) return;
         setDoc(d);
         setText(d.content);
         setSyntax(null);
         setHistory(null);
         setDiff(null);
       } catch (e) {
-        toast(String(e));
-        setDoc(null);
+        if (configRequest.current === request) toast(String(e));
       } finally {
-        setDocBusy(false);
+        if (configRequest.current === request) setDocBusy(false);
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -475,6 +480,7 @@ export function PackTab({ inst, initialMod }: { inst: Instance; initialMod: stri
                 key={c.path}
                 type="button"
                 className={'pk-cfg-item' + (sel === c.path ? ' on' : '')}
+                disabled={docBusy && doc !== null}
                 onClick={() => void openCfg(c.path)}
               >
                 <b>{baseName(c.path)}</b>

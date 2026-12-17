@@ -1,11 +1,13 @@
 // Экран «Каталог» (vBrowse из макета, ТЗ §10)
-import { memo, useCallback, useEffect, useRef, useState, type CSSProperties, type MouseEvent } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { api, type CatalogItem, type PackVersion, type ProjectDetails } from '../lib/api';
+import { useCatalogQuery } from '../lib/catalog-query';
+import { useDialogFocus } from '../lib/dialog-focus';
 import { fmtShortDate } from '../lib/format';
 import { t as tr, tp, useT } from '../lib/i18n';
-import { loadProfileContent, useStore } from '../store';
+import { loadProfileContent, mergePendingInstanceEdits, useStore } from '../store';
 import { LOADER_LABEL } from '../lib/labels';
 import { Markdown, plainText } from '../lib/markdown';
 import { Check, IUp } from './Controls';
@@ -86,11 +88,11 @@ const CatalogRow = memo(function CatalogRow({
   return (
     <div className="lr" style={{ '--i': index } as CSSProperties}>
       <CatIcon item={item} size={56} />
-      <div className="d" style={{ cursor: 'pointer' }} onClick={() => onOpen(item)} title={t('Открыть страницу')}>
+      <button type="button" className="d cat-project" onClick={() => onOpen(item)} aria-label={item.title} title={t('Открыть страницу')}>
         <b style={{ fontSize: 15, fontWeight: 600 }}>{item.title}</b>{' '}
         <span className="hint">{t('от {author}', { author: item.author })}</span>
-        <div style={{ margin: '3px 0 8px' }}>{plainText(item.description)}</div>
-        <div className="row g8" style={{ flexWrap: 'wrap' }}>
+        <span className="cat-description">{plainText(item.description)}</span>
+        <span className="row g8" style={{ flexWrap: 'wrap' }}>
           {item.loaders.map((l) => (
             <span key={l} className="lab">
               {l}
@@ -101,8 +103,8 @@ const CatalogRow = memo(function CatalogRow({
               {l}
             </span>
           ))}
-        </div>
-      </div>
+        </span>
+      </button>
       <div style={{ textAlign: 'right', flex: 'none' }}>
         <div className="hint" style={{ marginBottom: 8 }}>
           {tp('download', item.downloads, { n: fmtCount(item.downloads) })} · {SOURCE_LABEL[item.source] ?? item.source}
@@ -129,9 +131,7 @@ export function Catalog() {
   const bv = useStore((s) => s.bv);
   const bs = useStore((s) => s.bs);
   const tgt = useStore((s) => s.tgt);
-  const cat = useStore((s) => s.cat);
-  const catTotal = useStore((s) => s.catTotal);
-  const catBusy = useStore((s) => s.catBusy);
+  const catalogTarget = useStore((s) => s.catalogTarget);
   const instances = useStore((s) => s.instances);
   const versions = useStore((s) => s.versions);
   const packPct = useStore((s) => s.packPct);
@@ -139,7 +139,8 @@ export function Catalog() {
 
   const [busy, setBusy] = useState(false);
   /** Текущая страница результатов (0-based). */
-  const [page, setPage] = useState(0);
+  const [cursor, setCursor] = useState({ query: '', page: 0 });
+  const [revision, refresh] = useState(0);
   /** Элемент, для которого выбирается мир при установке датапака. */
   const [pick, setPick] = useState<CatalogItem | null>(null);
   const [pickWorlds, setPickWorlds] = useState<{ dir: string; name: string }[]>([]);
@@ -150,13 +151,11 @@ export function Catalog() {
   const [packLoading, setPackLoading] = useState(false);
 
   const pgRef = useRef<HTMLDivElement | null>(null);
-  /** Номер последнего запроса: ответы устаревших запросов игнорируются (ТЗ §12-b). */
-  const reqRef = useRef(0);
-
   // Цель установки по умолчанию — первый профиль.
   useEffect(() => {
-    if (tgt === null && instances.length > 0) {
-      useStore.getState().set({ tgt: instances[0].id });
+    if (!instances.some((i) => i.id === tgt)) {
+      const fallback = instances[0]?.id ?? null;
+      if (fallback !== tgt) useStore.getState().set({ tgt: fallback });
     }
   }, [tgt, instances]);
 
@@ -165,65 +164,22 @@ export function Catalog() {
     if (src === 'FTB' && bt !== 'pk') useStore.getState().set({ bt: 'pk' });
   }, [src, bt]);
 
-  /** Один запрос каталога. `offset` — смещение выбранной страницы. */
-  const run = useCallback(async (offset: number) => {
-    const st = useStore.getState();
-    const my = ++reqRef.current;
-    st.set({ catBusy: true });
-    try {
-      const base = {
-        kind: st.bt,
-        query: st.bq,
-        loaders: st.bl.filter((l) => l.toLowerCase() !== 'vanilla'),
-        mcVersion: st.bv || null,
-        categories: st.bc,
-        offset,
-        sort: st.bs,
-        instanceId: st.tgt,
-      };
-      const results = [await api.searchCatalog({ ...base, source: st.src.toLowerCase() })];
-      if (my !== reqRef.current) return;
-      const seen = new Set<string>();
-      const hits = results
-        .flatMap((r) => r.hits)
-        .filter((h) => {
-          const key = h.source + ':' + h.id;
-          if (seen.has(key)) return false;
-          seen.add(key);
-          return true;
-        });
-      const total = results.reduce((a, r) => a + r.total, 0);
-      const cur = useStore.getState();
-      cur.set({
-        cat: hits,
-        catTotal: total,
-        catBusy: false,
-      });
-    } catch (e) {
-      if (my !== reqRef.current) return;
-      useStore.getState().set({ catBusy: false });
-      useStore.getState().toastMsg(String(e));
-    }
-  }, []);
-
-  // Поиск с задержкой 250 мс; смена фильтра возвращает на первую страницу.
-  const filterKey = JSON.stringify([src, bt, bq, bl, bc, bv, bs, tgt]);
-  const lastFilter = useRef(filterKey);
-  useEffect(() => {
-    if (lastFilter.current !== filterKey) {
-      lastFilter.current = filterKey;
-      if (page !== 0) {
-        setPage(0);
-        return;
-      }
-    }
-    const t = window.setTimeout(() => void run(page * PAGE), 250);
-    return () => window.clearTimeout(t);
-  }, [filterKey, page, run]);
+  const query = JSON.stringify([src, bt, bq, bl, bc, bv, bs, tgt]);
+  const page = cursor.query === query ? cursor.page : 0;
+  const setPage = (next: number) => setCursor({ query, page: next });
+  const args = useMemo(() => ({
+    source: src.toLowerCase(), kind: src === 'FTB' ? 'pk' : bt, query: bq,
+    loaders: bl.filter((l) => l.toLowerCase() !== 'vanilla'), mcVersion: bv || null,
+    categories: bc, offset: page * PAGE, sort: bs, instanceId: tgt,
+  }), [src, bt, bq, bl, bv, bc, page, bs, tgt]);
+  const result = useCatalogQuery(args, revision, 250);
+  const hits = result.status === 'ready' ? result.data.hits : [];
+  const cat = [...new Map(hits.map((hit) => [`${hit.source}:${hit.id}`, hit])).values()];
+  const catTotal = result.status === 'ready' ? result.data.total : 0;
 
   // При смене страницы — наверх списка.
   useEffect(() => {
-    pgRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+    pgRef.current?.scrollTo({ top: 0, behavior: 'auto' });
   }, [page]);
 
   const toggleLoader = (v: string) => {
@@ -248,7 +204,7 @@ export function Catalog() {
     try {
       await api.installCatalogItem(id, item.source, item.id, item.kind, world);
       await loadProfileContent(id);
-      await run(0);
+      refresh((n) => n + 1);
       const name = useStore.getState().instances.find((i) => i.id === id)?.name ?? '';
       useStore.getState().toastMsg(t('Установлено в «{name}»', { name }));
     } catch (e) {
@@ -256,7 +212,7 @@ export function Catalog() {
     } finally {
       setBusy(false);
     }
-  }, [run, t]);
+  }, [t]);
 
   /** Создание профиля из выбранной версии сборки. */
   const installPack = useCallback(async (item: CatalogItem, versionId: string) => {
@@ -269,7 +225,7 @@ export function Catalog() {
         await api.setInstanceIconUrl(inst.id, item.iconUrl).catch(() => {});
       }
       const list = await api.listInstances();
-      useStore.getState().set({ instances: list, tgt: inst.id });
+      useStore.getState().set({ instances: mergePendingInstanceEdits(list), tgt: inst.id });
       useStore.getState().toastMsg(t('Сборка установлена: {title}', { title: item.title }));
       setPack(null);
     } catch (e) {
@@ -302,20 +258,34 @@ export function Catalog() {
 
   /** Открытая страница мода. */
   const [detail, setDetail] = useState<CatalogItem | null>(null);
-  const [det, setDet] = useState<ProjectDetails | null>(null);
-  const [detBusy, setDetBusy] = useState(false);
+  const [details, setDetails] = useState<{ item: CatalogItem; data: ProjectDetails | null }>();
+  const [detailsRevision, refreshDetails] = useState(0);
+  const selectedDetails = details?.item === detail ? details : undefined;
+  const det = selectedDetails?.data;
+  const detailsDialog = useRef<HTMLDivElement>(null);
+  useDialogFocus(detailsDialog, !!detail, () => setDetail(null), '#catalog-query');
 
-  const openDetail = useCallback(async (item: CatalogItem) => {
-    setDetail(item);
-    setDet(null);
-    setDetBusy(true);
-    try {
-      setDet(await api.projectDetails(item.source, item.id));
-    } catch (e) {
-      useStore.getState().toastMsg(String(e));
-    } finally {
-      setDetBusy(false);
+  useEffect(() => {
+    if (!catalogTarget) return;
+    // Consumed once when navigating in from Home, not on Back/Forward.
+    if (useStore.getState().catalogTarget === catalogTarget) {
+      useStore.getState().set({ catalogTarget: null });
+      setDetail(catalogTarget);
     }
+  }, [catalogTarget]);
+  useEffect(() => {
+    if (!detail) return;
+    let alive = true;
+    void api.projectDetails(detail.source, detail.id).then((data) => {
+      if (alive) setDetails({ item: detail, data });
+    }).catch(() => {
+      if (alive) setDetails({ item: detail, data: null });
+    });
+    return () => { alive = false; };
+  }, [detail, detailsRevision]);
+  const openDetail = useCallback((item: CatalogItem) => {
+    setDetails(undefined);
+    setDetail(item);
   }, []);
 
   /** Ставит контент в выбранный профиль (датапак — ещё и в выбранный мир). */
@@ -379,7 +349,7 @@ export function Catalog() {
     try {
       const inst = await api.importPack(path);
       const list = await api.listInstances();
-      useStore.getState().set({ instances: list, tgt: inst.id });
+      useStore.getState().set({ instances: mergePendingInstanceEdits(list), tgt: inst.id });
       useStore.getState().toastMsg(t('Сборка импортирована: {name}', { name: inst.name }));
     } catch (e) {
       useStore.getState().toastMsg(String(e));
@@ -407,14 +377,16 @@ export function Catalog() {
         <div className="ttl">{src}</div>
         <div className="tabs">
           {KINDS.filter(([k]) => src !== 'FTB' || k === 'pk').map(([k, l]) => (
-            <div
+            <button
               key={k}
+              type="button"
+              aria-pressed={bt === k}
               className={'tab' + (bt === k ? ' on' : '')}
               data-k={'btab-' + k}
               onClick={() => useStore.getState().set({ bt: k })}
             >
               {t(l)}
-            </div>
+            </button>
           ))}
         </div>
       </div>
@@ -426,6 +398,7 @@ export function Catalog() {
                 key={x}
                 type="button"
                 className={src === x ? 'on' : ''}
+                aria-pressed={src === x}
                 onClick={() =>
                   useStore.getState().set({
                     src: x,
@@ -441,6 +414,7 @@ export function Catalog() {
           <span className="hint">{t('Установить в')}</span>
           <div style={{ width: 200 }}>
             <select
+              aria-label={t('Установить в')}
               value={tgt ?? ''}
               onChange={(e) => useStore.getState().set({ tgt: e.target.value })}
             >
@@ -483,7 +457,7 @@ export function Catalog() {
             {bt !== 'rp' && bt !== 'sh' && (
               <>
                 <h3>{t('Версия игры')}</h3>
-                <select value={bv} onChange={(e) => useStore.getState().set({ bv: e.target.value })}>
+                <select aria-label={t('Версия игры')} value={bv} onChange={(e) => useStore.getState().set({ bv: e.target.value })}>
                   <option value="">{t('Любая')}</option>
                   {releases.map((v) => (
                     <option key={v.id} value={v.id}>
@@ -494,7 +468,7 @@ export function Catalog() {
               </>
             )}
             <h3>{t('Сортировка')}</h3>
-            <select value={bs} onChange={(e) => useStore.getState().set({ bs: e.target.value })}>
+            <select aria-label={t('Сортировка')} value={bs} onChange={(e) => useStore.getState().set({ bs: e.target.value })}>
               {SORTS.map(([k, l]) => (
                 <option key={k} value={k}>
                   {t(l)}
@@ -514,6 +488,8 @@ export function Catalog() {
           <div style={{ flex: 1, minWidth: 0 }}>
             <input
               type="text"
+              id="catalog-query"
+              aria-label={t('Поиск в {src}…', { src })}
               placeholder={t('Поиск в {src}…', { src })}
               value={bq}
               onChange={(e) => useStore.getState().set({ bq: e.target.value })}
@@ -532,8 +508,13 @@ export function Catalog() {
                   />
                 ))
               ) : (
-                <div className="hint" style={{ padding: 40, textAlign: 'center' }}>
-                  {catBusy ? t('Загрузка…') : t('Ничего не найдено')}
+                <div className="hint cat-query-state">
+                  {result.status === 'error' ? (
+                    <>
+                      <div role="alert">{t('Не удалось загрузить каталог.')}</div>
+                      <button className="btn sm" type="button" onClick={() => refresh((n) => n + 1)}>{t('Повторить')}</button>
+                    </>
+                  ) : <div role="status">{result.status === 'loading' ? t('Загрузка…') : t('Ничего не найдено')}</div>}
                 </div>
               )}
             </div>
@@ -542,10 +523,10 @@ export function Catalog() {
               <div className="pager">
                 <button
                   className="btn sm pager-btn"
-                  disabled={page === 0 || catBusy}
+                  disabled={page === 0}
                   aria-label={t('Назад')}
                   title={t('Назад')}
-                  onClick={() => setPage((p) => Math.max(0, p - 1))}
+                  onClick={() => setPage(Math.max(0, page - 1))}
                 >
                   <svg viewBox="0 0 24 24" aria-hidden="true">
                     <path d="M15 5l-7 7 7 7" />
@@ -556,10 +537,10 @@ export function Catalog() {
                 </span>
                 <button
                   className="btn sm pager-btn"
-                  disabled={page + 1 >= pages || catBusy}
+                  disabled={page + 1 >= pages}
                   aria-label={t('Вперёд')}
                   title={t('Вперёд')}
-                  onClick={() => setPage((p) => p + 1)}
+                  onClick={() => setPage(page + 1)}
                 >
                   <svg viewBox="0 0 24 24" aria-hidden="true">
                     <path d="M9 5l7 7-7 7" />
@@ -578,12 +559,12 @@ export function Catalog() {
             if (e.target === e.currentTarget) setDetail(null);
           }}
         >
-          <div className="mod wide">
+          <div className="mod wide" ref={detailsDialog} role="dialog" aria-modal="true" aria-labelledby="catalog-project-title" tabIndex={-1}>
             <div className="r">
               <div className="row g8" style={{ alignItems: 'flex-start', gap: 14 }}>
                 <CatIcon item={detail} size={64} />
                 <div style={{ flex: 1, minWidth: 0 }}>
-                  <div style={{ fontWeight: 800, fontSize: 20 }}>{detail.title}</div>
+                  <div id="catalog-project-title" className="cat-detail-copy" style={{ fontWeight: 800, fontSize: 20 }}>{detail.title}</div>
                   <div className="hint">{t('от {author}', { author: detail.author })}</div>
                   <div className="row g8" style={{ flexWrap: 'wrap', marginTop: 8 }}>
                     <span className="lab">{SOURCE_LABEL[detail.source] ?? detail.source}</span>
@@ -603,7 +584,7 @@ export function Catalog() {
                 </div>
               </div>
 
-              <p className="hint" style={{ marginTop: 12 }}>
+              <p className="hint cat-detail-copy" style={{ marginTop: 12 }}>
                 {plainText(detail.description)}
               </p>
 
@@ -626,8 +607,13 @@ export function Catalog() {
 
               <h2 style={{ marginTop: 16 }}>{t('Описание')}</h2>
               <div className="mod-body">
-                {detBusy ? (
-                  t('Загрузка…')
+                {!selectedDetails ? (
+                  <span role="status">{t('Загрузка…')}</span>
+                ) : det === null ? (
+                  <>
+                    <div role="alert">{t('Не удалось загрузить описание проекта.')}</div>
+                    <button className="btn sm" type="button" onClick={() => { setDetails(undefined); refreshDetails((n) => n + 1); }}>{t('Повторить')}</button>
+                  </>
                 ) : det?.body?.trim() ? (
                   <Markdown text={det.body} />
                 ) : (
@@ -636,7 +622,7 @@ export function Catalog() {
               </div>
 
               <div className="row g8" style={{ marginTop: 18, justifyContent: 'flex-end' }}>
-                <button className="btn" onClick={() => setDetail(null)}>
+                <button data-dialog-initial type="button" className="btn" onClick={() => setDetail(null)}>
                   {t('Закрыть')}
                 </button>
                 <button

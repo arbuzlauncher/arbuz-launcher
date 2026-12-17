@@ -5,7 +5,7 @@
 //! сделает `mojang::versions::merged`.
 //!
 //! Forge и NeoForge ставятся своим installer'ом с флагом `--installClient`;
-//! id итогового профиля определяется по новой папке в `shared/versions/`.
+//! выходные файлы проверяются в staging и публикуются после успешной установки.
 
 pub mod fabric;
 pub mod forge;
@@ -15,8 +15,11 @@ pub mod quilt;
 use crate::error::*;
 use crate::models::{Instance, Loader};
 use crate::state::AppState;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter};
+use tokio::sync::oneshot;
+
+static FORGE_INSTALL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Версия загрузчика. Поле `stable` есть только у Fabric.
 #[derive(Clone)]
@@ -43,22 +46,39 @@ pub async fn versions(http: &reqwest::Client, loader: Loader, mc: &str) -> Res<V
     }
 }
 
-/// Устанавливает загрузчик профиля и возвращает id для `versions::merged`.
-/// Если `loader_version` не задана — берётся новейшая (ТЗ §7.6).
+async fn cancellable<T>(
+    kill: &mut oneshot::Receiver<()>,
+    work: impl std::future::Future<Output = Res<T>>,
+) -> Res<Option<T>> {
+    tokio::select! {
+        biased;
+        _ = &mut *kill => Ok(None),
+        value = work => value.map(Some),
+    }
+}
+
+macro_rules! step {
+    ($kill:expr, $work:expr) => {
+        match cancellable($kill, $work).await? {
+            Some(out) => out,
+            None => return Ok(None),
+        }
+    };
+}
+
+/// Resolve a loader. A pinned version with a complete local profile does not
+/// depend on the upstream version list (or that provider being online).
 pub async fn install(
     app: &AppHandle,
     state: &AppState,
     id: &str,
     inst: &Instance,
+    java_major: u8,
     lo: f32,
     hi: f32,
-) -> Res<Installed> {
+    kill: &mut oneshot::Receiver<()>,
+) -> Res<Option<Installed>> {
     let mc = inst.mc_version.as_str();
-    let list = versions(&state.http, inst.loader, mc).await?;
-    if list.is_empty() {
-        return err(format!("Для Minecraft {mc} нет {}", inst.loader.label()));
-    }
-
     let chosen = match inst
         .loader_version
         .as_deref()
@@ -66,72 +86,69 @@ pub async fn install(
         .filter(|v| !v.is_empty())
     {
         Some(v) => v.to_string(),
-        None => list
-            .iter()
-            .find(|v| v.stable)
-            .or_else(|| list.first())
-            .map(|v| v.version.clone())
-            .unwrap_or_default(),
+        None => {
+            let list = step!(kill, versions(&state.http, inst.loader, mc));
+            list.iter()
+                .find(|v| v.stable)
+                .or_else(|| list.first())
+                .map(|v| v.version.clone())
+                .ok_or_else(|| {
+                    AppError::Msg(format!("Для Minecraft {mc} нет {}", inst.loader.label()))
+                })?
+        }
     };
+    if !crate::mojang::versions::valid_metadata_id(mc)
+        || !crate::mojang::versions::valid_metadata_id(&chosen)
+    {
+        return err("Некорректная версия загрузчика");
+    }
 
-    let profile_id = match inst.loader {
-        Loader::Fabric => fabric::install(&state.http, mc, &chosen).await?,
-        Loader::Quilt => quilt::install(&state.http, mc, &chosen).await?,
+    let profile = match inst.loader {
+        Loader::Fabric | Loader::Quilt => {
+            let kind = if matches!(inst.loader, Loader::Fabric) {
+                "fabric"
+            } else {
+                "quilt"
+            };
+            let known = format!("{kind}-loader-{chosen}-{mc}");
+            if valid_cached_profile(
+                &crate::paths::versions_dir(),
+                &crate::paths::libraries_dir(),
+                &known,
+                mc,
+            ) {
+                Some(known)
+            } else if matches!(inst.loader, Loader::Fabric) {
+                cancellable(kill, fabric::install(&state.http, mc, &chosen)).await?
+            } else {
+                cancellable(kill, quilt::install(&state.http, mc, &chosen)).await?
+            }
+        }
         Loader::Forge => {
-            forge::install(app, state, id, inst, &chosen, lo, hi).await?
+            forge::install(app, state, id, inst, &chosen, java_major, lo, hi, kill).await?
         }
         Loader::Neoforge => {
-            neoforge::install(app, state, id, inst, &chosen, lo, hi).await?
+            neoforge::install(app, state, id, inst, &chosen, java_major, lo, hi, kill).await?
         }
         Loader::Vanilla => return err("У ванильного профиля нет загрузчика"),
     };
-
-    Ok(Installed {
+    Ok(profile.map(|profile_id| Installed {
         profile_id,
         loader_version: chosen,
-    })
+    }))
 }
 
-/// Сохраняет profile.json загрузчика как `shared/versions/<id>/<id>.json`.
+/// Сохраняет profile.json загрузчика атомарно.
 pub(crate) async fn save_profile(text: &str) -> Res<String> {
-    let v: serde_json::Value = serde_json::from_str(text)?;
-    let id = v
-        .get("id")
-        .and_then(|x| x.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| AppError::Msg("В профиле загрузчика нет поля id".into()))?
-        .to_string();
-
-    let path = crate::paths::version_json(&id);
-    if let Some(p) = path.parent() {
-        tokio::fs::create_dir_all(p).await?;
+    let value: serde_json::Value = serde_json::from_str(text)?;
+    let profile: crate::mojang::versions::VersionJson = serde_json::from_value(value.clone())?;
+    if !crate::mojang::versions::valid_metadata_id(&profile.id)
+        || profile.main_class.as_deref().map_or(true, str::is_empty)
+    {
+        return err("Некорректный профиль загрузчика");
     }
-    tokio::fs::write(&path, text).await?;
-    Ok(id)
-}
-
-/// Имена подпапок `shared/versions/` — чтобы найти профиль, созданный installer'ом.
-pub(crate) async fn version_dir_names() -> Vec<String> {
-    let mut out = Vec::new();
-    let Ok(mut rd) = tokio::fs::read_dir(crate::paths::versions_dir()).await else {
-        return out;
-    };
-    while let Ok(Some(e)) = rd.next_entry().await {
-        if e.file_type().await.map(|t| t.is_dir()).unwrap_or(false) {
-            out.push(e.file_name().to_string_lossy().to_string());
-        }
-    }
-    out
-}
-
-/// `launcher_profiles.json` нужен installer'ам Forge и NeoForge.
-async fn ensure_launcher_profiles() -> Res<()> {
-    let p = crate::paths::launcher_profiles();
-    if tokio::fs::metadata(&p).await.is_err() {
-        tokio::fs::write(&p, "{\"profiles\":{}}").await?;
-    }
-    Ok(())
+    crate::store::write_json_atomic(&crate::paths::version_json(&profile.id), &value).await?;
+    Ok(profile.id)
 }
 
 /// Vanilla client jar нужен installer'у до начала установки.
@@ -153,58 +170,236 @@ async fn ensure_client_jar(http: &reqwest::Client, mc: &str) -> Res<()> {
     .await
 }
 
-/// Java для запуска installer'а: путь профиля → установленная нужной версии →
-/// скачивание Adoptium (как на шаге Java обычного запуска).
+/// Java для установки загрузчика. Основной конвейер уже проверил явный путь.
 async fn installer_java(
     app: &AppHandle,
     state: &AppState,
     id: &str,
     inst: &Instance,
+    java_major: u8,
     lo: f32,
     hi: f32,
 ) -> Res<PathBuf> {
-    if let Some(p) = inst.java_path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+    if let Some(p) = inst
+        .java_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
         return Ok(PathBuf::from(p));
     }
-    if let Some(j) = crate::java::detect_javas()
-        .await?
-        .into_iter()
-        .find(|j| j.major == inst.java_major)
-    {
-        return Ok(PathBuf::from(j.path));
-    }
-    crate::java::ensure_java(app, &state.http, id, inst.java_major, lo, hi).await
+    crate::java::ensure_java(app, &state.http, id, java_major, lo, hi).await
 }
 
-/// Папка `shared/versions/<dir>` уже содержит установленный профиль этого
-/// загрузчика: в имени есть его название и версия. Имена у Forge исторически
-/// разные (`1.20.1-forge-47.4.28`, `1.12.2-forge1.12.2-14.23.5.2864`,
-/// `1.7.10-Forge10.13.4.1614`), поэтому сверяем по вхождению.
+/// Old Forge uses several names. Check both separators to avoid matching a
+/// version suffix, and never identify NeoForge as Forge by substring alone.
 fn matches_tag(dir: &str, tag: &str, word: &str) -> bool {
-    let d = dir.to_lowercase();
-    if !d.contains(word) {
+    let d = dir.to_ascii_lowercase();
+    let t = tag.to_ascii_lowercase();
+    if t.is_empty() || !d.contains(word) || (word == "forge" && d.contains("neoforge")) {
         return false;
     }
-    let t = tag.to_lowercase();
-    let Some(i) = d.find(&t) else {
+    d.match_indices(&t).any(|(i, _)| {
+        // A legacy directory can say `Forge10.13.4.1614`.
+        let prefix = &d[..i];
+        (prefix.ends_with(word)
+            || prefix
+                .chars()
+                .next_back()
+                .map_or(true, |c| !c.is_ascii_alphanumeric()))
+            && d[i + t.len()..]
+                .chars()
+                .next()
+                .map_or(true, |c| !c.is_ascii_alphanumeric() && c != '.')
+    })
+}
+
+fn valid_cached_profile(versions: &Path, libraries: &Path, id: &str, mc: &str) -> bool {
+    use crate::mojang::{rules, versions as mojang};
+    if id == mc || !mojang::valid_metadata_id(id) {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(versions.join(id).join(format!("{id}.json"))) else {
         return false;
     };
-    match d[i + t.len()..].chars().next() {
-        None => true,
-        Some(c) => !c.is_ascii_alphanumeric(),
+    let Ok(profile) = serde_json::from_slice::<mojang::VersionJson>(&bytes) else {
+        return false;
+    };
+    if profile.id != id
+        || profile.inherits_from.as_deref() != Some(mc)
+        || profile.main_class.as_deref().map_or(true, str::is_empty)
+        || profile.libraries.is_empty()
+    {
+        return false;
+    }
+    profile
+        .libraries
+        .iter()
+        .filter(|lib| rules::allowed(&lib.rules, &Default::default()))
+        .all(|lib| {
+            let Some(art) = lib.downloads.as_ref().and_then(|d| d.artifact.as_ref()) else {
+                return true;
+            };
+            if !art.url.is_empty() {
+                return true;
+            }
+            // Installer-produced libraries have no remote URL; validate them
+            // locally before calling this profile an offline cache hit.
+            let rel = if let Some(raw) = &art.path {
+                crate::content::safe_rel(raw)
+            } else {
+                rules::maven_path(&lib.name).and_then(|raw| crate::content::safe_rel(&raw))
+            };
+            let Some(rel) = rel else {
+                return false;
+            };
+            let path = libraries.join(rel);
+            let Ok(meta) = path.metadata() else {
+                return false;
+            };
+            if !meta.is_file() || meta.len() == 0 || (art.size > 0 && art.size != meta.len()) {
+                return false;
+            }
+            if let Some(expected) = &art.sha1 {
+                use sha1::Digest;
+                use std::io::Read;
+                let Ok(mut f) = std::fs::File::open(&path) else {
+                    return false;
+                };
+                let mut h = sha1::Sha1::new();
+                let mut buf = [0u8; 65536];
+                loop {
+                    match f.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => h.update(&buf[..n]),
+                        Err(_) => return false,
+                    }
+                }
+                return hex::encode(h.finalize()).eq_ignore_ascii_case(expected);
+            }
+            art.size > 0
+        })
+}
+
+fn find_exact(
+    versions: &Path,
+    libraries: &Path,
+    mc: &str,
+    tag: &str,
+    word: &str,
+) -> Res<Option<String>> {
+    let entries = match std::fs::read_dir(versions) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let mut ids = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let id = entry.file_name().to_string_lossy().to_string();
+        if matches_tag(&id, tag, word) && valid_cached_profile(versions, libraries, &id, mc) {
+            ids.push(id);
+        }
+    }
+    match ids.len() {
+        0 => Ok(None),
+        1 => Ok(ids.pop()),
+        _ => err(format!(
+            "Найдено несколько профилей {word} {tag} для Minecraft {mc}"
+        )),
     }
 }
 
-/// Уже установленный профиль загрузчика, если он есть.
-pub(crate) async fn find_installed(tag: &str, word: &str) -> Option<String> {
-    version_dir_names()
-        .await
-        .into_iter()
-        .find(|d| matches_tag(d, tag, word))
+fn publish_install(work: &Path, profile: &str) -> Res<()> {
+    let artifacts = work.join("libraries");
+    if artifacts.is_dir() {
+        for entry in walkdir::WalkDir::new(&artifacts).min_depth(1) {
+            let entry = entry.map_err(|e| AppError::Msg(e.to_string()))?;
+            if entry.file_type().is_dir() {
+                continue;
+            }
+            if !entry.file_type().is_file() {
+                return err("Некорректный файл установленной библиотеки");
+            }
+            let rel = entry
+                .path()
+                .strip_prefix(&artifacts)
+                .map_err(|e| AppError::Msg(e.to_string()))?;
+            let dest = crate::paths::libraries_dir().join(rel);
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::rename(entry.path(), dest)?;
+        }
+    }
+    let dest = crate::paths::version_dir(profile);
+    let next = work.join("versions").join(profile);
+    let previous = crate::paths::versions_dir()
+        .join(format!(".arbuz-previous-{}", uuid::Uuid::new_v4().simple()));
+    // Existing partial profiles must not mask a successful reinstall.
+    let backed_up = match std::fs::rename(&dest, &previous) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    if let Err(e) = std::fs::rename(&next, &dest) {
+        if backed_up && std::fs::rename(&previous, &dest).is_err() {
+            return err(format!(
+                "{e}. Прежний профиль загрузчика сохранён в {}",
+                previous.display()
+            ));
+        }
+        return Err(e.into());
+    }
+    if backed_up {
+        let _ = std::fs::remove_dir_all(&previous);
+    }
+    Ok(())
 }
 
-/// Общий путь установки Forge и NeoForge: скачать installer, выполнить
-/// `--installClient <shared>` и определить id профиля по новой папке.
+fn installer_error(log: &Path, fallback: String) -> String {
+    use std::io::{Read, Seek};
+    let Ok(f) = std::fs::File::open(log) else {
+        return fallback;
+    };
+    let mut r = std::io::BufReader::new(f);
+    if let Ok(n) = r.seek(std::io::SeekFrom::End(0)) {
+        let _ = r.seek(std::io::SeekFrom::Start(n.saturating_sub(8192)));
+    }
+    let mut buf = Vec::new();
+    let _ = r.take(8192).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .next_back()
+        .map(str::to_string)
+        .unwrap_or(fallback)
+}
+
+async fn wait_installer(
+    child: &mut tokio::process::Child,
+    kill: &mut oneshot::Receiver<()>,
+) -> Res<Option<std::process::ExitStatus>> {
+    let status = tokio::select! {
+        biased;
+        _ = &mut *kill => None,
+        status = child.wait() => Some(status?),
+    };
+    if status.is_none() {
+        let stopped = child.start_kill();
+        // If it exited in the meantime, wait still succeeds. The install guard
+        // stays held until the child is actually reaped, regardless of Stop.
+        if let Err(wait_error) = child.wait().await {
+            stopped?;
+            return Err(wait_error.into());
+        }
+    }
+    Ok(status)
+}
+
+/// Prepare an isolated launcher directory, await the exact installer process,
+/// and publish only verified output for this MC+loader pair.
 pub(crate) async fn install_with_installer(
     app: &AppHandle,
     state: &AppState,
@@ -214,51 +409,121 @@ pub(crate) async fn install_with_installer(
     jar_name: String,
     tag: String,
     label: &str,
+    java_major: u8,
     lo: f32,
     hi: f32,
-) -> Res<String> {
-    let word = label.to_lowercase();
-
-    // Повторная установка не нужна: installer в этом случае ничего не делает.
-    if let Some(name) = find_installed(&tag, &word).await {
-        return Ok(name);
+    kill: &mut oneshot::Receiver<()>,
+) -> Res<Option<String>> {
+    use std::process::Stdio;
+    let word = label.to_ascii_lowercase();
+    let mc = inst.mc_version.as_str();
+    let _operation = tokio::select! {
+        biased;
+        _ = &mut *kill => return Ok(None),
+        operation = FORGE_INSTALL_LOCK.lock() => operation,
+    };
+    if let Some(name) = find_exact(
+        &crate::paths::versions_dir(),
+        &crate::paths::libraries_dir(),
+        mc,
+        &tag,
+        &word,
+    )? {
+        return Ok(Some(name));
     }
 
-    ensure_launcher_profiles().await?;
-    ensure_client_jar(&state.http, &inst.mc_version).await?;
-
-    let java = installer_java(app, state, id, inst, lo, hi).await?;
-
+    step!(kill, ensure_client_jar(&state.http, mc));
+    let java = step!(
+        kill,
+        installer_java(app, state, id, inst, java_major, lo, hi)
+    );
     let jar = crate::paths::installers_dir().join(&jar_name);
-    // Установщик исполняется JVM — без совпавшего хеша его запускать нельзя.
-    let sha1 = match crate::http::fetch_sha1(&state.http, &url).await {
-        Some(s) => s,
-        None => return err("Не удалось получить контрольную сумму установщика"),
-    };
-    crate::http::download_file(
-        &state.http,
-        &crate::http::Dl {
-            url,
-            path: jar.clone(),
-            sha1: Some(sha1),
-            sha256: None,
-            size: 0,
-        },
+    let sha1 = step!(kill, async {
+        crate::http::fetch_sha1(&state.http, &url)
+            .await
+            .ok_or_else(|| {
+                AppError::Msg("Не удалось получить контрольную сумму установщика".into())
+            })
+    });
+    step!(
+        kill,
+        crate::http::download_file(
+            &state.http,
+            &crate::http::Dl {
+                url,
+                path: jar.clone(),
+                sha1: Some(sha1),
+                sha256: None,
+                size: 0,
+            }
+        )
+    );
+
+    let stage = crate::paths::TempDir::new_in(&crate::paths::shared_dir(), "installer")?;
+    let work = stage.path();
+    let base = work.join("versions").join(mc);
+    tokio::fs::create_dir_all(&base).await?;
+    tokio::fs::write(work.join("launcher_profiles.json"), b"{\"profiles\":{}}").await?;
+    tokio::fs::copy(
+        crate::paths::version_json(mc),
+        base.join(format!("{mc}.json")),
+    )
+    .await?;
+    tokio::fs::copy(
+        crate::paths::version_jar(mc),
+        base.join(format!("{mc}.jar")),
     )
     .await?;
 
-    let before = version_dir_names().await;
+    if !matches!(kill.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+        return Ok(None);
+    }
+    let log_path = work.join("installer.log");
+    let log = std::fs::File::create(&log_path)?;
     let mut cmd = tokio::process::Command::new(&java);
     cmd.arg("-jar")
         .arg(&jar)
         .arg("--installClient")
-        .arg(crate::paths::shared_dir())
-        .current_dir(crate::paths::shared_dir());
-    // Без этого на Windows на секунду открывается окно консоли.
+        .arg(work)
+        .current_dir(work)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .kill_on_drop(true);
     crate::winproc::hide_console(&mut cmd);
-    let out = cmd.output().await?;
-    let after = version_dir_names().await;
-
+    let mut child = cmd.spawn()?;
+    let Some(status) = wait_installer(&mut child, kill).await? else {
+        return Ok(None);
+    };
+    if !status.success() {
+        return err(format!(
+            "Установщик {label} завершился с ошибкой: {}",
+            installer_error(&log_path, status.to_string())
+        ));
+    }
+    let Some(profile) = find_exact(
+        &work.join("versions"),
+        &work.join("libraries"),
+        mc,
+        &tag,
+        &word,
+    )?
+    else {
+        return err(format!(
+            "Установщик {label} не создал проверенный профиль {tag} для Minecraft {mc}"
+        ));
+    };
+    if crate::mojang::versions::custom_ids()
+        .await
+        .iter()
+        .any(|id| id == &profile)
+    {
+        return err("Профиль загрузчика совпадает по имени с пользовательской версией Minecraft");
+    }
+    if !matches!(kill.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+        return Ok(None);
+    }
+    publish_install(work, &profile)?;
     let _ = app.emit(
         "progress",
         crate::http::Progress {
@@ -266,22 +531,44 @@ pub(crate) async fn install_with_installer(
             pct: hi,
         },
     );
+    Ok(Some(profile))
+}
 
-    let created: Vec<String> = after.into_iter().filter(|d| !before.contains(d)).collect();
-    if let Some(first) = created
-        .iter()
-        .find(|d| matches_tag(d, &tag, &word))
-        .or_else(|| created.first())
-    {
-        return Ok(first.clone());
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancellation_reaps_installer_child() {
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (stop, mut kill) = oneshot::channel();
+        stop.send(()).unwrap();
+        let status = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            wait_installer(&mut child, &mut kill),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(status.is_none());
+        assert!(child.try_wait().unwrap().is_some());
     }
 
-    let text = String::from_utf8_lossy(&out.stderr);
-    let last = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .next_back()
-        .unwrap_or("без вывода");
-    err(format!("Установщик {label} не создал профиль: {last}"))
+    #[test]
+    fn installer_id_matches_exact_loader_and_numeric_token() {
+        assert!(matches_tag(
+            "1.7.10-Forge10.13.4.1614",
+            "10.13.4.1614",
+            "forge"
+        ));
+        assert!(matches_tag("1.20.1-forge-47.2.0", "47.2.0", "forge"));
+        assert!(!matches_tag("1.20.1-forge-147.2.0", "47.2.0", "forge"));
+        assert!(!matches_tag("1.20.1-forge-47.2.0.1", "47.2.0", "forge"));
+        assert!(!matches_tag("neoforge-47.2.0", "47.2.0", "forge"));
+    }
 }

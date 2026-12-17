@@ -1,14 +1,23 @@
-// Запуск и остановка профилей игры
+// Запуск и остановка профилей игры.
 import { api } from "./api";
 import { t } from "./i18n";
 import { askConfirm, flushConfig, flushInstance, useStore } from "../store";
+
+interface LaunchAttempt {
+  dispatched: boolean;
+  ready: boolean;
+  cancelled: boolean;
+  stopSent: boolean;
+}
+
+const attempts = new Map<string, LaunchAttempt>();
 
 /** Идёт ли процесс игры для профиля (запускается или уже запущен). */
 export function isRunning(
   s: { running: Record<string, number>; live: Record<string, boolean> },
   id: string,
 ): boolean {
-  return s.live[id] === true || s.running[id] !== undefined;
+  return attempts.has(id) || s.live[id] === true || s.running[id] !== undefined;
 }
 
 /** Текст этапа запуска по проценту готовности. */
@@ -22,50 +31,102 @@ export function stat(p: number): string {
         : t("Запуск Java…");
 }
 
-/** Запускает профиль или останавливает его, если он уже работает.
- * `scanOverride` — «запустить всё равно» после предупреждения сканера. */
+async function stopProfile(id: string) {
+  const attempt = attempts.get(id);
+  if (attempt) {
+    attempt.cancelled = true;
+    if (!attempt.dispatched || !attempt.ready || attempt.stopSent) return;
+    attempt.stopSent = true;
+  }
+  try {
+    await api.stopInstance(id);
+  } catch (e) {
+    if (attempt) {
+      attempt.stopSent = false;
+      attempt.cancelled = false;
+    }
+    useStore.getState().toastMsg(String(e));
+  }
+}
+
+/** Backend has reserved the kill channel, so a queued Stop cannot be lost. */
+export function markLaunchReady(id: string) {
+  const attempt = attempts.get(id);
+  if (!attempt || !attempt.dispatched) return;
+  attempt.ready = true;
+  if (attempt.cancelled) void stopProfile(id);
+}
+
+/** Toggle used only by buttons whose label is Play/Stop. */
 export async function playInstance(
   id: string,
   world: string | null = null,
   server: string | null = null,
 ): Promise<void> {
-  const st = useStore.getState();
-  if (isRunning(st, id)) {
-    try {
-      await api.stopInstance(id);
-    } catch (e) {
-      useStore.getState().toastMsg(String(e));
-    }
-    return;
-  }
-  useStore.getState().set({ running: { ...st.running, [id]: 0 } });
-  try {
-    await Promise.all([flushConfig(), flushInstance(id)]);
-    await api.launchInstance(id, world, server, false);
-  } catch (e) {
-    const s2 = useStore.getState();
-    const running = { ...s2.running };
-    delete running[id];
-    const live = { ...s2.live };
-    delete live[id];
-    s2.set({ running, live });
-    await onLaunchError(id, world, server, String(e));
-  }
+  if (isRunning(useStore.getState(), id)) return stopProfile(id);
+  return startProfile(id, world, server);
 }
 
-/** Ошибка запуска: блокировка сканера в обычном режиме предлагает
- * «запустить всё равно» с подтверждением; параноидальный режим — только
- * через явное исключение мода во вкладке «Безопасность». */
-async function onLaunchError(id: string, world: string | null, server: string | null, msg: string): Promise<void> {
+/** Explicit launch actions (world, server, benchmark) never turn into Stop. */
+export async function startProfile(
+  id: string,
+  world: string | null = null,
+  server: string | null = null,
+  benchmark = false,
+): Promise<void> {
+  await launch(id, world, server, benchmark, false);
+}
+
+async function launch(
+  id: string,
+  world: string | null,
+  server: string | null,
+  benchmark: boolean,
+  scannerConfirmed: boolean,
+): Promise<void> {
   const st = useStore.getState();
-  if (!msg.startsWith("Запуск остановлен сканером модов")) {
-    st.toastMsg(msg);
+  if (isRunning(st, id)) return;
+  const attempt = { dispatched: false, ready: false, cancelled: false, stopSent: false };
+  attempts.set(id, attempt);
+  st.set({ running: { ...st.running, [id]: 0 } });
+  let reserved = false;
+  let error: unknown;
+  try {
+    await Promise.all([flushConfig(), flushInstance(id)]);
+    if (!attempt.cancelled && benchmark) {
+      await api.benchmarkStart(id, world);
+      reserved = true;
+    }
+    if (!attempt.cancelled) {
+      attempt.dispatched = true;
+      await api.launchInstance(id, world, server, scannerConfirmed);
+    }
+  } catch (e) {
+    error = e;
+  } finally {
+    if (reserved) {
+      // Does not cancel a running sample or a reservation for another profile.
+      await api.benchmarkCancel(id).catch((e) => useStore.getState().toastMsg(String(e)));
+    }
+    attempts.delete(id);
+    const s = useStore.getState();
+    const running = { ...s.running };
+    const live = { ...s.live };
+    delete running[id];
+    delete live[id];
+    s.set({ running, live });
+  }
+
+  if (error === undefined || attempt.cancelled) return;
+  const msg = String(error);
+  if (scannerConfirmed || !msg.startsWith("Запуск остановлен сканером модов")) {
+    useStore.getState().toastMsg(msg);
     return;
   }
-  const inst = st.instances.find((i) => i.id === id);
-  const mode = inst?.scannerMode || st.config.scannerMode;
+  const settings = useStore.getState();
+  const mode = settings.instances.find((i) => i.id === id)?.scannerMode || settings.config.scannerMode;
   if (mode === "paranoid") {
-    st.toastMsg(msg);
+    settings.toastMsg(msg);
     return;
   }
   const ok = await askConfirm({
@@ -75,18 +136,5 @@ async function onLaunchError(id: string, world: string | null, server: string | 
     no: t("Отмена"),
     danger: true,
   });
-  if (!ok) return;
-  const s2 = useStore.getState();
-  if (isRunning(s2, id)) return;
-  s2.set({ running: { ...s2.running, [id]: 0 } });
-  try {
-    await Promise.all([flushConfig(), flushInstance(id)]);
-    await api.launchInstance(id, world, server, true);
-  } catch (e) {
-    const s3 = useStore.getState();
-    const running = { ...s3.running };
-    delete running[id];
-    s3.set({ running });
-    s3.toastMsg(String(e));
-  }
+  if (ok) await launch(id, world, server, benchmark, true);
 }

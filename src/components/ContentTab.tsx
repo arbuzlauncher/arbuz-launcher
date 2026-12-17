@@ -244,7 +244,7 @@ export function ContentTab({
               {shown.map((m, n) => (
                 <tr key={m.file} style={{ '--i': n } as CSSProperties}>
                   <td>
-                    <Toggle on={m.enabled} onClick={() => void run(() => api.toggleContent(inst.id, m.file, !m.enabled))} />
+                    <Toggle label={m.name} on={m.enabled} onClick={() => void run(() => api.toggleContent(inst.id, m.file, !m.enabled))} />
                   </td>
                   <td>
                     <div className="row g8">

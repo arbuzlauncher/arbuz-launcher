@@ -18,6 +18,7 @@ pub async fn modlists_list() -> Res<Vec<crate::modlists::SavedModList>> {
 /// Сохраняет текущий каталоговый контент профиля как список модов.
 #[tauri::command]
 pub async fn modlist_save(
+    state: State<'_, AppState>,
     id: String,
     name: String,
 ) -> Res<crate::modlists::SavedModList> {
@@ -26,6 +27,7 @@ pub async fn modlist_save(
         "mods.lists.save.before",
         serde_json::json!({ "id": id, "name": name }),
     );
+    let _operation = state.lock_profile_operation(&id).await;
     let list = crate::modlists::save(&id, &name).await?;
     crate::plugins::hook(
         "mods.lists.save.after",

@@ -15,6 +15,10 @@ pub struct SavedMod {
     pub kind: String,
     pub name: String,
     pub version: String,
+    #[serde(default)]
+    pub version_id: String,
+    #[serde(default = "enabled_by_default")]
+    pub enabled: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -27,6 +31,8 @@ pub struct SavedModList {
     pub loader: String,
     pub mods: Vec<SavedMod>,
 }
+
+fn enabled_by_default() -> bool { true }
 
 fn dir() -> PathBuf {
     paths::root().join("modlists")
@@ -70,20 +76,29 @@ pub async fn list() -> Res<Vec<SavedModList>> {
 pub async fn save(instance_id: &str, name: &str) -> Res<SavedModList> {
     let inst = crate::store::read_instance(instance_id).await?;
     let items = crate::content::list(instance_id).await?;
+    let meta: crate::content::ContentMeta = crate::store::read_json(&paths::instance_content_json(instance_id)).await?;
     let mut mods = Vec::new();
+    let mut projects = std::collections::BTreeSet::new();
     for it in items {
         if !matches!(it.kind.as_str(), "mod" | "rp" | "sh") {
             continue;
         }
-        let (Some(source), Some(project_id)) = (it.source.clone(), it.project_id.clone()) else {
+        let Some(entry) = meta.files.get(&it.file) else { continue };
+        if entry.source.is_empty() || entry.project_id.is_empty() || entry.version_id.is_empty() {
             continue;
-        };
+        }
+        let unique = (entry.source.clone(), entry.project_id.clone(), it.kind.clone());
+        if !projects.insert(unique) {
+            return err(format!("Есть несколько копий {}. Оставьте одну версию перед сохранением списка.", it.name));
+        }
         mods.push(SavedMod {
-            source,
-            project_id,
+            source: entry.source.clone(),
+            project_id: entry.project_id.clone(),
             kind: it.kind,
             name: it.name,
             version: it.version,
+            version_id: entry.version_id.clone(),
+            enabled: it.enabled,
         });
     }
     if mods.is_empty() {
@@ -102,12 +117,7 @@ pub async fn save(instance_id: &str, name: &str) -> Res<SavedModList> {
         loader: inst.loader.label().to_string(),
         mods,
     };
-    tokio::fs::create_dir_all(dir()).await?;
-    tokio::fs::write(
-        dir().join(format!("{id}.json")),
-        serde_json::to_string_pretty(&list)?,
-    )
-    .await?;
+    crate::store::write_json_atomic(&dir().join(format!("{id}.json")), &list).await?;
     Ok(list)
 }
 
@@ -136,19 +146,31 @@ pub async fn install(
     paths::validate_instance_id(instance_id)?;
     let raw = tokio::fs::read_to_string(dir().join(format!("{list_id}.json"))).await?;
     let list: SavedModList = serde_json::from_str(&raw)?;
-    let mut n = 0u32;
-    for m in &list.mods {
-        crate::catalog::install(
-            app,
-            state,
-            instance_id,
-            &m.source,
-            &m.project_id,
-            &m.kind,
-            None,
-        )
-        .await?;
-        n += 1;
+    if list.mods.iter().any(|entry| entry.version_id.is_empty()) {
+        return err("В старом списке нет точных версий. Сохраните новый список из исходного профиля.");
     }
-    Ok(n)
+    let requests = list.mods.into_iter().map(|m| crate::catalog::InstallRequest {
+        source: m.source, project: m.project_id, kind: m.kind, world: None,
+        version: Some(m.version_id), enabled: Some(m.enabled),
+    }).collect();
+    crate::catalog::install_all(app, state, instance_id, requests).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn old_list_entry_loads_without_guessing_a_release() {
+        let old: SavedMod = serde_json::from_value(serde_json::json!({
+            "source":"modrinth","projectId":"demo","kind":"mod","name":"Demo","version":"0.1"
+        })).unwrap();
+        assert_eq!(old.version_id, "");
+        assert!(old.enabled);
+        let mut current = old;
+        current.version_id = "pinned".into();
+        current.enabled = false;
+        let s = serde_json::to_value(current).unwrap();
+        assert_eq!(s["versionId"], "pinned");
+        assert_eq!(s["enabled"], false);
+    }
 }

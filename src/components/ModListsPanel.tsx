@@ -96,11 +96,14 @@ export function ModListsPanel({
             <b>{l.name}</b>
             <span className="hint">
               {l.mods.length} · {l.loader} {l.mcVersion}
+              {l.mods.some((m) => !m.versionId) && (
+                <> · {t('Версии не сохранены. Создайте новый список.')}</>
+              )}
             </span>
           </div>
           <button
             className="btn sm"
-            disabled={installing !== null}
+            disabled={installing !== null || l.mods.some((m) => !m.versionId)}
             onClick={() => void install(l)}
           >
             {installing === l.id ? t('Ставлю…') : t('Установить')}

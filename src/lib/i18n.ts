@@ -4,9 +4,9 @@
 // понятен прямо на месте, а незаполненная строка безопасно остаётся русской,
 // а не превращается в пустое место или «ключ». Подстановка — через {name},
 // склоняемые слова — через tp() с формами one/few/many.
-import { useCallback } from 'react';
+import { useCallback, useEffect, useSyncExternalStore } from 'react';
 import { useStore } from '../store';
-import { AUTO } from './i18n-auto';
+import { loadAutoDictionary } from 'virtual:arbuz-auto-i18n';
 import { PLURALS_AUTO } from './i18n-plurals';
 
 export type Lang =
@@ -88,6 +88,12 @@ type Vars = Record<string, string | number>;
 type Table = Record<string, string>;
 
 const EN: Table = {
+  'Не удалось загрузить популярные сборки.': 'Could not load popular modpacks.',
+  'Не удалось загрузить каталог.': 'Could not load the catalog.',
+  'Не удалось загрузить описание проекта.': 'Could not load the project description.',
+  'Повторить': 'Try again',
+  'Офлайн-профиль': 'Offline profile',
+
   // формат
   'Никогда': 'Never',
   'Сегодня': 'Today',
@@ -374,6 +380,9 @@ const EN: Table = {
   'Поиск в {src}…': 'Search in {src}…',
   'Показывать консоль игры': 'Show game console',
   'Получаем код устройства…': 'Getting the device code…',
+  'Попробовать снова': 'Try again',
+  'Не удалось проверить': 'Could not verify',
+  'Повторить проверку': 'Check again',
   'Поля': 'Fields',
   'Предпросмотр': 'Preview',
   'Пресеты задают характер движения, а переключатели ниже — где именно оно работает.': 'Presets set the character of the motion, and the switches below set where it works.',
@@ -3927,10 +3936,25 @@ const DICTS: Record<Exclude<Lang, 'ru'>, Table> = {
   fa: FA, ar: AR, he: HE, az: AZ, hy: HY, pt: PT,
 };
 
-const MANUAL: Record<string, Table> = { ...DICTS };
-for (const [lang, table] of Object.entries(AUTO)) {
-  const l = lang as Exclude<Lang, 'ru'>;
-  DICTS[l] = { ...table, ...(MANUAL[l] ?? {}) };
+const automatic = new Map<Lang, Table>();
+const loading = new Set<Lang>();
+const listeners = new Set<() => void>();
+
+function subscribeDictionary(listener: () => void) {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+
+function ensureDictionary(lang: Lang) {
+  if (lang === 'ru' || lang === 'en' || automatic.has(lang) || loading.has(lang)) return;
+  loading.add(lang);
+  void loadAutoDictionary(lang).then((dictionary) => {
+    automatic.set(lang, dictionary ?? {});
+    for (const listener of listeners) listener();
+  }).catch((error: unknown) => {
+    // The static dictionary and the English fallback still work if a chunk fails.
+    console.warn('Could not load automatic translation dictionary:', lang, error);
+  }).finally(() => { loading.delete(lang); });
 }
 
 /** Склоняемые строки: три формы — one / few / many. */
@@ -4028,7 +4052,7 @@ export function translate(lang: Lang, key: string, vars?: Vars): string {
   const s =
     lang === 'ru'
       ? key
-      : DICTS[lang][key] ?? (lang === 'olb' ? key : DICTS.en[key] ?? key);
+      : DICTS[lang][key] ?? automatic.get(lang)?.[key] ?? (lang === 'olb' ? key : DICTS.en[key] ?? key);
   return fill(s, vars);
 }
 
@@ -4068,6 +4092,8 @@ export function pluralForm(lang: Lang, n: number): 'one' | 'few' | 'many' {
 export function useT(): (key: string, vars?: Vars) => string {
   const lang = useStore((s) => s.config.lang);
   const l = normLang(lang);
-  return useCallback((key: string, vars?: Vars) => translate(l, key, vars), [l]);
+  const dictionary = useSyncExternalStore(subscribeDictionary, () => automatic.get(l));
+  useEffect(() => { ensureDictionary(l); }, [l]);
+  return useCallback((key: string, vars?: Vars) => translate(l, key, vars), [l, dictionary]);
 }
 

@@ -67,6 +67,13 @@ const linkOf = (d: DeviceCode): string =>
 
 const shortLink = (url: string): string => url.replace(/^https?:\/\//, '').replace(/\?.*$/, '');
 
+function newAttemptId(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  return Array.from(bytes, (b, i) => (i === 4 || i === 6 || i === 8 || i === 10 ? '-' : '') + b.toString(16).padStart(2, '0')).join('');
+}
+
 export function AddAccountModal() {
   const modal = useStore((s) => s.modal);
   const t = useT();
@@ -80,11 +87,9 @@ export function AddAccountModal() {
   const [providers, setProviders] = useState<AuthProvider[]>([]);
   const [cred, setCred] = useState<Record<string, string>>({});
 
-  // Автостарт делаем один раз за открытие модалки: если вход сорвался,
-  // следующий код пользователь открывает сам, без лавины окон браузера.
-  const autoRef = useRef(false);
-  // Пока модалка на вкладке Microsoft — ответы бэкенда ещё имеют смысл.
-  const liveRef = useRef(false);
+  // Every modal generation owns its own IPC lease and event stream.
+  const msAttempt = useRef<string | null>(null);
+  const msCleanup = useRef<Promise<void>>(Promise.resolve());
 
   const kind: ModalKind | null = modal?.p ?? null;
   const providerId = modal?.p === 'plug' ? modal.provider : '';
@@ -98,8 +103,9 @@ export function AddAccountModal() {
   }, []);
 
   /** Общий финал успешного входа: список аккаунтов, активный, закрытие. */
-  const done = useCallback(async (id: string) => {
+  const done = useCallback(async (id: string, accepts: () => boolean = () => true) => {
     const list = await api.listAccounts();
+    if (!accepts()) return;
     const st = useStore.getState();
     st.set({
       accounts: list,
@@ -111,7 +117,7 @@ export function AddAccountModal() {
     setName('');
     setLogin('');
     setPassword('');
-  }, []);
+  }, [t]);
 
   // Этапы входа приходят с бэкенда, чтобы пользователь видел, где именно
   // процесс остановился, а не просто «ничего не произошло».
@@ -119,7 +125,7 @@ export function AddAccountModal() {
     let un: (() => void) | null = null;
     let dead = false;
     void onMsStep((p) => {
-      if (!dead) setStep(t(p.text));
+      if (!dead && p.attemptId === msAttempt.current) setStep(t(p.text));
     }).then((f) => {
       if (dead) f();
       else un = f;
@@ -130,78 +136,86 @@ export function AddAccountModal() {
     };
   }, []);
 
-  // Код устройства запрашиваем при входе на вкладку Microsoft, а при уходе
-  // с неё или закрытии диалога — отменяем ожидание (ТЗ §12-a.8).
-  useEffect(() => {
-    if (kind !== 'ms') return;
-    autoRef.current = false;
-    liveRef.current = true;
+  const stopMs = useCallback(() => {
+    const id = msAttempt.current;
+    msAttempt.current = null;
+    if (id) {
+      // Serialize cancellation ahead of the next new lease.
+      msCleanup.current = msCleanup.current.then(() => api.msCancel(id)).catch(() => {});
+    }
+  }, []);
+
+  const openMs = useCallback(async (code: DeviceCode, id: string) => {
+    try {
+      await openUrl(linkOf(code));
+    } catch {
+      if (msAttempt.current === id) {
+        setStep(t('Откройте ссылку ниже в браузере и подтвердите вход'));
+      }
+    }
+  }, [t]);
+
+  const startMs = useCallback(async () => {
+    stopMs();
+    const id = newAttemptId();
+    msAttempt.current = id;
     setDc(null);
     setErr('');
     setStep('');
-    setBusy(false);
-    api
-      .msBegin()
-      .then((d) => {
-        if (liveRef.current) setDc(d);
-      })
-      .catch((e) => {
-        if (liveRef.current) setErr(String(e));
-      });
-    return () => {
-      liveRef.current = false;
-      void api.msCancel().catch(() => {});
-    };
-  }, [kind]);
-
-  // Как только код получен — сразу открываем браузер и начинаем ждать.
-  useEffect(() => {
-    if (kind !== 'ms' || !dc || autoRef.current) return;
-    autoRef.current = true;
     setBusy(true);
-    setErr('');
-    setStep(t('Открываем страницу входа…'));
-    const poll = api.msPoll(dc.device_code, dc.interval);
-    openUrl(linkOf(dc))
-      .then(() => {
-        if (liveRef.current) setStep(t('Ожидание подтверждения в браузере'));
-      })
-      .catch(() => {
-        if (liveRef.current) setStep(t('Откройте ссылку ниже в браузере и подтвердите вход'));
-      });
-    poll
-      .then(async (acc) => {
-        setStep('');
-        await done(acc.id);
-      })
-      .catch((e) => {
-        if (!liveRef.current) return;
-        const msg = String(e);
-        setStep('');
-        setBusy(false);
-        setErr(msg);
-        useStore.getState().toastMsg(msg);
-        api
-          .msBegin()
-          .then((n) => {
-            if (liveRef.current) setDc(n);
-          })
-          .catch(() => {});
-      });
-  }, [dc, kind, done]);
+    const accepts = () => msAttempt.current === id && useStore.getState().modal?.p === 'ms';
+    try {
+      await msCleanup.current;
+      if (!accepts()) return;
+      const code = await api.msBegin(id);
+      if (!accepts()) return;
+      setDc(code);
+      setStep(t('Ожидание подтверждения в браузере'));
+      void openMs(code, id);
+      const account = await api.msPoll(id);
+      if (accepts()) await done(account.id, accepts);
+    } catch (e) {
+      if (!accepts()) return;
+      setErr(String(e));
+      setStep('');
+      setDc(null);
+    } finally {
+      if (accepts()) setBusy(false);
+    }
+  }, [done, openMs, stopMs, t]);
 
-  if (kind === null) return null;
+  useEffect(() => {
+    if (kind !== 'ms') { setBusy(false); return; }
+    void startMs();
+    return stopMs;
+  }, [kind, startMs, stopMs]);
 
-  const close = () => {
-    void api.msCancel().catch(() => {});
+  const close = useCallback(() => {
+    stopMs();
     useStore.getState().set({ modal: null });
+    setBusy(false);
     setName('');
     setLogin('');
     setPassword('');
+    setCred({});
     setErr('');
     setStep('');
     setDc(null);
-  };
+  }, [stopMs]);
+
+  useEffect(() => {
+    if (!kind) return;
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        close();
+      }
+    };
+    document.addEventListener('keydown', escape);
+    return () => document.removeEventListener('keydown', escape);
+  }, [kind, close]);
+
+  if (kind === null) return null;
 
   const closeOnBackdrop = (e: MouseEvent<HTMLDivElement>) => {
     if (e.target === e.currentTarget) close();
@@ -258,9 +272,8 @@ export function AddAccountModal() {
     }
   };
 
-  const msReopen = async () => {
-    if (!dc || busy) return;
-    await openUrl(linkOf(dc)).catch((e) => setErr(String(e)));
+  const msReopen = () => {
+    if (dc && msAttempt.current) void openMs(dc, msAttempt.current);
   };
 
   let form = null;
@@ -317,19 +330,15 @@ export function AddAccountModal() {
         </p>
         {!dc ? (
           <div className="panel" style={{ padding: 14, background: 'var(--s2)' }}>
-            <b style={{ fontWeight: 500 }}>{t('Вход недоступен')}</b>
-            <p className="hint" style={{ marginTop: 6 }}>
-              {err || t('Получаем код устройства…')}
-            </p>
+            <b style={{ fontWeight: 500 }}>{err ? t('Вход недоступен') : t('Получаем код устройства…')}</b>
+            {err && <p className="hint" style={{ marginTop: 6 }} role="alert">{err}</p>}
+            {err && <button className="btn pr" disabled={busy} onClick={() => void startMs()}>
+              {t('Попробовать снова')}
+            </button>}
           </div>
         ) : (
           <>
-            <div
-              className="panel"
-              style={{ padding: 16, textAlign: 'center', background: 'var(--s2)', cursor: 'pointer' }}
-              onClick={() => void msReopen()}
-              title={t('Открыть страницу входа ещё раз')}
-            >
+            <div className="panel" style={{ padding: 16, textAlign: 'center', background: 'var(--s2)' }}>
               <div className="hint">{t('Код устройства')}</div>
               <b style={{ fontSize: 28, letterSpacing: '.18em', fontWeight: 600 }}>
                 {dc.user_code}
@@ -345,7 +354,7 @@ export function AddAccountModal() {
               </p>
             )}
             <div className="row g8" style={{ marginTop: 16 }}>
-              <button className="btn pr" disabled={busy} onClick={() => void msReopen()}>
+              <button className="btn pr" onClick={msReopen}>
                 {t('Открыть браузер')}
               </button>
             </div>
@@ -441,17 +450,22 @@ export function AddAccountModal() {
 
   return (
     <div className="ov" onClick={closeOnBackdrop}>
-      <div className="mod acc-mod">
+      <div className="mod acc-mod" role="dialog" aria-modal="true" aria-label={t('Добавить аккаунт')}>
         <div className="r">
-          {kind !== 'pick' && (
-            <button
-              type="button"
-              className="acc-back"
-              onClick={() => useStore.getState().set({ modal: { p: 'pick' } })}
-            >
-              ← {t('Назад')}
+          <div className="row g8" style={{ alignItems: 'flex-start' }}>
+            {kind !== 'pick' && (
+              <button
+                type="button"
+                className="acc-back"
+                onClick={() => useStore.getState().set({ modal: { p: 'pick' } })}
+              >
+                ← {t('Назад')}
+              </button>
+            )}
+            <button type="button" className="btn sm" style={{ marginInlineStart: 'auto' }} onClick={close}>
+              {t('Закрыть')}
             </button>
-          )}
+          </div>
           {form}
         </div>
       </div>

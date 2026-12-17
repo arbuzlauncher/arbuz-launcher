@@ -2,6 +2,8 @@
 pub enum AppError {
     #[error("{0}")]
     Msg(String),
+    #[error("{0}")]
+    AuthExpired(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]

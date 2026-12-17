@@ -1,17 +1,19 @@
 // Окно обновления лаунчера: скачивает обновление само и перезапускает лаунчер.
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { api } from '../lib/api';
 import { onProgress } from '../lib/events';
 import { useT } from '../lib/i18n';
 import { Markdown } from '../lib/markdown';
-import { useStore } from '../store';
+import { useDialogFocus } from '../lib/dialog-focus';
+import { flushPendingSaves, useStore } from '../store';
 
 export function LauncherUpdateModal() {
   const upd = useStore((s) => s.appUpdate);
   const t = useT();
   const [busy, setBusy] = useState(false);
   const [pct, setPct] = useState(0);
+  const panel = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     let un: (() => void) | null = null;
@@ -28,12 +30,12 @@ export function LauncherUpdateModal() {
     };
   }, []);
 
-  if (!upd) return null;
-
   const close = () => {
     if (busy) return;
     useStore.getState().set({ appUpdate: null });
   };
+  useDialogFocus(panel, Boolean(upd), close, '#sb button');
+  if (!upd) return null;
   const open = (url: string) => {
     if (!url) return;
     void openUrl(url).catch((e) => useStore.getState().toastMsg(String(e)));
@@ -44,10 +46,11 @@ export function LauncherUpdateModal() {
     setBusy(true);
     setPct(0);
     try {
-      const path = await api.launcherUpdateDownload();
+      const path = await api.launcherUpdateDownload(upd.version);
       setPct(100);
       // На Windows лаунчер завершится и заменит себя; на Linux AppImage —
       // перезапустится. Если платформа не умеет — покажем ошибку.
+      await flushPendingSaves();
       await api.launcherUpdateInstall(path);
     } catch (e) {
       useStore.getState().toastMsg(String(e));
@@ -62,17 +65,26 @@ export function LauncherUpdateModal() {
         if (e.target === e.currentTarget) close();
       }}
     >
-      <div className="mod">
+      <div className="mod" ref={panel} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="launcher-update-title">
         <div className="r">
           <div className="con-h">
-            <b style={{ flex: 1, fontWeight: 600 }}>{t('Обновление лаунчера')}</b>
-            <button className="btn sm" onClick={close} disabled={busy}>
+            <b id="launcher-update-title" style={{ flex: 1, fontWeight: 600 }}>{t('Обновление лаунчера')}</b>
+            <button className="btn sm" data-dialog-initial onClick={close} disabled={busy}>
               {t('Закрыть')}
             </button>
           </div>
           <p className="hint" style={{ marginBottom: 10 }}>
             {t('Доступна версия {v}, у вас {c}.', { v: upd.version, c: upd.current })}
           </p>
+          {upd.manualInstallReason && (
+            <p className="hint" style={{ marginBottom: 10 }}>
+              {upd.manualInstallReason === 'elevated'
+                ? t('Скачайте установщик и запустите его от имени администратора.')
+                : upd.manualInstallReason === 'portable'
+                  ? t('Распакуйте новую версию целиком: одного EXE недостаточно.')
+                  : t('Для этой версии доступна только ручная установка.')}
+            </p>
+          )}
           {upd.notes && (
             <div className="pk-log">
               <Markdown text={upd.notes} />

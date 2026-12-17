@@ -94,32 +94,34 @@ pub async fn catalog_project(
     Ok(p)
 }
 
-/// Состояние сессии аккаунта: "ok", "expired" или "offline".
-/// Для Microsoft/Ely.by пробуем получить токен — если обновление не прошло,
-/// сессия действительно истекла и нужен повторный вход.
+/// Temporary network, provider or keyring errors are not an expired session.
 #[tauri::command]
 pub async fn account_status(state: State<'_, AppState>, id: String) -> Res<String> {
+    use crate::models::AccountKind;
     let acc = crate::accounts::list()
         .await?
         .into_iter()
         .find(|a| a.id == id)
         .ok_or_else(|| AppError::Msg("Аккаунт не найден".into()))?;
-    let ok = match acc.kind {
-        crate::models::AccountKind::Offline => return Ok("offline".into()),
-        crate::models::AccountKind::Microsoft => {
-            crate::accounts::microsoft::token(&state.http, &acc).await.is_ok()
-        }
-        crate::models::AccountKind::Elyby => {
-            crate::accounts::elyby::token(&state.http, &acc).await.is_ok()
-        }
-        crate::models::AccountKind::Littleskin => {
-            crate::accounts::littleskin::token(&state.http, &acc).await.is_ok()
-        }
-        crate::models::AccountKind::Plugin => {
-            crate::accounts::plugin_token(&acc.id).is_some()
-        }
+    let result = match acc.kind {
+        AccountKind::Offline => return Ok("offline".into()),
+        AccountKind::Microsoft => crate::accounts::microsoft::token(&state.http, &acc).await.map(|_| ()),
+        AccountKind::Elyby => crate::accounts::elyby::token(&state.http, &acc).await.map(|_| ()),
+        AccountKind::Littleskin => crate::accounts::littleskin::token(&state.http, &acc).await.map(|_| ()),
+        AccountKind::Plugin => crate::accounts::secret_get_checked(&acc.id).and_then(|secret| {
+            let stored = secret.as_ref().and_then(|s| s.get("token")).and_then(|v| v.as_str());
+            if stored.is_some_and(|s| !s.is_empty()) {
+                Ok(())
+            } else {
+                Err(AppError::AuthExpired("Плагин не сохранил сессию".into()))
+            }
+        }),
     };
-    Ok(if ok { "ok".into() } else { "expired".into() })
+    Ok(match result {
+        Ok(()) => "ok",
+        Err(AppError::AuthExpired(_)) => "expired",
+        Err(_) => "unknown",
+    }.into())
 }
 
 #[tauri::command]
@@ -274,9 +276,9 @@ pub async fn ely_login(
 }
 
 #[tauri::command]
-pub async fn ms_begin(state: State<'_, AppState>) -> Res<crate::accounts::microsoft::DeviceCode> {
+pub async fn ms_begin(state: State<'_, AppState>, attempt: String) -> Res<crate::accounts::microsoft::DeviceCode> {
     crate::plugins::hook("auth.microsoft.begin", serde_json::json!({}));
-    let code = crate::accounts::microsoft::begin(&state).await?;
+    let code = crate::accounts::microsoft::begin(&state, &attempt).await?;
     crate::plugins::hook(
         "auth.microsoft.begin.after",
         serde_json::json!({ "code": &code }),
@@ -288,14 +290,9 @@ pub async fn ms_begin(state: State<'_, AppState>) -> Res<crate::accounts::micros
 pub async fn ms_poll(
     app: AppHandle,
     state: State<'_, AppState>,
-    device_code: String,
-    interval: u64,
+    attempt: String,
 ) -> Res<Account> {
-    crate::plugins::hook(
-        "auth.microsoft.poll",
-        serde_json::json!({ "interval": interval }),
-    );
-    let acc = crate::accounts::microsoft::poll(&app, &state, &device_code, interval).await?;
+    let acc = crate::accounts::microsoft::poll(&app, &state, &attempt).await?;
     {
         let mut guard = state.config.lock().await;
         *guard = read_config().await?;
@@ -308,10 +305,9 @@ pub async fn ms_poll(
 }
 
 #[tauri::command]
-pub async fn ms_cancel(state: State<'_, AppState>) -> Res<()> {
+pub async fn ms_cancel(state: State<'_, AppState>, attempt: String) -> Res<()> {
     crate::plugins::hook("auth.microsoft.cancel", serde_json::json!({}));
-    crate::accounts::microsoft::cancel(&state);
-    Ok(())
+    crate::accounts::microsoft::cancel(&state, &attempt).await
 }
 
 #[tauri::command]

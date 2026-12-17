@@ -1,5 +1,5 @@
 // Выпадающее меню аккаунтов (.pop из макета, строка ovl())
-import { type CSSProperties } from 'react';
+import { useLayoutEffect, useRef, type CSSProperties } from 'react';
 import { ACCOUNT_LABEL } from '../lib/labels';
 import { api } from '../lib/api';
 import { useT } from '../lib/i18n';
@@ -12,6 +12,24 @@ export function AccountMenu() {
   const skins = useStore((s) => s.skins);
   const activeId = useStore((s) => s.config.activeAccount);
   const t = useT();
+
+  const panel = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const root = panel.current;
+    if (!open || !root) return;
+    const trigger = document.getElementById('account-menu-trigger');
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || useStore.getState().confirm) return;
+      event.preventDefault();
+      useStore.getState().set({ menu: false });
+    };
+    (root.querySelector<HTMLElement>('[aria-current="true"]') ?? root.querySelector('button'))?.focus();
+    window.addEventListener('keydown', closeOnEscape);
+    return () => {
+      window.removeEventListener('keydown', closeOnEscape);
+      if (!useStore.getState().modal && (root.contains(document.activeElement) || document.activeElement === document.body)) trigger?.focus();
+    };
+  }, [open]);
 
   if (!open) return null;
 
@@ -60,37 +78,38 @@ export function AccountMenu() {
         style={{ position: 'absolute', inset: 0, zIndex: 5 }}
         onClick={() => useStore.getState().set({ menu: false })}
       />
-      <div className="pop">
+      <div id="account-menu" className="pop" ref={panel} role="group" aria-label={t('Аккаунты')}>
         {accounts.map((a, i) => (
-          <div className="it" key={a.id} style={{ '--i': i } as CSSProperties} onClick={() => void pick(a.id)}>
+          <button type="button" className="it" key={a.id} style={{ '--i': i } as CSSProperties} aria-current={a.id === activeId ? 'true' : undefined} onClick={() => void pick(a.id)}>
             <Avatar name={a.name} skin={skins[a.id]} size={32} />
-            <div style={{ flex: 1, minWidth: 0 }}>
+            <span style={{ flex: 1, minWidth: 0 }}>
               <b style={{ fontWeight: 500 }}>{a.name}</b>
-              <div className="hint">{t(ACCOUNT_LABEL[a.kind])}</div>
-            </div>
+              <span className="hint" style={{ display: 'block' }}>{t(ACCOUNT_LABEL[a.kind])}</span>
+            </span>
             {a.id === activeId && (
               <span className="hint" style={{ color: 'var(--pri)', fontWeight: 600 }}>
                 {t('Активный')}
               </span>
             )}
-          </div>
+          </button>
         ))}
         {accounts.length === 0 && (
           <div className="hint" style={{ padding: '10px 12px' }}>
             {t('Аккаунтов пока нет')}
           </div>
         )}
-        <div
+        <button
+          type="button"
           className="it"
           style={{ color: 'var(--pri)', fontWeight: 500 }}
           onClick={() => useStore.getState().set({ menu: false, modal: { p: 'pick' } })}
         >
           {'+ '}{t('Добавить аккаунт')}
-        </div>
+        </button>
         {accounts.length > 0 && (
-          <div className="it" style={{ color: 'var(--onv)', fontWeight: 500 }} onClick={() => void logout()}>
+          <button type="button" className="it" style={{ color: 'var(--onv)', fontWeight: 500 }} onClick={() => void logout()}>
             {t('Выйти')}
-          </div>
+          </button>
         )}
       </div>
     </>

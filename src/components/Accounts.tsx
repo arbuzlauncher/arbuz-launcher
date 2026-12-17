@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { api, type Account } from '../lib/api';
+import { api, type Account, type AccountStatus } from '../lib/api';
 import { useT } from '../lib/i18n';
 import { ACCOUNT_LABEL } from '../lib/labels';
 import { askConfirm, flushConfig, useStore } from '../store';
@@ -9,31 +9,22 @@ export function Accounts() {
   const s = useStore();
   const t = useT();
   const activeId = s.config.activeAccount;
-  const [status, setStatus] = useState<Record<string, string>>({});
+  const [status, setStatus] = useState<Record<string, AccountStatus | 'checking'>>({});
+  const accounts = s.accounts;
+  const [revision, retryStatus] = useState(0);
 
-  const count = s.accounts.length;
   useEffect(() => {
     let alive = true;
-    const list = useStore.getState().accounts.filter((a) => a.kind !== 'offline');
-    if (list.length === 0) {
-      setStatus({});
-      return;
+    const list = accounts.filter((a) => a.kind !== 'offline');
+    setStatus(Object.fromEntries(list.map((a) => [a.id, 'checking'])));
+    for (const account of list) {
+      void api.accountStatus(account.id).then(
+        (result) => { if (alive) setStatus((prev) => ({ ...prev, [account.id]: result })); },
+        () => { if (alive) setStatus((prev) => ({ ...prev, [account.id]: 'unknown' })); },
+      );
     }
-    void Promise.all(
-      list.map(async (a): Promise<[string, string]> => {
-        try {
-          return [a.id, await api.accountStatus(a.id)];
-        } catch {
-          return [a.id, 'expired'];
-        }
-      }),
-    ).then((pairs) => {
-      if (alive) setStatus(Object.fromEntries(pairs));
-    });
-    return () => {
-      alive = false;
-    };
-  }, [count]);
+    return () => { alive = false; };
+  }, [accounts, revision]);
 
   const pick = async (id: string) => {
     try {
@@ -72,6 +63,21 @@ export function Accounts() {
   };
 
   const add = (p: 'ms' | 'ely' | 'off' | 'lsk') => s.set({ modal: { p }, menu: false });
+  const relogin = (account: Account) => {
+    switch (account.kind) {
+      case 'microsoft': return add('ms');
+      case 'elyby': return add('ely');
+      case 'littleskin': return add('lsk');
+      case 'plugin':
+        // Older accounts may predate provider metadata. Show the provider
+        // picker rather than ever directing those users to an unrelated service.
+        return s.set({
+          modal: account.pluginProvider ? { p: 'plug', provider: account.pluginProvider } : { p: 'pick' },
+          menu: false,
+        });
+      case 'offline': return;
+    }
+  };
 
   return (
     <div className="screen">
@@ -92,11 +98,13 @@ export function Accounts() {
                   <span className="acc-type">{t(ACCOUNT_LABEL[a.kind])}</span>
                   {a.kind === 'microsoft' && st === 'ok' && <span className="acc-ok">✓ {t('Лицензия')}</span>}
                   {expired && <span className="acc-bad">! {t('Сессия истекла')}</span>}
+                  {st === 'unknown' && <span className="hint">{t('Не удалось проверить')}</span>}
+                  {st === 'checking' && <span className="hint">{t('Проверяю…')}</span>}
                 </small>
               </div>
               <div className="row g8">
                 {expired ? (
-                  <button className="btn sm pr" onClick={() => add(a.kind === 'microsoft' ? 'ms' : 'ely')}>
+                  <button className="btn sm pr" onClick={() => relogin(a)}>
                     {t('Войти заново')}
                   </button>
                 ) : (
@@ -104,6 +112,9 @@ export function Accounts() {
                     {on ? t('Активный') : t('Использовать')}
                   </button>
                 )}
+                {st === 'unknown' && <button className="btn sm" onClick={() => retryStatus((n) => n + 1)}>
+                  {t('Повторить проверку')}
+                </button>}
                 <button className="btn sm danger" onClick={() => void remove(a)}>
                   {t('Удалить')}
                 </button>

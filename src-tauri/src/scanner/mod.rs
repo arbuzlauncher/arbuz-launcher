@@ -100,6 +100,10 @@ pub struct ModReport {
     pub modrinth_project: Option<String>,
     /// Каталоги были недоступны — «хеш не найден» может быть неточным.
     pub offline_lookup: bool,
+    /// Локальная проверка не завершена. Политика блокировки хранится в level.
+    pub incomplete: bool,
+    /// Для пользователя: блокировка из-за неполной проверки, а не найденной угрозы.
+    pub unverified: bool,
     /// Файл в ручных исключениях профиля: гейт его не блокирует.
     pub allowed: bool,
 }
@@ -261,24 +265,42 @@ fn is_archive(name: &str) -> bool {
 }
 
 /// Собирает архивы из папки: относительный путь от `game` -> абсолютный.
-fn collect_archives(dir: &Path, game: &Path, out: &mut Vec<(String, PathBuf)>) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in rd.flatten() {
-        let p = e.path();
-        if !p.is_file() {
-            continue;
-        }
-        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if is_archive(name) {
-            if let Ok(rel) = p.strip_prefix(game) {
-                out.push((crate::content::rel_slash(rel), p));
-            }
+fn scan_directory(dir: &Path) -> Res<Option<std::fs::ReadDir>> {
+    match std::fs::read_dir(dir) {
+        Ok(entries) => Ok(Some(entries)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(AppError::Msg(format!("Не удалось прочитать папку {}: {e}", dir.display()))),
+    }
+}
+
+fn collect_archives(dir: &Path, game: &Path, out: &mut Vec<(String, PathBuf)>) -> Res<()> {
+    let Some(rd) = scan_directory(dir)? else { return Ok(()) };
+    for entry in rd {
+        let path = entry.map_err(|e| AppError::Msg(format!(
+            "Не удалось прочитать запись в папке {}: {e}", dir.display()
+        )))?.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        if !is_archive(name) { continue; }
+        // If a file disappeared or became unreadable since enumeration, still
+        // report it as incomplete rather than quietly declaring an empty scan.
+        if std::fs::metadata(&path).is_ok_and(|m| !m.is_file()) { continue; }
+        if let Ok(rel) = path.strip_prefix(game) {
+            out.push((crate::content::rel_slash(rel), path));
         }
     }
+    Ok(())
+}
+
+fn incomplete_finding(f: &FindingDto) -> bool {
+    matches!(f.code.as_str(), "r6_unreadable" | "r6_limits")
+}
+
+fn archive_coverage(findings: &[FindingDto], known: bool, mode: ScanMode, cfg: &ScannerConfig) -> (bool, bool) {
+    if !findings.iter().any(incomplete_finding) {
+        return (false, false);
+    }
+    let scored: Vec<_> = findings.iter().filter(|f| !incomplete_finding(f)).cloned().collect();
+    (true, score(&scored, known, mode, cfg).1 != Level::Danger)
 }
 
 /// Сканирует архивы перечисленных папок и возвращает отчёты под режим.
@@ -293,17 +315,20 @@ async fn scan_dirs(
     cache_dir: &Path,
     mode: ScanMode,
     do_lookup: bool,
-) -> Vec<ModReport> {
+) -> Res<Vec<ModReport>> {
     // 1. Список файлов: сами папки + датапаки внутри saves/<мир>/datapacks.
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     for d in dirs {
-        collect_archives(d, game, &mut files);
+        collect_archives(d, game, &mut files)?;
     }
     if dirs.iter().any(|d| d.ends_with("datapacks")) {
         let saves = game.join("saves");
-        if let Ok(rd) = std::fs::read_dir(&saves) {
-            for w in rd.flatten() {
-                collect_archives(&w.path().join("datapacks"), game, &mut files);
+        if let Some(rd) = scan_directory(&saves)? {
+            for world in rd {
+                let w = world?;
+                if w.path().is_dir() {
+                    collect_archives(&w.path().join("datapacks"), game, &mut files)?;
+                }
             }
         }
     }
@@ -477,13 +502,14 @@ async fn scan_dirs(
     }
 
     // 5. Скоринг и отчёты.
-    scanned
+    Ok(scanned
         .into_iter()
         .map(|s| {
             let known = s.entry.modrinth_found || s.entry.curseforge_found;
             let mut findings = s.entry.findings.clone();
             findings.extend(s.neighbor_findings.iter().map(|f| f.to_dto()));
             let (total, level) = score(&findings, known, mode, cfg);
+            let (incomplete, unverified) = archive_coverage(&findings, known, mode, cfg);
             let name = s
                 .entry
                 .file
@@ -503,10 +529,12 @@ async fn scan_dirs(
                 known_hash: known,
                 modrinth_project: s.entry.modrinth_project.clone(),
                 offline_lookup: s.offline || s.entry.lookup_offline,
+                incomplete,
+                unverified,
                 allowed: false,
             }
         })
-        .collect()
+        .collect())
 }
 
 /// Полный скан контента профиля под режим (глобальный + переопределение
@@ -534,6 +562,9 @@ pub async fn scan_instance(
     let db_path = paths::malware_db_file();
     let db = tokio::task::spawn_blocking(move || malware_db::load(&db_path)).await?;
     let game = paths::instance_minecraft_dir(id);
+    if scan_directory(&game)?.is_none() {
+        return err("Не найдена папка игры для проверки");
+    }
 
     let mut dirs = vec![game.join("mods")];
     if mode != ScanMode::Normal {
@@ -554,7 +585,7 @@ pub async fn scan_instance(
         mode,
         true,
     )
-    .await;
+    .await?;
     let allowed = load_allowed(id).await;
     for r in &mut reports {
         r.allowed = allowed.get(&r.file).is_some_and(|h| h == &r.sha256)
@@ -614,7 +645,11 @@ pub async fn launch_gate(state: &crate::state::AppState, id: &str, scan_override
     let critical = blocked.iter().any(|r| r.findings.iter().any(|f| matches!(f.code.as_str(), "r11_hash" | "r6_unreadable" | "r6_limits" | "r6_traversal")));
     let list: Vec<String> = blocked
         .iter()
-        .map(|b| format!("{} — {}, score {}", b.name, b.level.label(), b.score))
+        .map(|b| if b.unverified {
+            format!("{} — архив не удалось проверить", b.name)
+        } else {
+            format!("{} — {}, score {}", b.name, b.level.label(), b.score)
+        })
         .collect();
     let note = if quarantined > 0 {
         format!(" В карантин перенесено файлов: {quarantined}. Остальные не перемещались.")
@@ -933,7 +968,7 @@ mod tests {
         let cfg = ScannerConfig::with_default_whitelist();
         let db = MalwareDb::default();
         let cache_dir = dir.join("cache");
-        let reports = scan_dirs(&http, &game, &[mods.clone()], &cfg, &db, None, &cache_dir, ScanMode::Normal, false).await;
+        let reports = scan_dirs(&http, &game, &[mods.clone()], &cfg, &db, None, &cache_dir, ScanMode::Normal, false).await.unwrap();
 
         assert_eq!(reports.len(), 2, "оба мода в отчёте");
         let evil_r = reports.iter().find(|r| r.file.contains("evil")).expect("evil");
@@ -945,7 +980,7 @@ mod tests {
         assert_eq!(good_r.level, Level::Ok);
 
         // Повторный прогон берёт находки из кэша по sha256.
-        let reports2 = scan_dirs(&http, &game, &[mods], &cfg, &db, None, &cache_dir, ScanMode::Normal, false).await;
+        let reports2 = scan_dirs(&http, &game, &[mods], &cfg, &db, None, &cache_dir, ScanMode::Normal, false).await.unwrap();
         let evil2 = reports2.iter().find(|r| r.file.contains("evil")).expect("evil2");
         assert!(evil2.findings.iter().any(|f| f.rule == "R1" && !f.hard));
         assert_eq!(evil2.sha256, evil_r.sha256);
@@ -967,14 +1002,36 @@ mod tests {
         let http = reqwest::Client::new();
         let cfg = ScannerConfig::with_default_whitelist();
         let cache_dir = dir.join("cache");
-        let r1 = scan_dirs(&http, &game, &[mods.clone()], &cfg, &MalwareDb::default(), None, &cache_dir, ScanMode::Normal, false).await;
+        let r1 = scan_dirs(&http, &game, &[mods.clone()], &cfg, &MalwareDb::default(), None, &cache_dir, ScanMode::Normal, false).await.unwrap();
         let first_sha = r1[0].sha256.clone();
 
         let v2 = jar(&[("fabric.mod.json".into(), br#"{"id":"x","description":"d2"}"#.to_vec())]);
         std::fs::write(mods.join("x.jar"), v2).unwrap();
-        let r2 = scan_dirs(&http, &game, &[mods], &cfg, &MalwareDb::default(), None, &cache_dir, ScanMode::Normal, false).await;
+        let r2 = scan_dirs(&http, &game, &[mods], &cfg, &MalwareDb::default(), None, &cache_dir, ScanMode::Normal, false).await.unwrap();
         assert_ne!(r2[0].sha256, first_sha);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_write_block_remains_when_archive_cannot_be_read() {
+        let cfg = ScannerConfig::with_default_whitelist();
+        let finding = dto("R6", "r6_unreadable", 100, true);
+        let findings = [finding];
+        assert_eq!(score(&findings, false, ScanMode::Normal, &cfg).1, Level::Danger);
+        assert_eq!(archive_coverage(&findings, false, ScanMode::Normal, &cfg), (true, true));
+    }
+
+    #[tokio::test]
+    async fn archive_coverage_rejects_non_directory_without_returning_a_clean_report() {
+        let tmp = crate::content::transaction::ScratchDir::new(&std::env::temp_dir(), "scanner-test").unwrap();
+        let live = tmp.path().join("mods");
+        std::fs::write(&live, b"not a directory").unwrap();
+        let cfg = ScannerConfig::with_default_whitelist();
+        let db = MalwareDb::default();
+        let http = reqwest::Client::new();
+        let report = scan_dirs(&http, tmp.path(), &[live], &cfg, &db, None,
+            &tmp.path().join("cache"), ScanMode::Normal, false).await;
+        assert!(report.unwrap_err().to_string().contains("Не удалось прочитать папку"));
     }
 
     /// Отладка на реальном jar: ARBUZ_SCAN_JAR=/путь/к/mod.jar cargo test

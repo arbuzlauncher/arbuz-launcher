@@ -1,39 +1,63 @@
 fn main() {
     tauri_build::build();
+    println!("cargo:rerun-if-env-changed=ARBUZ_BUNDLE_PYTHON_VER");
+    if let Ok(major_minor) = std::env::var("ARBUZ_BUNDLE_PYTHON_VER") {
+        println!("cargo:rustc-env=ARBUZ_BUNDLE_PYTHON_VER={major_minor}");
+        #[cfg(target_os = "linux")]
+        {
+            println!("cargo:rustc-link-arg-bin=arbuz-launcher=-Wl,-rpath,$ORIGIN/../lib/Arbuz Launcher/python-runtime/lib");
+            println!(
+                "cargo:rustc-link-arg-bin=arbuz-launcher=-Wl,-rpath,$ORIGIN/python-runtime/lib"
+            );
+        }
+        #[cfg(target_os = "macos")]
+        println!(
+            "cargo:rustc-link-arg-bin=arbuz-launcher=-Wl,-rpath,@executable_path/../Frameworks"
+        );
+    }
     #[cfg(windows)]
     copy_python_runtime();
 }
 
-/// PyO3 links against the stable-ABI `python3.dll`, so Windows resolves it
-/// before `main()` runs. Copy the embeddable runtime next to the built binary
-/// so `target/{debug,release}/arbuz-launcher.exe` starts without the installer.
+/// Windows resolves the stable-ABI shim before main(). The rest of the
+/// complete distribution stays in its own directory.
 #[cfg(windows)]
 fn copy_python_runtime() {
-    use std::path::PathBuf;
+    use std::{fs, path::Path};
 
-    let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") else {
-        return;
-    };
-    let Ok(out_dir) = std::env::var("OUT_DIR") else {
-        return;
-    };
-
-    // OUT_DIR = target/<profile>/build/<crate>-<hash>/out
-    let out_path = PathBuf::from(&out_dir);
-    let Some(profile_dir) = out_path.ancestors().nth(3).map(|p| p.to_path_buf()) else {
-        return;
-    };
-
-    let src = PathBuf::from(manifest).join("python-runtime");
-    for name in ["python3.dll", "python312.dll", "python312.zip"] {
-        let from = src.join(name);
-        if !from.is_file() {
-            continue;
+    fn copy_dir(source: &Path, dest: &Path) -> std::io::Result<()> {
+        fs::create_dir_all(dest)?;
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            let child = dest.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                copy_dir(&entry.path(), &child)?;
+            } else {
+                fs::copy(entry.path(), child)?;
+            }
         }
-        let to = profile_dir.join(name);
-        if let Err(e) = std::fs::copy(&from, &to) {
-            println!("cargo:warning=could not copy {name}: {e}");
+        Ok(())
+    }
+
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR").unwrap();
+    let out = std::env::var_os("OUT_DIR").unwrap();
+    let profile = Path::new(&out).ancestors().nth(3).unwrap();
+    let source = Path::new(&manifest).join("python-runtime/windows");
+    println!("cargo:rerun-if-changed=python-runtime/windows");
+    if !source.is_dir() {
+        println!("cargo:warning=Run scripts/fetch-python.ps1 before starting Windows builds");
+        return;
+    }
+    copy_dir(&source, &profile.join("python-runtime")).expect("copy the complete Python runtime");
+    for name in [
+        "python3.dll",
+        "python312.dll",
+        "vcruntime140.dll",
+        "vcruntime140_1.dll",
+    ] {
+        let file = source.join(name);
+        if file.is_file() {
+            fs::copy(file, profile.join(name)).expect("copy Python bootstrap DLL");
         }
     }
-    println!("cargo:rerun-if-changed=python-runtime");
 }

@@ -7,7 +7,7 @@ import { fmtRelative, gb } from '../lib/format';
 import { useT } from '../lib/i18n';
 import { isRunning, playInstance } from '../lib/launch';
 import { LOADER_LABEL } from '../lib/labels';
-import { askConfirm, cancelSave, curAccount, iconUrl, useArtTheme, useStore, visibleInstances } from '../store';
+import { askConfirm, cancelSave, curAccount, iconUrl, mergePendingInstanceEdits, useArtTheme, useStore, visibleInstances } from '../store';
 import { AiPackModal } from './AiPackModal';
 import { Avatar } from './Controls';
 import { ExportPackModal } from './ExportPackModal';
@@ -55,7 +55,7 @@ export function Installations() {
     try {
       const inst = await api.importPack(path);
       const list = await api.listInstances();
-      useStore.getState().set({ instances: list, sel: inst.id });
+      useStore.getState().set({ instances: mergePendingInstanceEdits(list), sel: inst.id });
       useStore.getState().toastMsg(t('Сборка импортирована: {name}', { name: inst.name }));
       if (kind === 'modrinth') setMrOpen(false);
       if (kind === 'prism') setPrismOpen(false);
@@ -120,9 +120,9 @@ export function Installations() {
     cancelSave(i.id);
     try {
       await api.deleteInstance(i.id);
-      const rest = s.instances.filter((x) => x.id !== i.id);
-      s.set({ instances: rest, sel: rest[0]?.id ?? null });
-      if (s.sel === i.id) s.set({ view: 'installs' });
+      const current = useStore.getState();
+      const rest = current.instances.filter((x) => x.id !== i.id);
+      current.set({ instances: rest, sel: current.sel === i.id ? rest[0]?.id ?? null : current.sel });
     } catch (e) {
       s.toastMsg(String(e));
     }

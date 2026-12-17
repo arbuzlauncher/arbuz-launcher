@@ -57,11 +57,20 @@ export interface PackUpdate {
   date: string;
 }
 
+export type InstancePatch = Partial<Pick<Instance,
+  'name' | 'mcVersion' | 'loader' | 'loaderVersion' | 'biome' | 'iconPreset' | 'wallpaper' |
+  'ramMinMb' | 'ramMaxMb' | 'javaMajor' | 'javaPath' | 'jvmArgs' | 'width' | 'height' |
+  'fullscreen' | 'scannerMode'
+>>;
+
+export type AccountStatus = 'ok' | 'expired' | 'offline' | 'unknown';
+
 export interface Account {
   id: string;
   kind: AccountKind;
   name: string;
   note: string;
+  pluginProvider?: string;
 }
 
 /** Игрок в P2P-комнате. `slot` 0 — хозяин комнаты. */
@@ -89,6 +98,7 @@ export interface LauncherUpdate {
   download: string;
   notes: string;
   autoInstall: boolean;
+  manualInstallReason?: 'elevated' | 'portable' | 'verified';
 }
 
 export interface AnimConfig {
@@ -514,6 +524,8 @@ export interface SavedMod {
   kind: string;
   name: string;
   version: string;
+  versionId: string;
+  enabled: boolean;
 }
 
 /** Сохранённый список модов профиля. */
@@ -657,6 +669,8 @@ export interface ModReport {
   knownHash: boolean;
   modrinthProject: string | null;
   offlineLookup: boolean;
+  incomplete: boolean;
+  unverified: boolean;
   /** Файл в ручных исключениях профиля. */
   allowed: boolean;
 }
@@ -690,7 +704,6 @@ export interface PackVersion {
 
 /** Ответ device-code Microsoft (поля как в структуре Rust — snake_case). */
 export interface DeviceCode {
-  device_code: string;
   user_code: string;
   verification_uri: string;
   /** Ссылка с `otc` — страница входа подставляет код сама. */
@@ -863,6 +876,8 @@ export interface McVisual {
 
 export const api = {
   getConfig: () => invoke<Config>('get_config'),
+  exitFlushReady: () => invoke<void>('launcher_exit_flush_ready'),
+  exitFlushResult: (ticket: number, saved: boolean) => invoke<void>('launcher_exit_flush_result', { ticket, saved }),
   setConfig: (cfg: Config) => invoke<void>('set_config', { cfg }),
   exportSettings: (path: string) => invoke<void>('export_settings', { path }),
   importSettings: (path: string) => invoke<Config>('import_settings', { path }),
@@ -870,7 +885,7 @@ export const api = {
   listInstances: () => invoke<Instance[]>('list_instances'),
   createInstance: (name: string, mcVersion: string | null, loader: Loader) =>
     invoke<Instance>('create_instance', { name, mcVersion, loader }),
-  updateInstance: (instance: Instance) => invoke<void>('update_instance', { instance }),
+  updateInstance: (id: string, patch: InstancePatch) => invoke<void>('update_instance', { id, patch }),
   deleteInstance: (id: string) => invoke<void>('delete_instance', { id }),
 
   setInstanceIcon: (id: string, sourcePath: string) =>
@@ -899,16 +914,15 @@ export const api = {
   detectJavas: () => invoke<JavaInstall[]>('detect_javas'),
   installJava: (major: number) => invoke<string>('install_java', { major }),
   listAccounts: () => invoke<Account[]>('list_accounts'),
-  accountStatus: (id: string) => invoke<string>('account_status', { id }),
+  accountStatus: (id: string) => invoke<AccountStatus>('account_status', { id }),
   offlineAdd: (name: string) => invoke<Account>('offline_add', { name }),
   elybyLogin: (login: string, password: string) =>
     invoke<Account>('ely_login', { login, password }),
   littleLogin: (login: string, password: string) =>
     invoke<Account>('little_login', { login, password }),
-  msBegin: () => invoke<DeviceCode>('ms_begin'),
-  msPoll: (deviceCode: string, interval: number) =>
-    invoke<Account>('ms_poll', { deviceCode, interval }),
-  msCancel: () => invoke<void>('ms_cancel'),
+  msBegin: (attempt: string) => invoke<DeviceCode>('ms_begin', { attempt }),
+  msPoll: (attempt: string) => invoke<Account>('ms_poll', { attempt }),
+  msCancel: (attempt: string) => invoke<void>('ms_cancel', { attempt }),
   setActiveAccount: (id: string) => invoke<void>('set_active_account', { id }),
   removeAccount: (id: string) => invoke<void>('remove_account', { id }),
   launchInstance: (id: string, world: string | null, server: string | null = null, scanOverride?: boolean) =>
@@ -1064,7 +1078,7 @@ export const api = {
 
   benchmarkStart: (id: string, world: string | null) =>
     invoke<void>('benchmark_start', { id, world }),
-  benchmarkCancel: () => invoke<void>('benchmark_cancel'),
+  benchmarkCancel: (id: string) => invoke<void>('benchmark_cancel', { id }),
   benchmarkList: (id: string) => invoke<BenchRun[]>('benchmark_list', { id }),
 
   // Плагины
@@ -1120,6 +1134,6 @@ export const api = {
   themeExport: (id: string) => invoke<{ theme: ThemePack; css: string }>('theme_export', { id }),
 
   // Самообновление
-  launcherUpdateDownload: () => invoke<string>('launcher_update_download'),
+  launcherUpdateDownload: (expectedVersion: string) => invoke<string>('launcher_update_download', { expectedVersion }),
   launcherUpdateInstall: (path: string) => invoke<void>('launcher_update_install', { path }),
 };

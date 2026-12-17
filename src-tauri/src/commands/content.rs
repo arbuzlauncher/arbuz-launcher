@@ -19,9 +19,22 @@ pub async fn list_content(
     Ok(items)
 }
 
+async fn lock_content(
+    state: &AppState, id: &str,
+) -> Res<tokio::sync::OwnedMutexGuard<()>> {
+    paths::validate_instance_id(id)?;
+    let guard = state.lock_profile_operation(id).await;
+    if state.running.lock().await.contains_key(id) {
+        return err("Завершите игру перед изменением контента");
+    }
+    store::read_instance(id).await?;
+    crate::content::transaction::require_ready(&paths::instance_minecraft_dir(id))?;
+    Ok(guard)
+}
+
 #[tauri::command]
-pub async fn toggle_content(id: String, file: String, enabled: bool) -> Res<()> {
-    paths::validate_instance_id(&id)?;
+pub async fn toggle_content(state: State<'_, AppState>, id: String, file: String, enabled: bool) -> Res<()> {
+    let _operation = lock_content(&state, &id).await?;
     crate::plugins::hook(
         "content.toggle.before",
         serde_json::json!({ "id": id, "file": file, "enabled": enabled }),
@@ -35,8 +48,8 @@ pub async fn toggle_content(id: String, file: String, enabled: bool) -> Res<()> 
 }
 
 #[tauri::command]
-pub async fn remove_content(id: String, file: String) -> Res<()> {
-    paths::validate_instance_id(&id)?;
+pub async fn remove_content(state: State<'_, AppState>, id: String, file: String) -> Res<()> {
+    let _operation = lock_content(&state, &id).await?;
     if let Some(msg) = crate::plugins::hook_cancel(
         "content.remove.before",
         serde_json::json!({ "id": id, "file": file }),
@@ -53,8 +66,8 @@ pub async fn remove_content(id: String, file: String) -> Res<()> {
 
 /// Помечает файл контента как изолируемый (или снимает пометку).
 #[tauri::command]
-pub async fn toggle_isolation(id: String, file: String, isolated: bool) -> Res<()> {
-    paths::validate_instance_id(&id)?;
+pub async fn toggle_isolation(state: State<'_, AppState>, id: String, file: String, isolated: bool) -> Res<()> {
+    let _operation = lock_content(&state, &id).await?;
     crate::plugins::hook(
         "content.isolation.before",
         serde_json::json!({ "id": id, "file": file, "isolated": isolated }),

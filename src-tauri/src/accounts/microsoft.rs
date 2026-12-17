@@ -14,7 +14,9 @@ use crate::error::{err, AppError, Res};
 use crate::models::{Account, AccountKind};
 use crate::state::AppState;
 use serde_json::{json, Value};
-use std::sync::atomic::Ordering;
+use std::collections::VecDeque;
+use tokio::sync::watch;
+use uuid::Uuid;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
@@ -89,6 +91,7 @@ fn default_interval() -> u64 {
 
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub struct DeviceCode {
+    #[serde(skip_serializing)]
     pub device_code: String,
     pub user_code: String,
     #[serde(default)]
@@ -102,6 +105,66 @@ pub struct DeviceCode {
     pub interval: u64,
 }
 
+/// A distinct lease for each modal attempt. Closing an old modal cannot
+/// cancel a newer one. A bounded tombstone list also handles cancel-before-begin IPC.
+#[derive(Default)]
+pub(crate) struct MsLoginState {
+    current: Option<Attempt>,
+    cancelled: VecDeque<Uuid>,
+}
+
+struct Attempt {
+    id: Uuid,
+    cancel: watch::Sender<bool>,
+    device: Option<(DeviceCode, Instant)>,
+    polling: bool,
+}
+
+impl MsLoginState {
+    fn register(&mut self, id: Uuid) -> Res<watch::Receiver<bool>> {
+        if self.cancelled.contains(&id) || self.current.as_ref().is_some_and(|a| a.id == id) {
+            return err("Вход отменён");
+        }
+        if let Some(old) = self.current.take() {
+            old.cancel.send_replace(true);
+        }
+        let (cancel, receiver) = watch::channel(false);
+        self.current = Some(Attempt { id, cancel, device: None, polling: false });
+        Ok(receiver)
+    }
+
+    fn current(&mut self, id: Uuid) -> Res<&mut Attempt> {
+        self.current.as_mut().filter(|a| a.id == id)
+            .ok_or_else(|| AppError::Msg("Вход отменён".into()))
+    }
+
+    fn cancel(&mut self, id: Uuid) {
+        if !self.cancelled.contains(&id) {
+            if self.cancelled.len() >= 64 {
+                self.cancelled.pop_front();
+            }
+            self.cancelled.push_back(id);
+        }
+        self.finish(id);
+    }
+
+    fn finish(&mut self, id: Uuid) {
+        if self.current.as_ref().is_some_and(|a| a.id == id) {
+            if let Some(attempt) = self.current.take() {
+                attempt.cancel.send_replace(true);
+            }
+        }
+    }
+}
+
+fn attempt_id(value: &str) -> Res<Uuid> {
+    Uuid::parse_str(value).map_err(|_| AppError::Msg("Некорректная попытка входа".into()))
+}
+
+async fn cancelled(receiver: &mut watch::Receiver<bool>) {
+    let _ = receiver.wait_for(|flag| *flag).await;
+}
+
 /// Результат входа в Minecraft-сервисы.
 struct McLogin {
     mc_token: String,
@@ -112,12 +175,14 @@ struct McLogin {
 
 /// Текущий этап входа — фронтенд показывает его вместо «ничего не происходит».
 #[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MsStep {
+    pub attempt_id: String,
     pub text: String,
 }
 
-fn step(app: &AppHandle, text: &str) {
-    let _ = app.emit("ms-step", MsStep { text: text.to_string() });
+fn step(app: &AppHandle, attempt_id: Uuid, text: &str) {
+    let _ = app.emit("ms-step", MsStep { attempt_id: attempt_id.to_string(), text: text.to_string() });
 }
 
 /// Ссылка на страницу входа с уже подставленным кодом (`otc`).
@@ -131,9 +196,29 @@ fn with_otc(base: &str, code: &str) -> String {
 }
 
 /// Шаг 1: запрашиваем код устройства.
-pub async fn begin(state: &AppState) -> Res<DeviceCode> {
-    // Новая попытка входа — сбрасываем возможную прошлую отмену.
-    state.ms_cancel.store(false, Ordering::Relaxed);
+pub async fn begin(state: &AppState, id: &str) -> Res<DeviceCode> {
+    let id = attempt_id(id)?;
+    let mut receiver = state.ms_login.lock().await.register(id)?;
+    let result = tokio::select! {
+        biased;
+        _ = cancelled(&mut receiver) => err("Вход отменён"),
+        code = request_code(state) => code,
+    };
+    let mut login = state.ms_login.lock().await;
+    match result {
+        Ok(code) => {
+            let expires = if code.expires_in == 0 { MAX_POLL_SECS } else { code.expires_in.min(MAX_POLL_SECS) };
+            login.current(id)?.device = Some((code.clone(), Instant::now() + Duration::from_secs(expires)));
+            Ok(code)
+        }
+        Err(error) => {
+            login.finish(id);
+            Err(error)
+        }
+    }
+}
+
+async fn request_code(state: &AppState) -> Res<DeviceCode> {
     let id = client_id();
     let env = env_for(id);
 
@@ -185,27 +270,67 @@ pub async fn begin(state: &AppState) -> Res<DeviceCode> {
     Ok(dc)
 }
 
-/// Отмена ожидания кода устройства (закрытие диалога).
-pub fn cancel(state: &AppState) {
-    state.ms_cancel.store(true, Ordering::Relaxed);
+/// Cancel exactly the attempt that owned the dismissed modal.
+pub async fn cancel(state: &AppState, id: &str) -> Res<()> {
+    state.ms_login.lock().await.cancel(attempt_id(id)?);
+    Ok(())
 }
 
-/// Шаг 2: ждём подтверждения и проходим цепочку Xbox → Minecraft.
-pub async fn poll(app: &AppHandle, state: &AppState, device_code: &str, interval: u64) -> Res<Account> {
+/// Wait for approval and exchange the lease's own code, never a renderer-supplied code.
+pub async fn poll(app: &AppHandle, state: &AppState, id: &str) -> Res<Account> {
+    let id = attempt_id(id)?;
+    let (device, deadline, mut receiver) = {
+        let mut login = state.ms_login.lock().await;
+        let attempt = login.current(id)?;
+        if attempt.polling {
+            return err("Эта попытка входа уже выполняется");
+        }
+        let (device, deadline) = attempt.device.take()
+            .ok_or_else(|| AppError::Msg("Код не готов. Начните вход заново.".into()))?;
+        attempt.polling = true;
+        (device, deadline, attempt.cancel.subscribe())
+    };
+    crate::plugins::hook("auth.microsoft.poll", json!({ "interval": device.interval }));
+    let credentials = tokio::select! {
+        biased;
+        _ = cancelled(&mut receiver) => err("Вход отменён"),
+        result = authenticate(app, state, id, &device, deadline) => result,
+    };
+    let mut login_state = state.ms_login.lock().await;
+    if login_state.current(id).is_err() {
+        return err("Вход отменён");
+    }
+    // Linearization point: either cancel/new begin has already invalidated the
+    // lease, or this short commit wins before a later cancel is processed.
+    let result = match credentials {
+        Ok((login, ms_refresh)) => persist_login(app, id, login, ms_refresh).await,
+        Err(error) => Err(error),
+    };
+    login_state.finish(id);
+    result
+}
+
+async fn authenticate(
+    app: &AppHandle,
+    state: &AppState,
+    attempt: Uuid,
+    device: &DeviceCode,
+    deadline: Instant,
+) -> Res<(McLogin, String)> {
     let id = client_id();
     let env = env_for(id);
-    let mut interval = interval.clamp(1, 15);
-    let deadline = Instant::now() + Duration::from_secs(MAX_POLL_SECS);
+    let mut interval = device.interval.clamp(1, 15);
     let mut net_errors = 0u32;
 
-    step(app, "Ожидание подтверждения в браузере");
+    step(app, attempt, "Ожидание подтверждения в браузере");
     let (ms_access, ms_refresh) = loop {
         if Instant::now() >= deadline {
             return err("Код устройства истёк. Войдите заново.");
         }
-        tokio::time::sleep(Duration::from_secs(interval)).await;
-        if state.ms_cancel.swap(false, Ordering::Relaxed) {
-            return err("Вход отменён");
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        tokio::time::sleep(Duration::from_secs(interval).min(remaining)).await;
+        if Instant::now() >= deadline {
+            return err("Код устройства истёк. Войдите заново.");
         }
 
         let r = match state
@@ -215,7 +340,7 @@ pub async fn poll(app: &AppHandle, state: &AppState, device_code: &str, interval
             .form(&[
                 ("client_id", id),
                 ("grant_type", grant_type(env)),
-                ("device_code", device_code),
+                ("device_code", device.device_code.as_str()),
             ])
             .send()
             .await
@@ -255,8 +380,13 @@ pub async fn poll(app: &AppHandle, state: &AppState, device_code: &str, interval
         return err("Microsoft не вернул токен доступа");
     }
 
-    let login = mc_login(app, &state.http, env, &ms_access).await?;
-    step(app, "Сохранение аккаунта");
+    step(app, attempt, "Авторизация в Xbox Live");
+    let login = mc_login_quiet(&state.http, env, &ms_access).await?;
+    Ok((login, ms_refresh))
+}
+
+async fn persist_login(app: &AppHandle, attempt: Uuid, login: McLogin, ms_refresh: String) -> Res<Account> {
+    step(app, attempt, "Сохранение аккаунта");
     super::secret_set(
         &login.uuid,
         &json!({
@@ -271,6 +401,7 @@ pub async fn poll(app: &AppHandle, state: &AppState, device_code: &str, interval
         kind: AccountKind::Microsoft,
         name: login.name,
         note: "Microsoft".to_string(),
+        plugin_provider: None,
     };
     if super::list().await?.iter().all(|a| a.id != acc.id) {
         super::add(acc.clone()).await?;
@@ -282,8 +413,8 @@ pub async fn poll(app: &AppHandle, state: &AppState, device_code: &str, interval
 /// Актуальный Minecraft-токен: при истечении обновляем MS-токен и проходим
 /// цепочку заново (ТЗ §7.5, шаг 6).
 pub async fn token(http: &reqwest::Client, acc: &Account) -> Res<String> {
-    let secret = super::secret_get(&acc.id)
-        .ok_or_else(|| AppError::Msg("Нет данных входа Microsoft — войдите заново".into()))?;
+    let secret = super::secret_get_checked(&acc.id)?
+        .ok_or_else(|| AppError::AuthExpired("Нет данных входа Microsoft — войдите заново".into()))?;
 
     let mc = secret
         .get("mcToken")
@@ -304,7 +435,7 @@ pub async fn token(http: &reqwest::Client, acc: &Account) -> Res<String> {
         .unwrap_or("")
         .to_string();
     if refresh.is_empty() {
-        return err("Нет данных входа Microsoft — войдите заново");
+        return Err(AppError::AuthExpired("Нет данных входа Microsoft — войдите заново".into()));
     }
 
     let id = client_id();
@@ -325,15 +456,17 @@ pub async fn token(http: &reqwest::Client, acc: &Account) -> Res<String> {
     let text = r.text().await?;
     let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     if !status.is_success() {
-        return err(format!(
-            "Не удалось обновить токен Microsoft — войдите заново ({})",
-            oauth_message(&str_of(&body, "error"), &body)
-        ));
+        let code = str_of(&body, "error");
+        let message = oauth_message(&code, &body);
+        if matches!(code.as_str(), "invalid_grant" | "invalid_token" | "interaction_required") {
+            return Err(AppError::AuthExpired(format!("Сессия Microsoft истекла — войдите заново ({message})")));
+        }
+        return err(format!("Не удалось обновить сессию Microsoft: {message}"));
     }
 
     let ms_access = str_of(&body, "access_token");
     if ms_access.is_empty() {
-        return err("Не удалось обновить токен Microsoft — войдите заново");
+        return err("Microsoft не вернул новый токен");
     }
     let new_refresh = {
         let s = str_of(&body, "refresh_token");
@@ -354,14 +487,6 @@ pub async fn token(http: &reqwest::Client, acc: &Account) -> Res<String> {
         }),
     )?;
     Ok(login.mc_token)
-}
-
-/// Xbox Live → XSTS → Minecraft → профиль, с отчётом об этапах.
-async fn mc_login(app: &AppHandle, http: &reqwest::Client, env: &Env, ms_access: &str) -> Res<McLogin> {
-    step(app, "Авторизация в Xbox Live");
-    let login = mc_login_quiet(http, env, ms_access).await?;
-    step(app, "Готово");
-    Ok(login)
 }
 
 /// Xbox Live → XSTS → Minecraft → профиль.
@@ -561,5 +686,36 @@ fn describe(body: &Value) -> String {
             .and_then(|x| x.as_str())
             .unwrap_or("неизвестная ошибка Microsoft")
             .to_string(),
+    }
+}
+#[cfg(test)]
+mod attempt_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stale_cancel_does_not_invalidate_new_lease() {
+        let mut state = MsLoginState::default();
+        let older = Uuid::new_v4();
+        let newer = Uuid::new_v4();
+        let mut displaced = state.register(older).unwrap();
+        let surviving = state.register(newer).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), cancelled(&mut displaced)).await.unwrap();
+        state.cancel(older);
+        assert!(!*surviving.borrow());
+        assert!(state.current(newer).is_ok());
+        assert!(state.current(older).is_err());
+    }
+
+    #[tokio::test]
+    async fn close_invalidates_network_wait_and_rejects_late_begin() {
+        let mut state = MsLoginState::default();
+        let current = Uuid::new_v4();
+        let mut receiver = state.register(current).unwrap();
+        state.cancel(current);
+        tokio::time::timeout(Duration::from_secs(1), cancelled(&mut receiver)).await.unwrap();
+        assert!(state.register(current).is_err());
+        let next = Uuid::new_v4();
+        state.cancel(next);
+        assert!(state.register(next).is_err());
     }
 }

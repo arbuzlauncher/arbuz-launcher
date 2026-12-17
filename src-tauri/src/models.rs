@@ -96,6 +96,9 @@ pub struct Account {
     pub kind: AccountKind,
     pub name: String,
     pub note: String, // e-mail / "ely.by" / "без интернета"
+    /// Non-secret provider identifier, used to reopen the same plugin login form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_provider: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

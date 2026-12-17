@@ -7,6 +7,8 @@
 //!
 //! Миры читаются из `saves/*/level.dat` — это gzip-NBT.
 
+pub(crate) mod transaction;
+
 use crate::error::{err, Res};
 use crate::{paths, store};
 use serde::{Deserialize, Serialize};
@@ -451,8 +453,9 @@ pub async fn list(id: &str) -> Res<Vec<ContentItem>> {
 
 /// Помечает файл как изолируемый или снимает пометку.
 pub async fn set_isolated(id: &str, file: &str, isolated: bool) -> Res<()> {
-    let key = strip_disabled(file).to_string();
-    let mut meta = load_meta(id).await;
+    let file = safe_rel(strip_disabled(file)).ok_or_else(|| crate::error::AppError::Msg("Недопустимый путь файла".into()))?;
+    let key = rel_slash(&file);
+    let mut meta: ContentMeta = store::read_json(&paths::instance_content_json(id)).await?;
     if isolated {
         meta.isolated.insert(key);
     } else {
@@ -469,6 +472,9 @@ pub async fn toggle(id: &str, file: &str, enabled: bool) -> Res<()> {
     let off = with_disabled(&on);
 
     tokio::task::spawn_blocking(move || -> Res<()> {
+        if on.is_file() && off.is_file() {
+            return err("Есть активная и выключенная копии файла. Сначала устраните дубликат.");
+        }
         if enabled {
             if off.is_file() {
                 std::fs::rename(&off, &on)?;
@@ -485,30 +491,26 @@ pub async fn toggle(id: &str, file: &str, enabled: bool) -> Res<()> {
     .await?
 }
 
-/// Удаляет файл контента (и его `.disabled`-версию, если она есть).
+/// Удаляет обе физические копии и записывает согласованные метаданные.
 pub async fn remove(id: &str, file: &str) -> Res<()> {
     let game = paths::instance_minecraft_dir(id);
-    let base = safe_join(&game, strip_disabled(file))?;
-    let rel = rel_slash(&base);
+    let rel = safe_rel(strip_disabled(file))
+        .ok_or_else(|| crate::error::AppError::Msg("Недопустимый путь файла".into()))?;
+    let key = rel_slash(&rel);
+    let path = game.join(rel);
+    if !path.is_file() && !with_disabled(&path).is_file() {
+        return err("Файл не найден");
+    }
 
-    tokio::task::spawn_blocking(move || -> Res<()> {
-        let mut found = false;
-        for p in [base.clone(), with_disabled(&base)] {
-            if p.is_file() {
-                std::fs::remove_file(&p)?;
-                found = true;
-            }
-        }
-        if !found {
-            return err("Файл не найден");
-        }
-        Ok(())
-    })
-    .await??;
-
-    let mut meta = read_content_meta(id).await;
-    meta.files.remove(&rel);
-    save_meta(id, &meta).await
+    let metadata = paths::instance_content_json(id);
+    let mut meta: ContentMeta = store::read_json(&metadata).await?;
+    meta.files.remove(&key);
+    meta.isolated.remove(&key);
+    tokio::task::spawn_blocking(move || {
+        transaction::Transaction::new(&game)?.commit(
+            BTreeSet::from([format!("{key}.disabled"), key]), &metadata, &meta,
+        )
+    }).await?
 }
 
 // ---------------------------------------------------------------------------

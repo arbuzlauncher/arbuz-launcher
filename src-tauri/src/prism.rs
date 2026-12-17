@@ -4,10 +4,8 @@
 //! загрузчик) и игровым каталогом `minecraft/` или `.minecraft/`.
 
 use crate::error::{err, AppError, Res};
-use crate::models::{default_java, Instance, Loader};
-use crate::{paths, store};
+use crate::models::{Instance, Loader};
 use std::path::{Path, PathBuf};
-use uuid::Uuid;
 
 /// Читает `mmc-pack.json`: версию Minecraft и загрузчик.
 fn read_pack(root: &Path) -> Res<(String, Loader, Option<String>)> {
@@ -98,42 +96,9 @@ pub async fn import(dir: &str) -> Res<Instance> {
     let (mc, loader, loader_ver) = read_pack(&root)?;
     let name = read_name(&root);
 
-    let id = Uuid::new_v4().simple().to_string();
-    let biomes = ["plains", "taiga", "desert", "nether", "snow"];
-    let biome = biomes[id.as_bytes()[0] as usize % biomes.len()].to_string();
-
-    let instance = Instance {
-        id: id.clone(),
-        name,
-        mc_version: mc.clone(),
-        loader,
-        loader_version: loader_ver,
-        biome,
-        icon: None,
-        icon_preset: None,
-        wallpaper: None,
-        ram_min_mb: 1024,
-        ram_max_mb: 4096,
-        java_major: default_java(&mc),
-        java_path: None,
-        jvm_args: String::new(),
-        width: 1280,
-        height: 720,
-        fullscreen: false,
-        playtime_sec: 0,
-        playtime_days: std::collections::BTreeMap::new(),
-        last_played: None,
-        scanner_mode: None,
-        created: chrono::Utc::now().timestamp(),
-        pack: None,
-        game_dir: None,
-    };
-
-    let dst = paths::instance_minecraft_dir(&id);
-    tokio::fs::create_dir_all(&dst).await?;
-    for sub in ["mods", "config", "saves", "resourcepacks", "shaderpacks", "logs"] {
-        tokio::fs::create_dir_all(dst.join(sub)).await?;
-    }
+    let version = crate::packs::forge_version(&mc, loader, loader_ver);
+    let (instance, stage) = crate::packs::stage_profile(&name, &mc, loader, version).await?;
+    let dst = stage.path().join("minecraft");
 
     // У Prism игровая папка `minecraft/`, у старых MultiMC — `.minecraft/`.
     let game = if root.join("minecraft").is_dir() {
@@ -145,6 +110,5 @@ pub async fn import(dir: &str) -> Res<Instance> {
         copy_dir(&game, &dst).await?;
     }
 
-    store::write_json_atomic(&paths::instance_json(&id), &instance).await?;
-    Ok(instance)
+    crate::packs::publish_profile(instance, stage).await
 }

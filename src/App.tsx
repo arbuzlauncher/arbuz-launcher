@@ -1,34 +1,36 @@
-import { useEffect, useLayoutEffect } from 'react';
+import { lazy, Suspense, useEffect, useLayoutEffect } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { AccountMenu } from './components/AccountMenu';
-import { Accounts } from './components/Accounts';
 import { AddAccountModal } from './components/AddAccountModal';
-import { AppSettings } from './components/AppSettings';
 import { BottomBar } from './components/BottomBar';
-import { Catalog } from './components/Catalog';
 import { ConsoleModal } from './components/ConsoleModal';
-import { CoopTab } from './components/CoopTab';
 import { ConfirmModal } from './components/ConfirmModal';
 import { CrashModal } from './components/CrashModal';
 import { Home } from './components/Home';
-import { Installations } from './components/Installations';
 import { LayoutEdit } from './components/LayoutEdit';
 import { LauncherUpdateModal } from './components/LauncherUpdateModal';
 import { McVisualLayer } from './components/McVisualLayer';
 import { Onboarding } from './components/Onboarding';
 import { PluginUiLayer } from './components/PluginUi';
-import { PluginView } from './components/PluginView';
-import { ProfileView } from './components/ProfileView';
 import { Sidebar } from './components/Sidebar';
 import { Titlebar } from './components/Titlebar';
 import { Toast } from './components/Toast';
 import { api, dataRoot } from './lib/api';
-import { onGameExit, onGameLog, onGameStart, onPluginEvent, onProgress, onSecurityAlert } from './lib/events';
+import { onGameExit, onGameLog, onGameStart, onLauncherBeforeExit, onLaunchReady, onPluginEvent, onProgress, onSecurityAlert } from './lib/events';
 import { applyTheme, normCustom, normStyle, softOf } from './lib/theme';
 import { animActive, applyAnim, mergeAnim, useReducedMotion } from './lib/anim';
-import { normLang } from './lib/i18n';
+import { normLang, translate } from './lib/i18n';
 import { applyDirection } from './lib/rtl';
-import { pushLog, flushConfig, loadContentCounts, loadSkins, useStore, type StoreState } from './store';
+import { pushLog, flushPendingSaves, loadContentCounts, loadSkins, mergePendingInstanceEdits, useStore, type StoreState } from './store';
+import { markLaunchReady } from './lib/launch';
+
+const Accounts = lazy(() => import('./components/Accounts').then((module) => ({ default: module.Accounts })));
+const Installations = lazy(() => import('./components/Installations').then((module) => ({ default: module.Installations })));
+const AppSettings = lazy(() => import('./components/AppSettings').then((module) => ({ default: module.AppSettings })));
+const Catalog = lazy(() => import('./components/Catalog').then((module) => ({ default: module.Catalog })));
+const CoopTab = lazy(() => import('./components/CoopTab').then((module) => ({ default: module.CoopTab })));
+const ProfileView = lazy(() => import('./components/ProfileView').then((module) => ({ default: module.ProfileView })));
+const PluginView = lazy(() => import('./components/PluginView').then((module) => ({ default: module.PluginView })));
 
 export default function App() {
   const view = useStore((s) => s.view);
@@ -111,7 +113,25 @@ export default function App() {
 
   // Отложенная запись настроек не должна теряться при закрытии окна.
   useEffect(() => {
-    const flush = () => flushConfig();
+    const report = (error: unknown) => useStore.getState().toastMsg(String(error));
+    const flush = () => void flushPendingSaves().catch(report);
+    let detached = false;
+    let unlisten: (() => void) | undefined;
+    void onLauncherBeforeExit((ticket) => {
+      void flushPendingSaves().then(
+        () => api.exitFlushResult(ticket, true),
+        (error) => {
+          report(error);
+          return api.exitFlushResult(ticket, false);
+        },
+      ).catch(report);
+    }).then((stop) => {
+      if (detached) stop();
+      else {
+        unlisten = stop;
+        return api.exitFlushReady();
+      }
+    }).catch(report);
     const onHide = () => {
       if (document.visibilityState === 'hidden') flush();
     };
@@ -119,6 +139,8 @@ export default function App() {
     window.addEventListener('beforeunload', flush);
     document.addEventListener('visibilitychange', onHide);
     return () => {
+      detached = true;
+      unlisten?.();
       window.removeEventListener('pagehide', flush);
       window.removeEventListener('beforeunload', flush);
       document.removeEventListener('visibilitychange', onHide);
@@ -352,6 +374,7 @@ export default function App() {
 
   useEffect(() => {
     const un: Array<() => void> = [];
+    void onLaunchReady((p) => markLaunchReady(p.id)).then((u) => un.push(u));
     void onProgress((p) => {
       const st = useStore.getState();
       // Установка сборки идёт под общим id "pack" (ТЗ §11) — показываем плашкой.
@@ -398,7 +421,7 @@ export default function App() {
       }
       api
         .listInstances()
-        .then((list) => useStore.getState().set({ instances: list }))
+        .then((list) => useStore.getState().set({ instances: mergePendingInstanceEdits(list) }))
         .catch((e) => useStore.getState().toastMsg(String(e)));
     }).then((u) => un.push(u));
     return () => un.forEach((u) => u());
@@ -415,23 +438,25 @@ export default function App() {
           <Sidebar />
           <div id="mn" key={animOn ? 'anim-on' : 'anim-off'} data-plugin-el="main">
             <div className="screen-scroll" data-plugin-el={`screen.${view}`}>
-              {view === 'home' ? (
-                <Home />
-              ) : view === 'installs' ? (
-                <Installations />
-              ) : view === 'coop' ? (
-                <CoopTab />
-              ) : view === 'accounts' ? (
-                <Accounts />
-              ) : view === 'p' ? (
-                <ProfileView />
-              ) : view === 'browse' ? (
-                <Catalog />
-              ) : view === 'plugin' ? (
-                <PluginView />
-              ) : (
-                <AppSettings />
-              )}
+              <Suspense fallback={<div className="screen hint" role="status">{translate(normLang(lang), 'Загрузка…')}</div>}>
+                {view === 'home' ? (
+                  <Home />
+                ) : view === 'installs' ? (
+                  <Installations />
+                ) : view === 'coop' ? (
+                  <CoopTab />
+                ) : view === 'accounts' ? (
+                  <Accounts />
+                ) : view === 'p' ? (
+                  <ProfileView />
+                ) : view === 'browse' ? (
+                  <Catalog />
+                ) : view === 'plugin' ? (
+                  <PluginView />
+                ) : (
+                  <AppSettings />
+                )}
+              </Suspense>
             </div>
             <BottomBar />
           </div>

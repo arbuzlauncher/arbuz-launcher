@@ -1,13 +1,12 @@
 //! CurseForge (ТЗ §10.2).
 
 use super::{push_link, str_arr, str_of, strip_html, CatalogItem, ProjectDetails, SearchArgs, SearchResult};
-use crate::content::{self, ContentMeta, Entry};
+use super::install::{Dependency, ProviderFile};
+use super::NewFile;
 use crate::error::{err, Res};
-use crate::http::{download_all, Dl};
 use crate::models::{Instance, Loader};
 use crate::state::AppState;
 use serde_json::Value;
-use tauri::AppHandle;
 
 const API: &str = "https://api.curseforge.com/v1";
 /// Публичный прокси CurseForge API: тот же формат ответа, но без ключа.
@@ -255,113 +254,122 @@ pub async fn search(state: &AppState, a: &SearchArgs) -> Res<SearchResult> {
     Ok(SearchResult { hits, total })
 }
 
-/// Установка файла проекта. Зависимости CurseForge не обрабатываются (ТЗ §10.2).
-pub async fn install(
-    app: &AppHandle,
+/// Resolves only metadata, without touching the profile.
+pub(super) async fn resolve_install(
     state: &AppState,
     inst: &Instance,
-    project_id: &str,
+    project: &str,
     kind: &str,
-    dir: &str,
-    meta: &mut ContentMeta,
-) -> Res<()> {
+    version: Option<&str>,
+) -> Res<ProviderFile> {
+    let Some(project_id) = project.parse::<i64>().ok().filter(|id| *id > 0) else {
+        return err("Некорректный ID проекта CurseForge");
+    };
     let (api, key) = endpoint(state).await;
-    let mut url = format!("{api}/mods/{project_id}/files?pageSize=1");
-    // Текстуры и шейдеры не привязаны к версии игры — берём свежий файл.
-    if !inst.mc_version.is_empty() && !super::any_version(kind) {
-        url.push_str(&format!("&gameVersion={}", urlencoding::encode(&inst.mc_version)));
-    }
-    if let Some(t) = install_loader_type(kind, inst.loader) {
-        url.push_str(&format!("&modLoaderType={t}"));
-    }
-
-    let v: Value = get(state, &url, &key)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-
-    let Some(f) = v.get("data").and_then(|x| x.as_array()).and_then(|a| a.first()) else {
-        return err("У проекта нет файлов, подходящих профилю");
+    let url = if let Some(version) = version {
+        let Some(id) = version.parse::<i64>().ok().filter(|id| *id > 0) else {
+            return err("Некорректный ID файла CurseForge");
+        };
+        format!("{api}/mods/{project_id}/files/{id}")
+    } else {
+        let mut url = format!("{api}/mods/{project_id}/files?pageSize=50");
+        if !inst.mc_version.is_empty() && !super::any_version(kind) {
+            url.push_str(&format!("&gameVersion={}", urlencoding::encode(&inst.mc_version)));
+        }
+        if let Some(t) = install_loader_type(kind, inst.loader) {
+            url.push_str(&format!("&modLoaderType={t}"));
+        }
+        url
+    };
+    let response: Value = get(state, &url, &key).send().await?.error_for_status()?.json().await?;
+    let data = response.get("data").unwrap_or(&Value::Null);
+    let loadable = |f: &Value| {
+        let games = str_arr(f, "gameVersions");
+        (super::any_version(kind) || inst.mc_version.is_empty() || games.contains(&inst.mc_version))
+            && (!matches!(kind, "mod" | "pk")
+                || loader_name(inst.loader).is_none_or(|name| games.iter().any(|g| g.eq_ignore_ascii_case(name))))
+    };
+    let file = if let Some(version) = version {
+        if !loadable(data)
+            || data.get("id").and_then(Value::as_i64) != version.parse::<i64>().ok()
+            || data.get("modId").and_then(Value::as_i64).is_some_and(|id| id != project_id)
+        {
+            return err(format!("Файл CurseForge {version} несовместим с этим профилем"));
+        }
+        data
+    } else {
+        let Some(file) = data.as_array().and_then(|a| a.iter().find(|f| loadable(f))) else {
+            return err(format!("У проекта CurseForge {project_id} нет файла для этого профиля"));
+        };
+        file
     };
 
-    // Проверяем совместимость файла с профилем: API мог отдать файл другого
-    // загрузчика или другой версии игры, если фильтр не сработал.
-    let games = str_arr(f, "gameVersions");
-    if !super::any_version(kind)
-        && !inst.mc_version.is_empty()
-        && !games.iter().any(|g| g == &inst.mc_version)
-    {
-        return err(format!(
-            "У проекта нет файла для Minecraft {}",
-            inst.mc_version
-        ));
+    let filename = str_of(file, "fileName");
+    let id = file.get("id").and_then(Value::as_i64).unwrap_or_default();
+    if filename.is_empty() || id <= 0 {
+        return err("У версии CurseForge нет файла для скачивания");
     }
-    if kind == "mod" || kind == "pk" {
-        if let Some(name) = loader_name(inst.loader) {
-            if !games.iter().any(|g| g == name) {
-                return err(format!("У проекта нет файла для {name}"));
-            }
+    let sha1 = file.pointer("/hashes").and_then(Value::as_array)
+        .and_then(|a| a.iter().find(|h| h.get("algo").and_then(Value::as_u64) == Some(1)))
+        .and_then(|h| h.get("value").and_then(Value::as_str)).unwrap_or("").to_string();
+    let url = match file.get("downloadUrl").and_then(Value::as_str) {
+        Some(u) if !u.is_empty() && (key.is_some() || is_cdn_url(u)) => u.to_string(),
+        _ => forgecdn_url(id, &filename),
+    };
+    let new = NewFile {
+        version_id: id.to_string(),
+        version_number: str_of(file, "displayName"),
+        url,
+        filename,
+        sha1,
+        size: file.get("fileLength").and_then(Value::as_u64).unwrap_or(0),
+    };
+    Ok(ProviderFile { project: project_id.to_string(), file: new, deps: read_dependencies(file)? })
+}
+
+fn read_dependencies(file: &Value) -> Res<Vec<Dependency>> {
+    let mut out = Vec::new();
+    if let Some(dependencies) = file.get("dependencies").and_then(Value::as_array) {
+        for dep in dependencies {
+            let required = match dep.get("relationType").and_then(Value::as_u64) {
+                Some(3) => true,
+                Some(5) => false,
+                _ => continue,
+            };
+            let Some(project) = dep.get("modId").and_then(Value::as_i64).filter(|id| *id > 0) else {
+                if required {
+                    return err("В обязательной зависимости CurseForge нет ID проекта");
+                }
+                continue;
+            };
+            let version = dep.get("fileId").and_then(Value::as_i64).filter(|id| *id > 0)
+                .map(|id| id.to_string());
+            out.push(Dependency { project: project.to_string(), version, required });
         }
     }
-
-    let file_id = f.get("id").and_then(|x| x.as_i64()).unwrap_or(0);
-    let filename = str_of(f, "fileName");
-    if filename.is_empty() {
-        return err("У файла нет имени");
-    }
-    // algo == 1 — это sha1.
-    let sha1 = f
-        .get("hashes")
-        .and_then(|x| x.as_array())
-        .and_then(|a| a.iter().find(|h| h.get("algo").and_then(|x| x.as_u64()) == Some(1)))
-        .and_then(|h| h.get("value").and_then(|x| x.as_str()))
-        .unwrap_or("")
-        .to_string();
-    let file_url = match f.get("downloadUrl").and_then(|x| x.as_str()) {
-        // Со своим ключом ответ приходит напрямую от CurseForge. Через публичный
-        // прокси ссылку принимаем только на известный CDN — иначе прокси мог бы
-        // увести загрузку на произвольный хост вместе со своим же хешем.
-        Some(u) if !u.is_empty() && (key.is_some() || is_cdn_url(u)) => u.to_string(),
-        _ => forgecdn_url(file_id, &filename),
-    };
-    let size = f.get("fileLength").and_then(|x| x.as_u64()).unwrap_or(0);
-
-    let rel = format!("{dir}/{filename}");
-    let path = content::safe_join(&crate::paths::instance_minecraft_dir(&inst.id), &rel)?;
-    let dl = Dl {
-        url: file_url,
-        path,
-        sha1: if sha1.is_empty() { None } else { Some(sha1.clone()) },
-        sha256: None,
-        size,
-    };
-    download_all(
-        app,
-        &state.http,
-        &super::content_progress_id(&inst.id),
-        vec![dl],
-        0.0,
-        100.0,
-    )
-    .await?;
-
-    meta.files.insert(
-        rel,
-        Entry {
-            source: "curseforge".into(),
-            project_id: project_id.to_string(),
-            version_id: file_id.to_string(),
-            sha1,
-        },
-    );
-    Ok(())
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn curseforge_dependency_parser_keeps_required_and_incompatible() {
+        let file = serde_json::json!({"dependencies":[
+            {"modId":11,"relationType":3},
+            {"modId":12,"fileId":121,"relationType":3},
+            {"modId":13,"relationType":5},
+            {"modId":14,"relationType":2},
+            {"modId":15,"relationType":6}
+        ]});
+        let links = read_dependencies(&file).unwrap();
+        assert_eq!(links.len(), 3);
+        assert_eq!(links[0].project, "11");
+        assert!(links[0].required && links[0].version.is_none());
+        assert_eq!(links[1].version.as_deref(), Some("121"));
+        assert!(!links[2].required);
+    }
 
     #[test]
     fn without_key_uses_public_proxy() {

@@ -1,5 +1,6 @@
 // Внутрилаунчерное подтверждение вместо системных окон Windows.
-import { useEffect } from 'react';
+import { useRef } from 'react';
+import { useDialogFocus } from '../lib/dialog-focus';
 import { useT } from '../lib/i18n';
 import { answerConfirm, useStore } from '../store';
 
@@ -10,17 +11,8 @@ export function ConfirmModal() {
   const req = useStore((s) => s.confirm);
   const t = useT();
 
-  useEffect(() => {
-    if (!req) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        answerConfirm(false);
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [req]);
+  const dialog = useRef<HTMLDivElement>(null);
+  useDialogFocus(dialog, !!req, () => answerConfirm(false), '#account-menu-trigger');
 
   if (!req) return null;
 
@@ -32,10 +24,13 @@ export function ConfirmModal() {
       }}
     >
       <div
+        ref={dialog}
+        tabIndex={-1}
         className={'cf' + (req.danger ? ' dg' : '')}
         role="alertdialog"
         aria-modal="true"
         aria-labelledby="cf-title"
+        aria-describedby={req.text ? 'cf-text' : undefined}
       >
         <div className="cf-ic">
           <svg viewBox="0 0 24 24">
@@ -44,12 +39,12 @@ export function ConfirmModal() {
           </svg>
         </div>
         <h2 id="cf-title">{req.title}</h2>
-        {req.text && <p className="hint cf-tx">{req.text}</p>}
+        {req.text && <p id="cf-text" className="hint cf-tx">{req.text}</p>}
         <div className="cf-actions">
-          <button className="btn" autoFocus onClick={() => answerConfirm(false)}>
+          <button type="button" className="btn" data-dialog-initial onClick={() => answerConfirm(false)}>
             {req.no ?? t('Отмена')}
           </button>
-          <button className={'btn ' + (req.danger ? 'dg' : 'pr')} onClick={() => answerConfirm(true)}>
+          <button type="button" className={'btn ' + (req.danger ? 'dg' : 'pr')} onClick={() => answerConfirm(true)}>
             {req.yes ?? t('Подтвердить')}
           </button>
         </div>

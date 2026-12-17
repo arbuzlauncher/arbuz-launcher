@@ -107,6 +107,7 @@ export function ThemeEnginePanel() {
       <div className="sw">
         <span>{t('Движок тем')}</span>
         <Toggle
+          label={t('Движок тем')}
           on={enabled}
           onClick={() => {
             if (enabled) disable();

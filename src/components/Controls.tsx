@@ -40,8 +40,11 @@ export const PlayIcon = () => (
   </svg>
 );
 
-export const Toggle = memo(function Toggle({ on, onClick }: { on: boolean; onClick: () => void }) {
-  return <div className={'tg' + (on ? ' on' : '')} onClick={onClick} />;
+export const Toggle = memo(function Toggle({ on, label, disabled, onClick }: { on: boolean; label: string; disabled?: boolean; onClick: () => void }) {
+  return (
+    <button type="button" className={'tg' + (on ? ' on' : '')} role="switch"
+      aria-label={label} aria-checked={on} disabled={disabled} onClick={onClick} />
+  );
 });
 
 export function Seg<T extends string>({
@@ -56,7 +59,7 @@ export function Seg<T extends string>({
   return (
     <div className="seg">
       {items.map(([k, l]) => (
-        <button key={k} type="button" className={value === k ? 'on' : ''} onClick={() => onPick(k)}>
+        <button key={k} type="button" className={value === k ? 'on' : ''} aria-pressed={value === k} onClick={() => onPick(k)}>
           {l}
         </button>
       ))}
@@ -74,10 +77,10 @@ export const Check = memo(function Check({
   onClick: () => void;
 }) {
   return (
-    <div className={'ck' + (on ? ' on' : '')} onClick={onClick}>
-      <i />
+    <button type="button" className={'ck' + (on ? ' on' : '')} role="checkbox" aria-checked={on} onClick={onClick}>
+      <i aria-hidden="true" />
       {label}
-    </div>
+    </button>
   );
 });
 

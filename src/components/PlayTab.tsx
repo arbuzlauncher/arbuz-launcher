@@ -3,7 +3,7 @@ import { art, artCols, pi } from '../lib/art';
 import type { Instance } from '../lib/api';
 import { api, type PinnedServer } from '../lib/api';
 import { fmtHours, fmtRelative, gb } from '../lib/format';
-import { playInstance, stat } from '../lib/launch';
+import { isRunning, playInstance, startProfile, stat } from '../lib/launch';
 import { LOADER_LABEL } from '../lib/labels';
 import { useT } from '../lib/i18n';import { builtinWallpaper } from '../lib/builtin';
 import { curAccount, iconUrl, saveInstance, useArtTheme, useStore } from '../store';
@@ -11,14 +11,7 @@ import { Avatar, PlayIcon } from './Controls';
 import { CustomVersionModal } from './CustomVersionModal';
 import { LanShare } from './LanShare';
 
-/** Группы версий в селекторе, свои — сверху. */
-const VERSION_GROUPS: [string, string][] = [
-  ['custom', 'Свои версии'],
-  ['release', 'Релизы'],
-  ['snapshot', 'Снапшоты'],
-  ['old_beta', 'Старые беты'],
-  ['old_alpha', 'Старые альфы'],
-];
+import { VERSION_GROUPS, releaseJavaMajor } from '../lib/versions';
 
 function dayKey(d: Date): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -78,6 +71,7 @@ export const PlayTab = memo(function PlayTab({ inst }: { inst: Instance }) {
   // Во время скачивания кнопка показывает прогресс (как в макете, pbH).
   const live = s.live[inst.id] === true;
   const pct = s.running[inst.id];
+  const running = isRunning(s, inst.id);
 
   const openFolder = async () => {
     try {
@@ -131,12 +125,11 @@ export const PlayTab = memo(function PlayTab({ inst }: { inst: Instance }) {
             onChange={(e) => {
               const id = e.target.value;
               const v = s.versions.find((x) => x.id === id);
-              const old = v?.kind === 'old_alpha' || v?.kind === 'old_beta';
-              saveInstance({
-                ...inst,
+              const javaMajor = inst.javaPath ? undefined : releaseJavaMajor(id, v?.kind);
+              saveInstance(inst.id, {
                 mcVersion: id,
                 loaderVersion: null,
-                ...(old ? { javaMajor: 8 } : {}),
+                ...(javaMajor === undefined ? {} : { javaMajor }),
               });
             }}
           >
@@ -214,7 +207,7 @@ export const PlayTab = memo(function PlayTab({ inst }: { inst: Instance }) {
                 <button
                   className="btn sm"
                   style={{ marginTop: 12 }}
-                  onClick={() => void playInstance(inst.id, lastWorld.dir)}
+                  disabled={running} onClick={() => void startProfile(inst.id, lastWorld.dir)}
                 >
                   {t('Играть в мир')}
                 </button>
@@ -237,7 +230,7 @@ export const PlayTab = memo(function PlayTab({ inst }: { inst: Instance }) {
                   className="btn sm"
                   style={{ display: 'block', width: '100%', marginTop: 6, textAlign: 'left', overflow: 'hidden', textOverflow: 'ellipsis' }}
                   title={sv.ip}
-                  onClick={() => void playInstance(inst.id, null, sv.ip)}
+                  disabled={running} onClick={() => void startProfile(inst.id, null, sv.ip)}
                 >
                   {sv.name}
                 </button>

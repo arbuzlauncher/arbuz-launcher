@@ -93,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "arbuz-launcher"
-version = "1.0.6"
+version = "1.0.10-dev.rc2"
 dependencies = [
  "base64 0.22.1",
  "cafebabe",
@@ -110,6 +110,7 @@ dependencies = [
  "pyo3",
  "regex",
  "reqwest 0.12.28",
+ "semver",
  "serde",
  "serde_json",
  "sha1",

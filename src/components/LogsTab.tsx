@@ -44,6 +44,10 @@ export function LogsTab({ inst }: { inst: Instance }) {
   }, [load]);
 
   const applyFix = async (f: LogFinding, kind: string, value: string | null) => {
+    if (kind === 'open_loader_settings' || kind === 'reinstall_loader') {
+      useStore.getState().set({ sec: 'g' });
+      return;
+    }
     try {
       await api.logApplyFix(inst.id, kind, value);
       toast(t('Исправление применено: {x}', { x: f.title }));

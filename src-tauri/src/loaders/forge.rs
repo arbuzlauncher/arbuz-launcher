@@ -11,7 +11,9 @@ const MAVEN: &str = "https://maven.minecraftforge.net";
 /// Версии Forge для указанной версии Minecraft (от новых к старым).
 pub async fn versions(http: &reqwest::Client, mc: &str) -> Res<Vec<LoaderVersion>> {
     let xml = http
-        .get(format!("{MAVEN}/net/minecraftforge/forge/maven-metadata.xml"))
+        .get(format!(
+            "{MAVEN}/net/minecraftforge/forge/maven-metadata.xml"
+        ))
         .send()
         .await?
         .error_for_status()?
@@ -22,7 +24,10 @@ pub async fn versions(http: &reqwest::Client, mc: &str) -> Res<Vec<LoaderVersion
     let mut out: Vec<String> = xml
         .split("<version>")
         .skip(1)
-        .filter_map(|p| p.split_once("</version>").map(|(v, _)| v.trim().to_string()))
+        .filter_map(|p| {
+            p.split_once("</version>")
+                .map(|(v, _)| v.trim().to_string())
+        })
         .filter(|v| v.starts_with(&prefix))
         .collect();
 
@@ -55,9 +60,18 @@ pub async fn install(
     id: &str,
     inst: &Instance,
     version: &str,
+    java_major: u8,
     lo: f32,
     hi: f32,
-) -> Res<String> {
+    kill: &mut tokio::sync::oneshot::Receiver<()>,
+) -> Res<Option<String>> {
+    let prefix = format!("{}-", inst.mc_version);
+    let full = if version.starts_with(&prefix) {
+        version.to_string()
+    } else {
+        format!("{prefix}{version}")
+    };
+    let version = full.as_str();
     let short = version
         .strip_prefix(&format!("{}-", inst.mc_version))
         .unwrap_or(version);
@@ -73,8 +87,10 @@ pub async fn install(
         format!("forge-{version}-installer.jar"),
         tag,
         "Forge",
+        java_major,
         lo,
         hi,
+        kill,
     )
     .await
 }

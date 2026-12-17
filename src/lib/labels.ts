@@ -15,7 +15,7 @@ export const ACCOUNT_LABEL: Record<AccountKind, string> = {
   microsoft: 'Microsoft',
   elyby: 'Ely.by',
   littleskin: 'LittleSkin',
-  offline: 'Без аккаунта',
+  offline: 'Офлайн-профиль',
   plugin: 'Плагин',
 };
 

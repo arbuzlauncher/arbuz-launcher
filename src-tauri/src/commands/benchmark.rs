@@ -12,16 +12,15 @@ pub async fn benchmark_start(id: String, world: Option<String>) -> Res<()> {
         "benchmark.start.before",
         serde_json::json!({ "id": id, "world": world }),
     );
-    crate::benchmark::start(&id, world.as_deref())?;
+    let generation = crate::benchmark::start(&id, world.as_deref())?;
     crate::plugins::hook("benchmark.start.after", serde_json::json!({ "id": id }));
     tokio::spawn(async move {
         // Тик раз в 2 секунды, пока прогон жив.
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            if !crate::benchmark::active() {
+            if !crate::benchmark::tick(generation) {
                 return;
             }
-            crate::benchmark::tick();
         }
     });
     Ok(())
@@ -29,9 +28,11 @@ pub async fn benchmark_start(id: String, world: Option<String>) -> Res<()> {
 
 /// Отменяет прогон (запуск игры не удался).
 #[tauri::command]
-pub fn benchmark_cancel() {
-    crate::plugins::hook("benchmark.cancel", serde_json::json!({}));
-    crate::benchmark::cancel();
+pub fn benchmark_cancel(id: String) -> Res<()> {
+    paths::validate_instance_id(&id)?;
+    crate::plugins::hook("benchmark.cancel", serde_json::json!({ "id": id }));
+    crate::benchmark::cancel_if_pending(&id);
+    Ok(())
 }
 
 /// Прошлые прогоны профиля, свежие сверху.

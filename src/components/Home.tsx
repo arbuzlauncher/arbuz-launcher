@@ -1,8 +1,9 @@
 // Главный экран: заставка и популярные сборки с выбором источника.
 // Смена обоев живёт только в настройках — на Главной их не трогаем.
-import { useEffect, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { convertFileSrc } from '@tauri-apps/api/core';
-import { api, type CatalogItem } from '../lib/api';
+import type { CatalogItem } from '../lib/api';
+import { useCatalogQuery } from '../lib/catalog-query';
 import { useT } from '../lib/i18n';
 import { BUILTIN_WALLPAPERS, builtinWallpaper } from '../lib/builtin';
 import { MaterialIcon } from '../lib/material-icons';
@@ -31,7 +32,18 @@ export function Home() {
   const inst = curInstance(s);
   const monet = monetLike(s.config.style);
   const [source, setSource] = useState<Source>('modrinth');
-  const [packs, setPacks] = useState<CatalogItem[]>([]);
+  const [revision, retry] = useState(0);
+  const args = useMemo(() => ({
+    source, kind: 'pk', query: '', loaders: [], mcVersion: null, categories: [],
+    offset: 0, sort: 'downloads', instanceId: null,
+  }), [source]);
+  const result = useCatalogQuery(args, revision);
+  const packs = result.status === 'ready' ? result.data.hits.slice(0, 8) : [];
+  const goToCatalog = (item?: CatalogItem) => useStore.getState().set({
+    view: 'browse', bt: 'pk', bq: '',
+    src: (item?.source ?? source) === 'modrinth' ? 'Modrinth' : 'CurseForge',
+    catalogTarget: item ?? null, menu: false,
+  });
 
   const dataRoot = s.dataRoot;
   const sep = dataRoot.includes('\\') ? '\\' : '/';
@@ -40,32 +52,6 @@ export function Home() {
   const hero =
     customUrl ||
     (inst?.wallpaper ? builtinWallpaper(inst.wallpaper) : (BUILTIN_WALLPAPERS[0]?.url ?? ''));
-
-  useEffect(() => {
-    let alive = true;
-    setPacks([]);
-    api
-      .searchCatalog({
-        source,
-        kind: 'pk',
-        query: '',
-        loaders: [],
-        mcVersion: null,
-        categories: [],
-        offset: 0,
-        sort: 'downloads',
-        instanceId: null,
-      })
-      .then((r) => {
-        if (alive) setPacks(r.hits.slice(0, 8));
-      })
-      .catch(() => {
-        // без сети просто не показываем подборку
-      });
-    return () => {
-      alive = false;
-    };
-  }, [source]);
 
   return (
     <div>
@@ -89,6 +75,7 @@ export function Home() {
             <button
               type="button"
               className={'src-btn' + (source === 'modrinth' ? ' on' : '')}
+              aria-pressed={source === 'modrinth'}
               onClick={() => setSource('modrinth')}
             >
               Modrinth
@@ -96,38 +83,46 @@ export function Home() {
             <button
               type="button"
               className={'src-btn' + (source === 'curseforge' ? ' on' : '')}
+              aria-pressed={source === 'curseforge'}
               onClick={() => setSource('curseforge')}
             >
               CurseForge
             </button>
           </div>
 
-          <a
-            className="home-more"
-            onClick={() => useStore.getState().set({ view: 'browse', bt: 'pk', src: source === 'modrinth' ? 'Modrinth' : 'CurseForge', menu: false })}
-          >
+          <button type="button" className="home-more" onClick={() => goToCatalog()}>
             {t('Открыть больше')}
-          </a>
+          </button>
         </div>
 
+        {result.status === 'loading' && <p className="hint" role="status">{t('Загрузка…')}</p>}
+        {result.status === 'error' && (
+          <div className="cat-query-state panel">
+            <div role="alert">{t('Не удалось загрузить популярные сборки.')}</div>
+            <button type="button" className="btn sm" onClick={() => retry((n) => n + 1)}>{t('Повторить')}</button>
+          </div>
+        )}
+        {result.status === 'ready' && !packs.length && <p className="hint">{t('Ничего не найдено')}</p>}
         {packs.length > 0 && (
           <div className="packs-grid">
             {packs.map((p) => (
-              <div
+              <button
+                type="button"
                 className="pack-card"
-                key={p.id}
-                onClick={() => useStore.getState().set({ view: 'browse', bt: 'pk', bq: p.title, src: source === 'modrinth' ? 'Modrinth' : 'CurseForge', menu: false })}
+                key={`${p.source}:${p.id}`}
+                aria-label={p.title}
+                onClick={() => goToCatalog(p)}
               >
-                <div className="pack-cover">
-                  {badge(p) && <div className="pack-badge">{badge(p)}</div>}
-                </div>
-                <div className="pack-body">
-                  <div className="pack-ico">
+                <span className="pack-cover">
+                  {badge(p) && <span className="pack-badge">{badge(p)}</span>}
+                </span>
+                <span className="pack-body">
+                  <span className="pack-ico">
                     {p.iconUrl ? <img src={p.iconUrl} alt="" loading="lazy" /> : p.title.charAt(0)}
-                  </div>
-                  <div className="pack-name">{p.title}</div>
-                  <div className="pack-desc">{p.description}</div>
-                  <div className="pack-meta">
+                  </span>
+                  <span className="pack-name">{p.title}</span>
+                  <span className="pack-desc">{p.description}</span>
+                  <span className="pack-meta">
                     <span>
                       <svg viewBox="0 0 24 24" aria-hidden="true">
                         <path d="M12 4v11M7 10l5 5 5-5M5 20h14" />
@@ -135,9 +130,9 @@ export function Home() {
                       {fmtCount(p.downloads)}
                     </span>
                     <span>{p.source === 'curseforge' ? 'CurseForge' : 'Modrinth'}</span>
-                  </div>
-                </div>
-              </div>
+                  </span>
+                </span>
+              </button>
             ))}
           </div>
         )}

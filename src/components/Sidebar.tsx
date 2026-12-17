@@ -54,6 +54,7 @@ export function Sidebar() {
       type="button"
       data-plugin-el={`sidebar.${view}`}
       className={'side-item' + (s.view === view ? ' on' : '')}
+      aria-current={s.view === view ? 'page' : undefined}
       onClick={() => s.set({ view, menu: false })}
     >
       <span className="side-icon">
@@ -69,6 +70,9 @@ export function Sidebar() {
         type="button"
         data-plugin-el="sidebar.account"
         className="side-acc"
+        id="account-menu-trigger"
+        aria-expanded={s.menu}
+        aria-controls={s.menu ? 'account-menu' : undefined}
         onClick={() => s.set({ menu: !s.menu })}
       >
         <Avatar name={acc ? acc.name : '?'} skin={acc ? s.skins[acc.id] : null} size={38} />
