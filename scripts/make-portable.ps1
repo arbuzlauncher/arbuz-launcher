@@ -3,8 +3,12 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $built = Join-Path $root 'src-tauri\target\release'
 $runtime = Join-Path $root 'src-tauri\python-runtime\windows'
-$items = @('arbuz-launcher.exe', 'python3.dll', 'python312.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') | ForEach-Object { Join-Path $built $_ }
-foreach ($path in ($items + @(Join-Path $runtime 'python312.zip'))) {
+# Match the NSIS installer: the EXE is a build output, but the bootstrap
+# DLLs and the full runtime come from the same pinned CPython stage.
+$items = @((Join-Path $built 'arbuz-launcher.exe'))
+$items += @('python3.dll', 'python312.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') | ForEach-Object { Join-Path $runtime $_ }
+$sidecars = @('python312.zip', '_ssl.pyd', '_socket.pyd') | ForEach-Object { Join-Path $runtime $_ }
+foreach ($path in ($items + $sidecars)) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Portable component not staged: $path" }
 }
 $stage = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString())
