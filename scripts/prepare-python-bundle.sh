@@ -19,7 +19,7 @@ case "$platform" in
     framework="$stage/Python.framework"
     ditto "$source" "$framework"
     dylib="$framework/Versions/3.12/Python"
-    lipo -verify_arch x86_64 arm64 "$dylib"
+    lipo "$dylib" -verify_arch x86_64 arm64
     chmod u+w "$dylib"
     install_name_tool -id '@rpath/Python.framework/Versions/3.12/Python' "$dylib"
     while IFS= read -r -d '' binary; do
