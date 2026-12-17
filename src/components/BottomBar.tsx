@@ -45,7 +45,7 @@ export function BottomBar() {
       <button type="button" className="bottom-cur" data-plugin-el="bottom.current" onClick={() => setOpen((v) => !v)}>
         <span className="inst-tone">{tone}</span>
         <span className="bottom-cur-info">
-          <b>{inst.name}</b>
+          <b title={inst.name}>{inst.name}</b>
           <small>
             {inst.mcVersion} · {LOADER_LABEL[inst.loader]}
           </small>

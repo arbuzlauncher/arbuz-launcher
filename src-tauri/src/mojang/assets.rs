@@ -1,7 +1,7 @@
 use crate::error::*;
 use crate::http::{download_all, Dl};
 use crate::paths;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const RESOURCES_URL: &str = "https://resources.download.minecraft.net";
 
@@ -50,9 +50,13 @@ pub async fn plan(
 
     let objects_dir = paths::assets_objects_dir();
     let mut items = Vec::with_capacity(parsed.objects.len());
+    let mut seen = HashSet::new();
     for o in parsed.objects.into_values() {
         // Хеш из индекса формирует путь — принимаем только корректный sha1.
         if o.hash.len() != 40 || !o.hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        if !seen.insert(o.hash.clone()) {
             continue;
         }
         let prefix = o.hash[..2].to_string();

@@ -166,8 +166,8 @@ export function AppSettings() {
         <div className="tabs" />
       </div>
       <div className="pg">
-        <div className="row" style={{ alignItems: 'flex-start', gap: 20 }}>
-          <div style={{ flex: 1 }}>
+        <div className="app-settings-columns">
+          <div>
             <h2>{t('Акцентный цвет')}</h2>
             <div className="panel" style={{ padding: 20 }}>
               <div className="accent-row">
@@ -288,7 +288,7 @@ export function AppSettings() {
             </div>
           </div>
 
-          <div style={{ width: 320, flex: 'none' }}>
+          <div>
             <h2>{t('Язык')}</h2>
             <label className="l" style={{ marginTop: 0 }}>
               {t('Язык интерфейса')}

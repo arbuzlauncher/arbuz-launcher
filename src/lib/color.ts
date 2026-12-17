@@ -111,7 +111,11 @@ export function monet(dark: boolean, accent: string): Roles {
 
 export function ink(h: string): string {
   const n = parseInt(h.slice(1), 16);
-  return ((n >> 16) * 299 + ((n >> 8) & 255) * 587 + (n & 255) * 114) / 1000 > 150 ? '#0d0d0d' : '#fff';
+  const luminance = 0.2126 * lin((n >> 16) / 255)
+    + 0.7152 * lin(((n >> 8) & 255) / 255)
+    + 0.0722 * lin((n & 255) / 255);
+  // Prefer the foreground with the greater WCAG contrast ratio.
+  return (luminance + 0.05) / 0.05 >= 1.05 / (luminance + 0.05) ? '#000' : '#fff';
 }
 
 export function shade(h: string, f: number): string {

@@ -39,8 +39,9 @@ async fn step<T>(
     kill_rx: &mut tokio::sync::oneshot::Receiver<()>,
 ) -> Option<Res<T>> {
     tokio::select! {
-        r = fut => Some(r),
+        biased;
         _ = &mut *kill_rx => None,
+        r = fut => Some(r),
     }
 }
 
@@ -169,11 +170,10 @@ pub async fn launch(
         if running.contains_key(&id) {
             return err("Профиль уже запущен");
         }
-        running.insert(id.clone(), kill_tx);
+        running.insert(id.clone(), Some(kill_tx));
     }
 
     let result = run(&app, state, &id, &inst, &acc, world, server, scan_override, &mut kill_rx).await;
-    state.running.lock().await.remove(&id);
     state.game_pids.lock().await.remove(&id);
 
     // Бенчмарк (если идёт): считаем итоги до очистки PID.
@@ -206,6 +206,8 @@ pub async fn launch(
         &serde_json::json!({ "instanceId": id, "code": exit_code }),
     );
 
+    // Keep the reservation until all old-process bookkeeping is complete.
+    state.running.lock().await.remove(&id);
     match result {
         Ok(Outcome::Done(code)) => {
             let _ = app.emit(
@@ -734,6 +736,11 @@ async fn run(
     }
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
+    // A stop request during argument/sandbox preparation must not start Java.
+    match kill_rx.try_recv() {
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+        _ => return Ok(Outcome::Cancelled),
+    }
     let mut child = cmd.spawn()?;
 
     #[cfg(windows)]
@@ -847,8 +854,12 @@ async fn run(
     let elapsed = start.elapsed().as_secs();
     // Дожидаемся задач-читателей: иначе последние строки лога придут во фронтенд
     // уже после game-exit и снова «оживят» завершённый профиль.
-    for h in readers {
-        let _ = h.await;
+    for mut h in readers {
+        // Descendant processes can inherit stdout/stderr and keep the pipes open.
+        if tokio::time::timeout(std::time::Duration::from_secs(2), &mut h).await.is_err() {
+            h.abort();
+            let _ = h.await;
+        }
     }
     let mut fresh = store::read_instance(id).await?;
     fresh.playtime_sec += elapsed;
@@ -857,5 +868,9 @@ async fn run(
     fresh.last_played = Some(chrono::Utc::now().timestamp());
     store::write_instance(&fresh).await?;
 
-    Ok(Outcome::Done(status.and_then(|s| s.code())))
+    if killed {
+        Ok(Outcome::Cancelled)
+    } else {
+        Ok(Outcome::Done(status.and_then(|s| s.code())))
+    }
 }

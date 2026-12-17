@@ -48,14 +48,14 @@ export async function playInstance(
     const live = { ...s2.live };
     delete live[id];
     s2.set({ running, live });
-    await onLaunchError(id, world, String(e));
+    await onLaunchError(id, world, server, String(e));
   }
 }
 
 /** Ошибка запуска: блокировка сканера в обычном режиме предлагает
  * «запустить всё равно» с подтверждением; параноидальный режим — только
  * через явное исключение мода во вкладке «Безопасность». */
-async function onLaunchError(id: string, world: string | null, msg: string): Promise<void> {
+async function onLaunchError(id: string, world: string | null, server: string | null, msg: string): Promise<void> {
   const st = useStore.getState();
   if (!msg.startsWith("Запуск остановлен сканером модов")) {
     st.toastMsg(msg);
@@ -76,9 +76,10 @@ async function onLaunchError(id: string, world: string | null, msg: string): Pro
   });
   if (!ok) return;
   const s2 = useStore.getState();
+  if (isRunning(s2, id)) return;
   s2.set({ running: { ...s2.running, [id]: 0 } });
   try {
-    await api.launchInstance(id, world, null, true);
+    await api.launchInstance(id, world, server, true);
   } catch (e) {
     const s3 = useStore.getState();
     const running = { ...s3.running };

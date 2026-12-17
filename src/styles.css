@@ -135,7 +135,7 @@ td{padding:9px 12px;border-top:1px solid var(--ln)}tr.r{cursor:pointer}tr.r:hove
 .ov{position:absolute;inset:0;background:rgba(0,0,0,.55);display:grid;place-items:center;z-index:9}
 .mod{width:620px;display:flex;background:var(--s1);border-radius:calc(var(--rp) + 2px);overflow:hidden;box-shadow:0 20px 60px rgba(0,0,0,.5)}
 [data-v=b] .mod{background:var(--s2);border-radius:28px}
-.mod .l{width:180px;background:var(--sbg);padding:12px 8px}[data-v=b] .mod .l{background:transparent}.mod .r{flex:1;padding:24px}
+.mod > .l{width:180px;background:var(--sbg);padding:12px 8px}[data-v=b] .mod > .l{background:transparent}.mod .r{flex:1;padding:24px}
 .toast{position:absolute;left:50%;transform:translateX(-50%);bottom:22px;background:var(--s3);padding:10px 18px;z-index:8;font-weight:500;border-radius:var(--rb);box-shadow:0 8px 24px rgba(0,0,0,.4)}
 [data-v=b] .toast{background:var(--on);color:var(--bg);border-radius:6px}
 .tgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(155px,1fr));gap:12px;max-width:660px}

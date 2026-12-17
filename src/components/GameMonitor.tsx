@@ -67,7 +67,7 @@ export function MonitorStrip({ id }: { id: string }) {
   const t = useT();
   if (!live || !sample?.found) return null;
   return (
-    <span className="hint" style={{ marginLeft: 10, whiteSpace: 'nowrap' }}>
+    <span className="hint bottom-monitor">
       {t('RAM {r} · CPU {c}%', { r: gbShort(sample.ramMb), c: Math.round(sample.cpuPct) })}
     </span>
   );

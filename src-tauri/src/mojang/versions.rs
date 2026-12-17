@@ -1,6 +1,6 @@
 use crate::error::*;
 use crate::paths;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 const MANIFEST_URL: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
@@ -125,6 +125,9 @@ async fn save_custom_ids(ids: &[String]) -> Res<()> {
 /// Допустимый id своей версии: без пробелов и разделителей пути.
 pub fn valid_custom_id(id: &str) -> bool {
     !id.is_empty()
+        && id != "."
+        && id != ".."
+        && !id.ends_with('.')
         && id.len() <= 64
         && id
             .bytes()
@@ -195,6 +198,9 @@ pub async fn remove_custom(id: &str) -> Res<()> {
         return err("Некорректный id версии");
     }
     let mut ids = custom_ids().await;
+    if !ids.iter().any(|x| x == id) {
+        return err("Пользовательская версия не найдена");
+    }
     ids.retain(|x| x != id);
     save_custom_ids(&ids).await?;
     let dir = paths::version_dir(id);
@@ -215,6 +221,7 @@ pub struct VersionJson {
     pub assets: Option<String>,
     pub asset_index: Option<AssetIndex>,
     pub downloads: Option<Downloads>,
+    #[serde(default)]
     pub libraries: Vec<Library>,
     pub arguments: Option<Arguments>,
     pub minecraft_arguments: Option<String>,
@@ -279,13 +286,18 @@ pub struct Extract {
 
 #[derive(serde::Deserialize, Clone, Default)]
 pub struct Arguments {
+    #[serde(default)]
     pub game: Vec<crate::mojang::rules::Arg>,
+    #[serde(default)]
     pub jvm: Vec<crate::mojang::rules::Arg>,
 }
 
 /// Читает version.json из `shared/versions/<id>/<id>.json`, а при отсутствии —
 /// находит url в манифесте, скачивает и сохраняет файл как есть.
 pub async fn fetch_json(http: &reqwest::Client, id: &str) -> Res<VersionJson> {
+    if id.is_empty() || id.contains(['/', '\\']) || crate::content::safe_rel(id).is_none() {
+        return err("Некорректный id версии");
+    }
     let path = paths::version_json(id);
     if tokio::fs::metadata(&path).await.is_ok() {
         let text = tokio::fs::read_to_string(&path).await?;
@@ -315,14 +327,28 @@ pub async fn fetch_json(http: &reqwest::Client, id: &str) -> Res<VersionJson> {
     Ok(serde_json::from_str(&text)?)
 }
 
-/// Рекурсивно разрешает `inheritsFrom` и сливает родителя с потомком.
+/// Разрешает inheritsFrom, ограничивая глубину и обнаруживая циклы.
 pub async fn merged(http: &reqwest::Client, id: &str) -> Res<VersionJson> {
-    let child = fetch_json(http, id).await?;
-    let Some(parent_id) = child.inherits_from.clone() else {
-        return Ok(child);
-    };
-    let parent = Box::pin(merged(http, &parent_id)).await?;
-    Ok(merge(parent, child))
+    let mut seen = HashSet::new();
+    let mut chain = Vec::new();
+    let mut next = id.to_string();
+    loop {
+        if chain.len() >= 64 || !seen.insert(next.clone()) {
+            return err("Циклическое или слишком глубокое наследование версий Minecraft");
+        }
+        let version = fetch_json(http, &next).await?;
+        let parent = version.inherits_from.clone();
+        chain.push(version);
+        match parent {
+            Some(id) => next = id,
+            None => break,
+        }
+    }
+    let mut result = chain.pop().ok_or_else(|| AppError::Msg("Версия не найдена".into()))?;
+    while let Some(child) = chain.pop() {
+        result = merge(result, child);
+    }
+    Ok(result)
 }
 
 /// Слияние по правилам ТЗ: id и приоритет полей у child, библиотеки/аргументы склеиваются.
@@ -364,4 +390,28 @@ fn merge(parent: VersionJson, mut child: VersionJson) -> VersionJson {
     }
 
     child
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minimal_custom_version_deserializes() {
+        let version: VersionJson = serde_json::from_str(
+            r#"{"id":"custom","inheritsFrom":"1.21.1"}"#,
+        ).unwrap();
+        assert!(version.libraries.is_empty());
+        assert_eq!(version.inherits_from.as_deref(), Some("1.21.1"));
+    }
+
+    #[test]
+    fn custom_id_cannot_alias_directories() {
+        assert!(!valid_custom_id("."));
+        assert!(!valid_custom_id(".."));
+        assert!(!valid_custom_id("version."));
+        assert!(!valid_custom_id("../version"));
+        assert!(valid_custom_id("custom-1.21.1"));
+    }
 }

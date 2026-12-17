@@ -18,10 +18,10 @@ export function Titlebar() {
           ? t('Каталог')
           : view === 'accounts'
             ? t('Аккаунты')
-            : view === 'plugin'
-              ? pluginView?.title ?? t('Плагин')
-              : view === 'app'
-                ? t('Настройки')
+            : view === 'coop'
+              ? t('Co-op')
+              : view === 'plugin'
+                ? pluginView?.title ?? t('Плагин')
                 : t('Настройки');
 
   return (

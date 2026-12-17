@@ -618,9 +618,6 @@ svg.nvi,.btn svg.nvi,.side-icon svg.nvi,.bottom-actions svg.nvi{fill:currentColo
   border-color: color-mix(in srgb, var(--pri) 50%, var(--ln));
   color: var(--on); opacity: 1; cursor: default;
 }
-/* Белый текст на всех темах, кроме Monet; Catppuccin и Dracula тоже тональные. */
-#win:not([data-style=monet]) .btn.pr,
-#win:not([data-style=monet]) .bottom-play { color: #fff; }
 
 /* ---------- Вкладка «Сборка» ---------- */
 .pk{max-width:1180px}
@@ -930,3 +927,72 @@ svg.nvi,.btn svg.nvi,.side-icon svg.nvi,.bottom-actions svg.nvi{fill:currentColo
 .modlist-main{flex:1;display:flex;flex-direction:column;min-width:0}
 .modlist-main b{font-weight:600;font-size:13px}
 .modlist-main .hint{font-size:11px}
+
+
+/* Layout bounds: supported minimum window size and long translations. */
+.bottom {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+}
+.bottom-cur { width: 100%; min-width: 0; }
+.bottom-cur > svg { flex: none; }
+.bottom-cur-info small { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bottom-mid { min-width: 0; flex-direction: column; align-items: center; gap: 3px; }
+.bottom-monitor { line-height: 1.1; white-space: nowrap; }
+.bottom-monitor + .bottom-play { height: 36px; }
+.bottom-actions { width: auto; min-width: 0; padding-inline: 0 18px; }
+.bottom-actions .btn { flex: none; }
+.bottom-plugin-slot { min-width: 0; overflow-x: auto; }
+.bottom-pick {
+  max-width: calc(100% - 24px);
+  max-height: calc(100% - 96px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.bottom-pick-item b { overflow-wrap: anywhere; }
+.pop {
+  max-width: calc(100% - 20px);
+  max-height: calc(100% - 82px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.pop .it b { overflow-wrap: anywhere; }
+
+.ov {
+  padding: 16px;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+}
+.mod { max-width: 100%; max-height: 100%; min-height: 0; }
+.mod > .r { min-width: 0; min-height: 0; overflow-y: auto; }
+.mod > .r > label.l { width: auto; padding: 0; background: none; }
+
+.app-settings-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 320px);
+  gap: 20px;
+  align-items: start;
+}
+.app-settings-columns > div { min-width: 0; }
+.app-settings-columns .wp-row, .app-settings-columns .row.g8 { flex-wrap: wrap; }
+.app-settings-columns .hint { overflow-wrap: anywhere; }
+.app-settings-columns .btn { max-width: 100%; white-space: normal; text-align: center; line-height: 1.25; }
+.app-settings-columns .wp-thumb { max-width: 100%; }
+.home-head { flex-wrap: wrap; }
+.home-head .home-tag { max-width: 100%; }
+.pack-meta { flex-wrap: wrap; gap: 4px 12px; }
+.inst-name { overflow-wrap: anywhere; }
+.inst-name .sel { flex: none; }
+.screen-head > div:first-child { min-width: 0; overflow-wrap: anywhere; }
+.side-item { overflow-wrap: anywhere; }
+.tb-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+[dir="rtl"] .side-item.on::before { left: auto; right: 0; }
+[dir="rtl"] .side-acc, [dir="rtl"] .side-item,
+[dir="rtl"] .bottom-cur { text-align: right; }
+
+@media (max-width: 1050px) {
+  .app-settings-columns { grid-template-columns: minmax(0, 1fr) minmax(0, 300px); }
+  .bottom-cur { padding-inline: 12px; }
+  .bottom-actions { gap: 8px; padding-inline-end: 12px; }
+}
+/* Stop uses a neutral surface rather than the accent background. */
+#win:not([data-style=monet]) .bottom-play.run { color: var(--on); text-shadow: none; }

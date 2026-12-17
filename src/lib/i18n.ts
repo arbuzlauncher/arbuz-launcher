@@ -2515,6 +2515,7 @@ const FI: Table = {
 };
 
 const FR: Table = {
+  'Co-op': 'Co-op',
   'Главная': 'Accueil',
   'Установки': 'Installations',
   'Каталог': 'Catalogue',
@@ -2543,6 +2544,7 @@ const FR: Table = {
 };
 
 const DE: Table = {
+  'Co-op': 'Co-op',
   'Главная': 'Startseite',
   'Установки': 'Installationen',
   'Каталог': 'Katalog',

@@ -188,6 +188,8 @@ function saveConfig(cfg: Config): Promise<void> {
   return cfgChain;
 }
 
+let profileRequest = 0;
+
 export const useStore = create<StoreState>((set, get) => {
   /** Прямая запись без истории — для кнопок «назад/вперёд». */
   const apply = (p: Partial<StoreState>) => set(p);
@@ -195,6 +197,16 @@ export const useStore = create<StoreState>((set, get) => {
   /** Запись с историей: смена экрана кладётся в стек (как в браузере). */
   const setSafe = (p: Partial<StoreState>) => {
     const prev = get();
+    if (p.sel !== undefined || p.instances !== undefined) {
+      const list = p.instances ?? prev.instances;
+      const selected = p.sel !== undefined ? p.sel : prev.sel;
+      const nextId = list.find((i) => i.id === selected)?.id ?? list[0]?.id;
+      if (nextId !== curInstance(prev)?.id) {
+        // Do not display (or act on) the previous profile's content.
+        profileRequest++;
+        p = { content: [], worlds: [], ...p };
+      }
+    }
     if (p.view !== undefined && p.view !== prev.view) {
       const hist = [...prev.hist.slice(0, prev.hp + 1), p.view];
       apply({ ...p, hist, hp: hist.length - 1 });
@@ -410,9 +422,17 @@ export function iconUrl(root: string, id: string, file: string | null, bust?: nu
 
 /** Перечитывает контент и миры профиля в состояние. */
 export async function loadProfileContent(id: string): Promise<void> {
+  const selected = curInstance(useStore.getState())?.id === id;
+  const request = selected ? ++profileRequest : 0;
   const [content, worlds] = await Promise.all([api.listContent(id), api.listWorlds(id)]);
   const st = useStore.getState();
-  st.set({ content, worlds, contentCounts: { ...st.contentCounts, [id]: content.length } });
+  if (!st.instances.some((i) => i.id === id)) return;
+  const contentCounts = { ...st.contentCounts, [id]: content.length };
+  if (selected && request === profileRequest && curInstance(st)?.id === id) {
+    st.set({ content, worlds, contentCounts });
+  } else {
+    st.set({ contentCounts });
+  }
 }
 
 /** Профили с учётом настройки «Скрывать пустые профили» (ТЗ §12-b). */

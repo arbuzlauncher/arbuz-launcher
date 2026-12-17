@@ -335,7 +335,7 @@ pub async fn stop_instance(state: State<'_, AppState>, id: String) -> Res<()> {
         return err(&msg);
     }
     let mut running = state.running.lock().await;
-    if let Some(tx) = running.remove(&id) {
+    if let Some(tx) = running.get_mut(&id).and_then(Option::take) {
         let _ = tx.send(());
     }
     drop(running);

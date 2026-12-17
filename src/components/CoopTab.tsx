@@ -13,7 +13,7 @@ export function CoopTab() {
   const inst = curInstance(s);
 
   return (
-    <div style={{ maxWidth: 780, margin: '0 auto', padding: '26px 0' }}>
+    <div style={{ maxWidth: 780, margin: '0 auto', padding: '26px 30px' }}>
       <div className="row g8" style={{ alignItems: 'center', marginBottom: 6 }}>
         {monet ? <MaterialIcon name="person_add" size={24} /> : <Icon name="coop" size={22} />}
         <h2 style={{ margin: 0 }}>{t('Co-op')}</h2>

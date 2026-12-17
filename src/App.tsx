@@ -129,28 +129,20 @@ export default function App() {
   // Лениво, после первого кадра: RAM, корень данных, аккаунты и список версий.
   useEffect(() => {
     let alive = true;
-    (async () => {
-      const [ram, root, accs, vers, jvs] = await Promise.allSettled([
-        api.getSystemRamMb(),
-        dataRoot(),
-        api.listAccounts(),
-        api.listMcVersions(),
-        api.detectJavas(),
-      ]);
-      if (!alive) return;
-      const st = useStore.getState();
-      if (ram.status === 'fulfilled') st.set({ systemRamMb: ram.value });
-      else st.toastMsg(String(ram.reason));
-      if (root.status === 'fulfilled') st.set({ dataRoot: root.value });
-      else st.toastMsg(String(root.reason));
-      if (accs.status === 'fulfilled') {
-        st.set({ accounts: accs.value });
-      } else st.toastMsg(String(accs.reason));
-      if (vers.status === 'fulfilled') st.set({ versions: vers.value });
-      else st.toastMsg(String(vers.reason));
-      if (jvs.status === 'fulfilled') st.set({ javas: jvs.value });
-      else st.toastMsg(String(jvs.reason));
-    })();
+    // Each result is applied immediately; a slow network request must not
+    // block locally stored accounts, RAM information or the data directory.
+    const load = <T,>(request: Promise<T>, apply: (value: T) => void) => {
+      void request.then((value) => {
+        if (alive) apply(value);
+      }).catch((e) => {
+        if (alive) useStore.getState().toastMsg(String(e));
+      });
+    };
+    load(api.getSystemRamMb(), (systemRamMb) => useStore.getState().set({ systemRamMb }));
+    load(dataRoot(), (dataRoot) => useStore.getState().set({ dataRoot }));
+    load(api.listAccounts(), (accounts) => useStore.getState().set({ accounts }));
+    load(api.listMcVersions(), (versions) => useStore.getState().set({ versions }));
+    load(api.detectJavas(), (javas) => useStore.getState().set({ javas }));
     return () => {
       alive = false;
     };

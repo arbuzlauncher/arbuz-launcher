@@ -73,7 +73,7 @@ export function Sidebar() {
       >
         <Avatar name={acc ? acc.name : '?'} skin={acc ? s.skins[acc.id] : null} size={38} />
         <span style={{ flex: 1, minWidth: 0 }}>
-          <b>{acc ? acc.name : t('Нет аккаунта')}</b>
+          <b title={acc?.name}>{acc ? acc.name : t('Нет аккаунта')}</b>
           <small>{acc ? t(ACCOUNT_LABEL[acc.kind]) : t('Нажмите, чтобы добавить')}</small>
         </span>
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">

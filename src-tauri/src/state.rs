@@ -15,8 +15,8 @@ static MANUAL_PROXY: Lazy<RwLock<Option<String>>> = Lazy::new(|| RwLock::new(Non
 pub struct AppState {
     pub http: reqwest::Client,
     pub config: Mutex<Config>,
-    /// instance id -> сигнал kill
-    pub running: Mutex<HashMap<String, oneshot::Sender<()>>>,
+    /// instance id -> сигнал kill (None после запроса остановки, пока идёт очистка)
+    pub running: Mutex<HashMap<String, Option<oneshot::Sender<()>>>>,
     /// instance id -> PID процесса игры (для монитора RAM/CPU).
     pub game_pids: Mutex<HashMap<String, u32>>,
     /// Живой монитор: один sysinfo::System на процесс, чтобы cpu_usage
