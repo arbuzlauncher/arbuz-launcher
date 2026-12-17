@@ -292,14 +292,6 @@ jobs:
       - name: Сборка (universal)
         run: pnpm tauri build --target universal-apple-darwin --config src-tauri/.python-bundle/tauri.bundle.json --bundles dmg -- --locked
 
-      - name: Проверка Python в собранном приложении
-        run: |
-          set -euo pipefail
-          app="src-tauri/target/universal-apple-darwin/release/bundle/macos/Arbuz Launcher.app"
-          test -d "$app/Contents/Frameworks/Python.framework"
-          otool -L "$app/Contents/MacOS/arbuz-launcher" | grep '@rpath/Python.framework/Versions/3.12/Python'
-          HOME="$RUNNER_TEMP" "$app/Contents/MacOS/arbuz-launcher" --packaging-smoke-test
-
       - name: Имена файлов релиза
         run: |
           set -euo pipefail
@@ -309,6 +301,33 @@ jobs:
           test -n "$dmg"
           cp "$dmg" "out/Arbuz-Launcher-$v-macos-universal.dmg"
           ls -lh out
+
+      - name: Проверка Python в приложении из DMG
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          dmg="out/Arbuz-Launcher-$RELEASE_VERSION-macos-universal.dmg"
+          mountpoint=$(mktemp -d "$RUNNER_TEMP/arbuz-dmg.XXXXXX")
+          mounted=false
+          cleanup() {
+            if [ "$mounted" = true ]; then
+              hdiutil detach "$mountpoint"
+            fi
+            rmdir "$mountpoint" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          hdiutil attach -readonly -nobrowse -mountpoint "$mountpoint" "$dmg"
+          mounted=true
+          app="$mountpoint/Arbuz Launcher.app"
+          python="$app/Contents/Frameworks/Python.framework/Versions/3.12/Python"
+          launcher="$app/Contents/MacOS/arbuz-launcher"
+          test -f "$python"
+          test -x "$launcher"
+          lipo "$python" -verify_arch x86_64 arm64
+          lipo "$launcher" -verify_arch x86_64 arm64
+          otool -L "$launcher" | grep -F '@rpath/Python.framework/Versions/3.12/Python'
+          HOME="$RUNNER_TEMP" "$launcher" --packaging-smoke-test
 
       - uses: actions/upload-artifact@v4
         with:
