@@ -251,7 +251,7 @@ jobs:
   macos:
     name: macOS (universal dmg)
     needs: prepare
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
