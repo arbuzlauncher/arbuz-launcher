@@ -290,17 +290,23 @@ jobs:
         run: bash scripts/prepare-python-bundle.sh macos
 
       - name: Сборка (universal)
-        run: pnpm tauri build --target universal-apple-darwin --config src-tauri/.python-bundle/tauri.bundle.json --bundles dmg -- --locked
+        run: pnpm tauri build --target universal-apple-darwin --config src-tauri/.python-bundle/tauri.bundle.json --bundles app -- --locked
 
-      - name: Имена файлов релиза
+      - name: Упаковка DMG без Finder
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          v="${{ needs.prepare.outputs.version }}"
+          app="src-tauri/target/universal-apple-darwin/release/bundle/macos/Arbuz Launcher.app"
+          test -x "$app/Contents/MacOS/arbuz-launcher"
+          stage=$(mktemp -d "$RUNNER_TEMP/arbuz-dmg-stage.XXXXXX")
+          trap 'rm -rf -- "$stage"' EXIT
+          ditto "$app" "$stage/Arbuz Launcher.app"
+          ln -s /Applications "$stage/Applications"
           mkdir -p out
-          dmg=$(find src-tauri/target/universal-apple-darwin/release/bundle/dmg -name '*.dmg' | head -n 1)
-          test -n "$dmg"
-          cp "$dmg" "out/Arbuz-Launcher-$v-macos-universal.dmg"
-          ls -lh out
+          dmg="out/Arbuz-Launcher-$RELEASE_VERSION-macos-universal.dmg"
+          hdiutil create -srcfolder "$stage" -volname "Arbuz Launcher" -fs 'HFS+' -format UDZO "$dmg"
+          test -s "$dmg"
 
       - name: Проверка Python в приложении из DMG
         env:
