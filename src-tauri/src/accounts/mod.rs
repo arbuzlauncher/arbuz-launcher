@@ -7,6 +7,9 @@ use crate::error::{err, Res};
 use crate::models::{Account, Config};
 use crate::{paths, store};
 
+// Keep account list mutations atomic across concurrent logins/removals.
+static ACCOUNTS_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 const SERVICE: &str = "arbuz-launcher";
 
 /// Диспетчер учётных данных Windows принимает blob не длиннее
@@ -218,13 +221,23 @@ pub async fn active() -> Res<Option<Account>> {
 
 /// Добавляет аккаунт в `accounts.json`.
 pub async fn add(acc: Account) -> Res<()> {
+    let _lock = ACCOUNTS_WRITE_LOCK.lock().await;
     let mut list = list().await?;
-    list.push(acc);
+    if let Some(existing) = list.iter_mut().find(|a| a.id == acc.id) {
+        *existing = acc;
+    } else {
+        list.push(acc);
+    }
     store::write_accounts(&list).await
 }
 
 /// Записывает активный аккаунт в `config.json`.
 pub async fn set_active(id: &str) -> Res<()> {
+    let _accounts = ACCOUNTS_WRITE_LOCK.lock().await;
+    if !list().await?.iter().any(|a| a.id == id) {
+        return err("Аккаунт не найден");
+    }
+    let _config = store::CONFIG_WRITE_LOCK.lock().await;
     let mut cfg: Config = store::read_json(&paths::config_file()).await?;
     cfg.active_account = Some(id.to_string());
     store::write_json_atomic(&paths::config_file(), &cfg).await
@@ -233,6 +246,8 @@ pub async fn set_active(id: &str) -> Res<()> {
 /// Удаляет аккаунт из `accounts.json` и из системного хранилища.
 /// Если удалённый был активным — активным становится первый оставшийся.
 pub async fn remove(id: &str) -> Res<()> {
+    let _accounts = ACCOUNTS_WRITE_LOCK.lock().await;
+    let _config = store::CONFIG_WRITE_LOCK.lock().await;
     let mut list = list().await?;
     let pos = match list.iter().position(|a| a.id == id) {
         Some(p) => p,

@@ -32,6 +32,7 @@ pub(crate) struct ClassBuilder {
     name: String,
     super_class: String,
     interfaces: Vec<String>,
+    mixin_target: Option<String>,
     /// (флаги доступа, имя, дескриптор) объявленных методов.
     methods: Vec<(u16, String, String)>,
     pool: Vec<PoolEntry>,
@@ -54,6 +55,7 @@ impl ClassBuilder {
             name: name.to_string(),
             super_class: "java/lang/Object".into(),
             interfaces: Vec::new(),
+            mixin_target: None,
             methods: Vec::new(),
             pool: Vec::new(),
             lookup: HashMap::new(),
@@ -152,6 +154,11 @@ impl ClassBuilder {
         self
     }
 
+    pub(crate) fn mixin(mut self, target: &str) -> Self {
+        self.mixin_target = Some(target.into());
+        self
+    }
+
     /// Сериализует class-файл.
     pub(crate) fn build(mut self) -> Vec<u8> {
         let this = self.class(&self.name.clone());
@@ -163,6 +170,14 @@ impl ClassBuilder {
             .iter()
             .map(|(f, n, d)| (*f, self.utf8(n), self.utf8(d)))
             .collect();
+
+        let mixin = self.mixin_target.clone().map(|target| {
+            let attr = self.utf8("RuntimeInvisibleAnnotations");
+            let ty = self.utf8("Lorg/spongepowered/asm/mixin/Mixin;");
+            let key = self.utf8("value");
+            let class = self.utf8(&format!("L{target};"));
+            (attr, ty, key, class)
+        });
 
         let mut out = Vec::with_capacity(256);
         out.extend_from_slice(&[0xCA, 0xFE, 0xBA, 0xBE]);
@@ -187,7 +202,23 @@ impl ClassBuilder {
             out.extend_from_slice(&u2(d));
             out.extend_from_slice(&u2(0)); // attributes_count
         }
-        out.extend_from_slice(&u2(0)); // class attributes_count
+        if let Some((attr, ty, key, class)) = mixin {
+            out.extend_from_slice(&u2(1));
+            out.extend_from_slice(&u2(attr));
+            let mut body = Vec::new();
+            body.extend_from_slice(&u2(1)); // num_annotations
+            body.extend_from_slice(&u2(ty));
+            body.extend_from_slice(&u2(1)); // num_element_value_pairs
+            body.extend_from_slice(&u2(key));
+            body.push(b'[');
+            body.extend_from_slice(&u2(1));
+            body.push(b'c');
+            body.extend_from_slice(&u2(class));
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            out.extend_from_slice(&body);
+        } else {
+            out.extend_from_slice(&u2(0)); // class attributes_count
+        }
         out
     }
 }

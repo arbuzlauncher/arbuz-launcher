@@ -4,7 +4,7 @@ import { open, save } from '@tauri-apps/plugin-dialog';
 import { api, type Config } from '../lib/api';
 import { onProgress } from '../lib/events';
 import { LANG_EN, LANGS, normLang, useT } from '../lib/i18n';
-import { setConfigLive, useStore } from '../store';
+import { flushConfig, setConfigLive, useStore } from '../store';
 import { AiSettings } from './AiSettings';
 import { AnimSettings } from './AnimSettings';
 import { ColorPicker, PRESET_COLORS } from './ColorPicker';
@@ -86,6 +86,7 @@ export function AppSettings() {
         filters: [{ name: 'JSON', extensions: ['json'] }],
       });
       if (!dest) return;
+      await flushConfig();
       await api.exportSettings(dest);
       useStore.getState().toastMsg(t('Настройки сохранены в файл'));
     } catch (e) {
@@ -102,8 +103,10 @@ export function AppSettings() {
         filters: [{ name: 'JSON', extensions: ['json'] }],
       });
       if (typeof p !== 'string') return;
+      await flushConfig();
       const cfg = await api.importSettings(p);
-      useStore.getState().setConfig(cfg);
+      // The backend already persisted the imported configuration.
+      useStore.getState().set({ config: cfg });
       useStore.getState().toastMsg(t('Настройки импортированы'));
     } catch (e) {
       useStore.getState().toastMsg(String(e));
@@ -513,10 +516,10 @@ export function AppSettings() {
             {t('Обычный: блокировка только при опасных признаках, подозрительные — на ваше усмотрение. Хеш мода с Modrinth заметно снижает оценку.')}
           </div>
           <div className="hint" style={{ paddingBottom: 4 }}>
-            {t('Усиленный: блокировка и при некоторых одиночных признаках (нативные библиотеки, обфускация, java-агент), проверяются также конфиги и паки.')}
+            {t('Усиленный: ниже порог блокировки подтверждённых сочетаний признаков; обычные нативные библиотеки и обфускация сами по себе не блокируются.')}
           </div>
           <div className="hint" style={{ paddingBottom: 12 }}>
-            {t('Параноидальный: запускаются только моды с известным хешем и без признаков; заблокированные переносятся в карантин.')}
+            {t('Параноидальный: проверяет происхождение и значимые признаки. В карантин автоматически попадают только известные вредоносные файлы.')}
           </div>
           <div className="sw">
             <span>{t('ИИ-заметки сканера')}</span>

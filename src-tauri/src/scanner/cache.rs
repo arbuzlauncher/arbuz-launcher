@@ -42,6 +42,11 @@ pub(crate) struct CacheEntry {
     pub modrinth_project: Option<String>,
     /// Хеш найден на CurseForge (через sha1).
     pub curseforge_found: bool,
+    pub analysis_key: String,
+    pub fingerprint: u32,
+    pub lookup_at: u64,
+    pub lookup_cf: bool,
+    pub lookup_offline: bool,
 }
 
 impl CacheEntry {
@@ -61,8 +66,59 @@ impl CacheEntry {
             modrinth_found: false,
             modrinth_project: None,
             curseforge_found: false,
+            ..Self::default()
         }
     }
+
+    pub(crate) fn lookup_fresh(&self, cf_configured: bool) -> bool {
+        if self.lookup_at == 0 || self.lookup_cf != cf_configured {
+            return false;
+        }
+        let ttl = if self.lookup_offline { 60 } else { 24 * 60 * 60 };
+        now_secs().saturating_sub(self.lookup_at) < ttl
+    }
+}
+
+pub(crate) fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|t| t.as_secs()).unwrap_or(0)
+}
+
+pub(crate) fn analysis_key(cfg: &super::config::ScannerConfig, db: &super::malware_db::MalwareDb) -> String {
+    let mut h = Sha256::new();
+    h.update(b"arbuz-scanner-v8");
+    h.update(serde_json::to_vec(cfg).unwrap_or_default());
+    h.update(serde_json::to_vec(db).unwrap_or_default());
+    hex::encode(h.finalize())
+}
+
+/// CurseForge's normalized MurmurHash2 fingerprint, seed 1. Whitespace is ignored.
+pub(crate) fn curseforge_fingerprint(bytes: &[u8]) -> u32 {
+    const M: u32 = 0x5bd1e995;
+    let relevant = |b: &u8| !matches!(*b, 9 | 10 | 13 | 32);
+    let len = bytes.iter().filter(|b| relevant(b)).count();
+    let mut h = 1 ^ len as u32;
+    let mut chunk = [0u8; 4];
+    let mut n = 0;
+    for b in bytes.iter().filter(|b| relevant(b)) {
+        chunk[n] = *b;
+        n += 1;
+        if n == 4 {
+            let mut k = u32::from_le_bytes(chunk).wrapping_mul(M);
+            k ^= k >> 24;
+            k = k.wrapping_mul(M);
+            h = h.wrapping_mul(M) ^ k;
+            chunk = [0; 4];
+            n = 0;
+        }
+    }
+    if n > 0 {
+        h ^= u32::from_le_bytes(chunk);
+        h = h.wrapping_mul(M);
+    }
+    h ^= h >> 13;
+    h = h.wrapping_mul(M);
+    h ^ (h >> 15)
 }
 
 /// Хеши содержимого файла: (sha256 hex, sha1 hex).
@@ -79,7 +135,8 @@ fn entry_path(cache_dir: &Path, sha256: &str) -> PathBuf {
 /// Читает запись кэша. `None` — нет записи или она битая.
 pub(crate) fn load(cache_dir: &Path, sha256: &str) -> Option<CacheEntry> {
     let raw = std::fs::read(entry_path(cache_dir, sha256)).ok()?;
-    serde_json::from_slice(&raw).ok()
+    let entry: CacheEntry = serde_json::from_slice(&raw).ok()?;
+    (entry.sha256 == sha256).then_some(entry)
 }
 
 /// Сохраняет запись кэша (ошибки тихо игнорируются: кэш не критичен).
@@ -88,13 +145,14 @@ pub(crate) fn save(cache_dir: &Path, entry: &CacheEntry) {
         return;
     }
     let path = entry_path(cache_dir, &entry.sha256);
-    let tmp = path.with_extension("tmp");
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     if serde_json::to_vec(entry)
         .and_then(|data| std::fs::write(&tmp, &data).map_err(serde_json::Error::io))
         .is_ok()
     {
         let _ = std::fs::rename(&tmp, &path);
     }
+    let _ = std::fs::remove_file(&tmp);
 }
 
 #[cfg(test)]

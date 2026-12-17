@@ -18,12 +18,12 @@ pub async fn scan_mods(state: State<'_, AppState>, id: String) -> Res<Vec<crate:
 
 /// Ручное исключение файла из блокировки сканера (или его снятие).
 #[tauri::command]
-pub async fn scanner_allow_mod(id: String, file: String, allow: bool) -> Res<()> {
+pub async fn scanner_allow_mod(id: String, file: String, allow: bool, sha256: Option<String>) -> Res<()> {
     crate::plugins::hook(
         "scanner.allow.before",
         serde_json::json!({ "id": id, "file": file, "allow": allow }),
     );
-    crate::scanner::allow_mod(&id, &file, allow).await?;
+    crate::scanner::allow_mod(&id, &file, allow, sha256.as_deref()).await?;
     crate::plugins::hook(
         "scanner.allow.after",
         serde_json::json!({ "id": id, "file": file, "allow": allow }),

@@ -41,13 +41,26 @@ pub async fn unlink(link: &Path) -> Res<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.into()),
     };
-    if meta.file_type().is_symlink() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // A junction is a directory reparse point, not an ordinary folder.
+        let attrs = meta.file_attributes();
+        if attrs & 0x400 == 0 {
+            return err("Папка игры не является ссылкой");
+        }
+        if attrs & 0x10 != 0 {
+            tokio::fs::remove_dir(link).await?;
+        } else {
+            tokio::fs::remove_file(link).await?;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if !meta.file_type().is_symlink() {
+            return err("Папка игры не является ссылкой");
+        }
         tokio::fs::remove_file(link).await?;
-    } else {
-        #[cfg(windows)]
-        tokio::fs::remove_dir(link).await?;
-        #[cfg(not(windows))]
-        tokio::fs::remove_dir_all(link).await?;
     }
     Ok(())
 }
@@ -63,10 +76,11 @@ pub async fn ensure_profile(id: &str) -> Res<()> {
 }
 
 /// Отвязывает папку перед удалением профиля, чтобы не стереть данные игрока.
-pub async fn detach(inst: &Instance) {
+pub async fn detach(inst: &Instance) -> Res<()> {
     if inst.game_dir.is_some() {
-        let _ = unlink(&paths::instance_minecraft_dir(&inst.id)).await;
+        unlink(&paths::instance_minecraft_dir(&inst.id)).await?;
     }
+    Ok(())
 }
 
 /// Меняет папку игры: `None` — снова папка профиля.
@@ -119,8 +133,10 @@ fn is_reset(link: &Path, custom: Option<&str>) -> Res<bool> {
     if !p.is_absolute() {
         return err("Укажите полный путь к папке игры");
     }
-    let same = std::fs::canonicalize(p).ok() == std::fs::canonicalize(link).ok();
-    Ok(same)
+    Ok(match (std::fs::canonicalize(p), std::fs::canonicalize(link)) {
+        (Ok(target), Ok(current)) => target == current,
+        _ => false,
+    })
 }
 
 /// Ссылку внутрь профиля не кладём: получится рекурсия.
@@ -179,4 +195,41 @@ fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
         std::fs::copy(src, dst)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_paths_are_not_the_same_folder() {
+        let base = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        assert!(!is_reset(&base.join("current"), base.join("new").to_str()).unwrap());
+    }
+
+    #[tokio::test]
+    async fn unlink_refuses_regular_directory_with_data() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let save = dir.join("world.dat");
+        tokio::fs::write(&save, b"world").await.unwrap();
+        assert!(unlink(&dir).await.is_err());
+        assert_eq!(tokio::fs::read(&save).await.unwrap(), b"world");
+        tokio::fs::remove_dir_all(&dir).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unlink_preserves_external_game_data() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let target = dir.join("external");
+        let link = dir.join("minecraft");
+        tokio::fs::create_dir_all(&target).await.unwrap();
+        tokio::fs::write(target.join("world.dat"), b"world").await.unwrap();
+        tokio::fs::symlink(&target, &link).await.unwrap();
+        unlink(&link).await.unwrap();
+        assert!(!link.exists());
+        assert!(target.join("world.dat").exists());
+        tokio::fs::remove_dir_all(&dir).await.unwrap();
+    }
 }

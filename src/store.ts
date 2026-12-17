@@ -378,6 +378,26 @@ export function useArtTheme(): ArtTheme {
 }
 
 const instTimers = new Map<string, number>();
+const instWrites = new Map<string, Promise<void>>();
+
+function persistInstance(next: Instance): Promise<void> {
+  const prior = instWrites.get(next.id) ?? Promise.resolve();
+  const write = prior.catch(() => {}).then(() => api.updateInstance(next)).then(() => {});
+  instWrites.set(next.id, write);
+  const cleanup = () => { if (instWrites.get(next.id) === write) instWrites.delete(next.id); };
+  void write.then(cleanup, cleanup);
+  return write;
+}
+
+/** Дожидается последнего сохранения перед сканированием или запуском. */
+export function flushInstance(id: string): Promise<void> {
+  const timer = instTimers.get(id);
+  if (!timer) return instWrites.get(id) ?? Promise.resolve();
+  window.clearTimeout(timer);
+  instTimers.delete(id);
+  const next = useStore.getState().instances.find(i => i.id === id);
+  return next ? persistInstance(next) : Promise.resolve();
+}
 
 /** Мгновенно обновляет профиль в состоянии и сохраняет его с задержкой 300 мс. */
 export function saveInstance(next: Instance): void {
@@ -389,7 +409,7 @@ export function saveInstance(next: Instance): void {
     next.id,
     window.setTimeout(() => {
       instTimers.delete(next.id);
-      api.updateInstance(next).catch((e) => useStore.getState().toastMsg(String(e)));
+      persistInstance(next).catch((e) => useStore.getState().toastMsg(String(e)));
     }, 300),
   );
 }

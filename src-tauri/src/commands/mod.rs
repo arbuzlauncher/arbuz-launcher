@@ -75,7 +75,11 @@ async fn load_instances() -> Res<Vec<Instance>> {
         }
         if let Ok(raw) = tokio::fs::read_to_string(&path).await {
             if let Ok(inst) = serde_json::from_str::<Instance>(&raw) {
-                out.push(inst);
+                if paths::validate_instance_id(&inst.id).is_ok()
+                    && entry.file_name().to_str() == Some(inst.id.as_str())
+                {
+                    out.push(inst);
+                }
             }
         }
     }

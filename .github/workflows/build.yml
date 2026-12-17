@@ -38,6 +38,7 @@ jobs:
   # Версия, тег и решение, выпускать ли релиз.
   prepare:
     name: Версия и тег
+    needs: check
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:

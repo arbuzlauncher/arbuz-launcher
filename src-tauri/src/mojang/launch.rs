@@ -156,7 +156,6 @@ pub async fn launch(
     scan_override: bool,
 ) -> Res<()> {
     // A. Профиль и активный аккаунт.
-    let inst = store::read_instance(&id).await?;
     let acc = crate::accounts::active()
         .await?
         .ok_or_else(|| AppError::Msg("Выберите аккаунт".into()))?;
@@ -165,13 +164,17 @@ pub async fn launch(
 
     // C. Канал остановки и регистрация запущенного профиля.
     let (kill_tx, mut kill_rx) = tokio::sync::oneshot::channel::<()>();
-    {
+    let inst = {
+        let _operation = state.lock_profile_operation(&id).await;
         let mut running = state.running.lock().await;
         if running.contains_key(&id) {
             return err("Профиль уже запущен");
         }
+        // Serialize the profile snapshot with deletion and game-directory changes.
+        let inst = store::read_instance(&id).await?;
         running.insert(id.clone(), Some(kill_tx));
-    }
+        inst
+    };
 
     let result = run(&app, state, &id, &inst, &acc, world, server, scan_override, &mut kill_rx).await;
     state.game_pids.lock().await.remove(&id);
@@ -274,13 +277,13 @@ async fn run(
 
     // D. Защита Fractureiser работает всегда, даже если обычный сканер
     // выключен или пользователь подтвердил «запустить всё равно».
-    crate::scanner::fractureiser::enforce_instance(id).await?;
+    if state.config.lock().await.fractureiser_guard {
+        crate::scanner::fractureiser::enforce_instance(id).await?;
+    }
 
     // D1. Сканер модов: до скачивания чего-либо. Пользователь мог явно
     // подтвердить «запустить всё равно» — тогда гейт пропускается.
-    if !scan_override {
-        crate::scanner::launch_gate(state, id).await?;
-    }
+    crate::scanner::launch_gate(state, id, scan_override).await?;
 
     // D2. Синхронизация настроек: подмешать выбранные ключи options.txt
     // и servers.dat из главного профиля до старта игры.

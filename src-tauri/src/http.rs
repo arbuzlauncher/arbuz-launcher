@@ -55,38 +55,35 @@ pub struct Progress {
 /// Ссылки приходят из удалённых JSON (манифесты, каталоги, ответы прокси),
 /// поэтому их нельзя передавать в `reqwest` как есть.
 pub fn validate_url(url: &str) -> Res<()> {
-    let rest = url
-        .strip_prefix("https://")
-        .ok_or_else(|| AppError::Msg("Ссылка загрузки должна быть https".into()))?;
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = authority.rsplit('@').next().unwrap_or(authority);
-    let host = host
-        .split(':')
-        .next()
-        .unwrap_or(host)
-        .trim_matches(['[', ']']);
-    if host.is_empty() {
-        return err("Некорректная ссылка загрузки");
+    // Parse with the same URL implementation as reqwest, which normalizes
+    // host names, numeric IPv4 forms and IPv6 before making a request.
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|_| AppError::Msg("Некорректная ссылка загрузки".into()))?;
+    if parsed.scheme() != "https" {
+        return err("Ссылка загрузки должна быть https");
     }
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        let local = match ip {
-            std::net::IpAddr::V4(v4) => {
-                v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_broadcast()
-            }
-            std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
-        };
-        if local {
-            return err("Недопустимый адрес загрузки");
-        }
-    }
-    if host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost") {
+    let host = parsed.host_str()
+        .ok_or_else(|| AppError::Msg("Некорректная ссылка загрузки".into()))?;
+    if crate::state::is_local_host(host) {
         return err("Недопустимый адрес загрузки");
     }
     Ok(())
+}
+
+/// Preserve the download URL policy across redirects. Explicitly local or
+/// plain HTTP requests from the main client still use normal redirects.
+pub(crate) fn redirect_policy(strict: bool) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("Too many redirects");
+        }
+        let guarded = strict || attempt.previous().first()
+            .is_some_and(|url| validate_url(url.as_str()).is_ok());
+        if guarded && validate_url(attempt.url().as_str()).is_err() {
+            return attempt.error("Unsafe redirect target");
+        }
+        attempt.follow()
+    })
 }
 
 pub async fn sha1_file(p: &Path) -> Res<String> {
@@ -108,7 +105,8 @@ pub async fn sha1_file(p: &Path) -> Res<String> {
     .await?
 }
 
-async fn sha256_file(p: &Path) -> Res<String> {    let p = p.to_path_buf();
+async fn sha256_file(p: &Path) -> Res<String> {
+    let p = p.to_path_buf();
     tokio::task::spawn_blocking(move || -> Res<String> {
         use std::io::Read;
         let mut f = std::fs::File::open(p)?;
@@ -129,6 +127,7 @@ async fn sha256_file(p: &Path) -> Res<String> {    let p = p.to_path_buf();
 /// SHA-1, опубликованный рядом с файлом (Maven `.sha1`). `None`, если источника
 /// нет или ответ не похож на sha1 — тогда вызывающий решает, что делать.
 pub async fn fetch_sha1(c: &reqwest::Client, url: &str) -> Option<String> {
+    validate_url(url).ok()?;
     let r = c
         .get(format!("{url}.sha1"))
         .send()
@@ -199,6 +198,10 @@ async fn one(c: &reqwest::Client, d: &Dl, on: &(dyn Fn(u64) + Send + Sync)) -> R
     if let Ok(m) = tokio::fs::metadata(&d.path).await {
         let fresh = if let Some(s) = &d.sha1 {
             sha1_file(&d.path).await?.eq_ignore_ascii_case(s)
+                && match &d.sha256 {
+                    Some(s) => sha256_file(&d.path).await?.eq_ignore_ascii_case(s),
+                    None => true,
+                }
         } else if let Some(s) = &d.sha256 {
             sha256_file(&d.path).await?.eq_ignore_ascii_case(s)
         } else {
@@ -340,5 +343,19 @@ mod tests {
         assert!(validate_url("https://10.0.0.5/x").is_err());
         assert!(validate_url("https://192.168.1.10/x").is_err());
         assert!(validate_url("https://169.254.169.254/latest/meta-data").is_err());
+        for url in [
+            "https://127.1/x",
+            "https://2130706433/x",
+            "https://0x7f000001/x",
+            "https://LOCALHOST./x",
+            "https://sub.localhost/x",
+            "https://[::1]/x",
+            "https://[::ffff:127.0.0.1]/x",
+            "https://[fd00::1]/x",
+            "https://[fe80::1]/x",
+        ] {
+            assert!(validate_url(url).is_err(), "{url}");
+        }
+        assert!(validate_url("https://[2606:4700:4700::1111]/x").is_ok());
     }
 }

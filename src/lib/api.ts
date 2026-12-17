@@ -1038,8 +1038,8 @@ export const api = {
   p2pActive: () => invoke<P2pShare | null>('p2p_active'),
   checkLauncherUpdate: () => invoke<LauncherUpdate | null>('check_launcher_update'),
   scanMods: (id: string) => invoke<ModReport[]>('scan_mods', { id }),
-  scannerAllowMod: (id: string, file: string, allow: boolean) =>
-    invoke<void>('scanner_allow_mod', { id, file, allow }),
+  scannerAllowMod: (id: string, file: string, allow: boolean, sha256: string) =>
+    invoke<void>('scanner_allow_mod', { id, file, allow, sha256 }),
   scannerQuarantine: (id: string) => invoke<string[]>('scanner_quarantine', { id }),
   scannerQuarantineRestore: (id: string, name: string) =>
     invoke<void>('scanner_quarantine_restore', { id, name }),

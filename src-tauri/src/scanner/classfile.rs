@@ -46,6 +46,10 @@ pub(crate) struct ClassData {
     /// Классы, упомянутые в пуле (ClassInfo): цели @Mixin, ссылки на
     /// Unsafe, скриптовые движки и т.п.
     pub class_refs: Vec<String>,
+    /// Explicit targets of SpongePowered @Mixin, read from annotation attributes.
+    pub mixin_targets: Vec<String>,
+    /// Class-level annotations could not be decoded; constant pool was still scanned.
+    pub partial_annotations: bool,
     /// Ссылки на методы (включая interface method ref).
     pub method_calls: Vec<MethodCall>,
     /// Ссылки на поля.
@@ -58,31 +62,97 @@ pub(crate) struct ClassData {
     pub int_constants: Vec<i32>,
 }
 
+/// Locate the class attribute table without interpreting its contents. This
+/// fallback is used only for the library's class annotation descriptor error;
+/// all constant-pool and member structures still go through cafebabe afterwards.
+fn without_class_attributes(bytes: &[u8]) -> Option<Vec<u8>> {
+    fn take<'a>(bytes: &'a [u8], pos: &mut usize, count: usize) -> Option<&'a [u8]> {
+        let end = pos.checked_add(count)?;
+        let slice = bytes.get(*pos..end)?;
+        *pos = end;
+        Some(slice)
+    }
+    fn u2(bytes: &[u8], pos: &mut usize) -> Option<usize> {
+        Some(u16::from_be_bytes(take(bytes, pos, 2)?.try_into().ok()?) as usize)
+    }
+    if bytes.get(..4)? != [0xCA, 0xFE, 0xBA, 0xBE] { return None; }
+    let mut pos = 8;
+    let count = u2(bytes, &mut pos)?;
+    let mut index = 1;
+    while index < count {
+        let tag = *take(bytes, &mut pos, 1)?.first()?;
+        let size = match tag {
+            1 => u2(bytes, &mut pos)?,
+            3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => 4,
+            5 | 6 => { index += 1; 8 },
+            7 | 8 | 16 | 19 | 20 => 2,
+            15 => 3,
+            _ => return None,
+        };
+        take(bytes, &mut pos, size)?;
+        index += 1;
+    }
+    take(bytes, &mut pos, 6)?; // class flags, this and super
+    let interfaces = u2(bytes, &mut pos)?;
+    take(bytes, &mut pos, interfaces.checked_mul(2)?)?;
+    // Fields then methods, preserving all member attributes.
+    for _ in 0..2 {
+        let members = u2(bytes, &mut pos)?;
+        for _ in 0..members {
+            take(bytes, &mut pos, 6)?;
+            let attributes = u2(bytes, &mut pos)?;
+            for _ in 0..attributes {
+                take(bytes, &mut pos, 2)?;
+                let size = u32::from_be_bytes(take(bytes, &mut pos, 4)?.try_into().ok()?) as usize;
+                take(bytes, &mut pos, size)?;
+            }
+        }
+    }
+    let prefix = pos;
+    let attributes = u2(bytes, &mut pos)?;
+    for _ in 0..attributes {
+        take(bytes, &mut pos, 2)?;
+        let size = u32::from_be_bytes(take(bytes, &mut pos, 4)?.try_into().ok()?) as usize;
+        take(bytes, &mut pos, size)?;
+    }
+    if pos != bytes.len() { return None; }
+    let mut copy = bytes[..prefix].to_vec();
+    copy.extend_from_slice(&[0, 0]); // class attributes only
+    Some(copy)
+}
+
 /// Разбирает один .class. `None`, если файл битый или это не class-файл.
 pub(crate) fn parse(bytes: &[u8]) -> Option<ClassData> {
-    let cf = cafebabe::parse_class(bytes).ok()?;
+    let mut options = cafebabe::ParseOptions::default();
+    options.parse_bytecode(false);
+    let fallback;
+    let (cf, partial_annotations) = match cafebabe::parse_class_with_options(bytes, &options) {
+        Ok(cf) => (cf, false),
+        Err(e) if e.to_string().starts_with("Invalid classinfo descriptor") && e.to_string().ends_with("of class") => {
+            fallback = without_class_attributes(bytes)?;
+            (cafebabe::parse_class_with_options(&fallback, &options).ok()?, true)
+        }
+        Err(_) => return None,
+    };
     let mut data = ClassData {
+        partial_annotations,
         name: cf.this_class.to_string(),
         interfaces: cf.interfaces.iter().map(|s| s.to_string()).collect(),
         ..ClassData::default()
     };
 
-    let mut seen_strings: HashSet<String> = HashSet::new();
-    let mut push_string = |s: &str, out: &mut Vec<String>| {
-        if seen_strings.insert(s.to_string()) {
-            out.push(s.to_string());
-        }
-    };
+    let mut seen_strings = HashSet::new();
+    let mut seen_classes = HashSet::new();
 
     for item in cf.constantpool_iter() {
         use cafebabe::constant_pool::{ConstantPoolItem, LiteralConstant};
         match item {
             ConstantPoolItem::ClassInfo(name) => {
-                push_string(&name, &mut data.class_refs);
+                if seen_classes.insert(name.to_string()) { data.class_refs.push(name.to_string()); }
             }
             ConstantPoolItem::LiteralConstant(LiteralConstant::String(s)) => {
                 if data.strings.len() < MAX_STRINGS {
-                    push_string(&s, &mut data.strings);
+                    if seen_strings.insert(s.to_string()) { data.strings.push(s.to_string()); }
                 }
             }
             ConstantPoolItem::LiteralConstant(LiteralConstant::Integer(v)) => {
@@ -108,6 +178,32 @@ pub(crate) fn parse(bytes: &[u8]) -> Option<ClassData> {
         }
     }
 
+    use cafebabe::attributes::{AnnotationElementValue as Value, AttributeData};
+    fn targets(value: &Value<'_>, out: &mut Vec<String>) {
+        match value {
+            Value::ClassLiteral { class_name } | Value::StringConstant(class_name) => {
+                out.push(class_name.replace('.', "/"));
+            }
+            Value::ArrayValue(values) => for v in values { targets(v, out); },
+            _ => {}
+        }
+    }
+    for attr in &cf.attributes {
+        let annotations = match &attr.data {
+            AttributeData::RuntimeVisibleAnnotations(a) | AttributeData::RuntimeInvisibleAnnotations(a) => a,
+            _ => continue,
+        };
+        for annotation in annotations {
+            if annotation.type_descriptor.to_string() == "Lorg/spongepowered/asm/mixin/Mixin;" {
+                for element in &annotation.elements {
+                    if matches!(element.name.as_ref(), "value" | "targets") {
+                        targets(&element.value, &mut data.mixin_targets);
+                    }
+                }
+            }
+        }
+    }
+
     for m in &cf.methods {
         if m.access_flags.contains(cafebabe::MethodAccessFlags::NATIVE) {
             data.native_methods += 1;
@@ -121,6 +217,21 @@ pub(crate) fn parse(bytes: &[u8]) -> Option<ClassData> {
 mod tests {
     use crate::scanner::synthetic::{jar, ClassBuilder};
     use super::*;
+
+    #[test]
+    fn invalid_class_annotation_retains_constant_pool_evidence() {
+        let mut bytes = ClassBuilder::new("fixture/Main").mixin("fixture/Target")
+            .string("fixture sentinel").build();
+        let descriptor = b"Lfixture/Target;";
+        let at = bytes.windows(descriptor.len()).position(|w| w == descriptor).unwrap();
+        bytes[at] = b'X'; // malformed class annotation only; no executable code
+        let parsed = parse(&bytes).expect("recover constant pool");
+        assert!(parsed.partial_annotations);
+        assert_eq!(parsed.strings, vec!["fixture sentinel"]);
+        assert!(parsed.mixin_targets.is_empty());
+        bytes.pop();
+        assert!(parse(&bytes).is_none());
+    }
 
     #[test]
     fn parses_strings_and_method_refs() {

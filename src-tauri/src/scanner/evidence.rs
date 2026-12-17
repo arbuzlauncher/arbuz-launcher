@@ -37,7 +37,7 @@ fn read_entry(entry: &mut zip::read::ZipFile<'_>, max: u64) -> Option<Vec<u8>> {
         return None;
     }
     let mut buf = Vec::with_capacity(entry.size() as usize);
-    match entry.read_to_end(&mut buf) {
+    match entry.take(max.saturating_add(1)).read_to_end(&mut buf) {
         Ok(_) if buf.len() as u64 <= max => Some(buf),
         _ => None,
     }
@@ -59,6 +59,7 @@ fn parse_manifest(raw: &[u8]) -> BTreeMap<String, String> {
         if let Some((k, v)) = current.take() {
             out.insert(k, v);
         }
+        if line.is_empty() { break; }
         if let Some((name, value)) = line.split_once(':') {
             current = Some((name.trim().to_string(), value.trim().to_string()));
         }
@@ -72,21 +73,27 @@ fn parse_manifest(raw: &[u8]) -> BTreeMap<String, String> {
 /// Собирает улики из байтов jar.
 pub(crate) fn evidence_from_bytes(bytes: &[u8], limits: &Limits) -> JarEvidence {
     let mut ev = JarEvidence::default();
-    if bytes.len() as u64 > limits.max_jar_bytes {
+    collect(bytes, limits, &mut ev, 0, &mut 0, &mut 0);
+    ev
+}
+
+fn collect(bytes: &[u8], limits: &Limits, ev: &mut JarEvidence, depth: usize, entries_seen: &mut usize, parsed_bytes: &mut u64) {
+    if bytes.len() as u64 > limits.max_jar_bytes || depth > 4 {
         ev.over_limits = true;
-        return ev;
+        return;
     }
     let cursor = std::io::Cursor::new(bytes);
     let mut z = match zip::ZipArchive::new(cursor) {
         Ok(z) => z,
         Err(_) => {
             ev.zip_error = true;
-            return ev;
+            return;
         }
     };
-    if z.len() as usize > limits.max_entries {
+    *entries_seen = entries_seen.saturating_add(z.len());
+    if *entries_seen > limits.max_entries {
         ev.over_limits = true;
-        return ev;
+        return;
     }
 
     for i in 0..z.len() {
@@ -101,15 +108,28 @@ pub(crate) fn evidence_from_bytes(bytes: &[u8], limits: &Limits) -> JarEvidence 
             continue;
         }
         let name = entry.name().replace('\\', "/");
-        ev.total_uncompressed += entry.size();
+        ev.total_uncompressed = ev.total_uncompressed.saturating_add(entry.size());
         if ev.total_uncompressed > limits.max_uncompressed_bytes {
             ev.over_limits = true;
-            return ev;
+            return;
         }
         ev.entries.push(name.clone());
 
-        if name.ends_with(".class") {
-            if ev.classes.len() >= limits.max_classes {
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".class") || lower.ends_with(".jar") {
+            *parsed_bytes = parsed_bytes.saturating_add(entry.size());
+            if *parsed_bytes > 256 * 1024 * 1024 { ev.over_limits = true; return; }
+        }
+        if lower.ends_with(".jar") {
+            match read_entry(&mut entry, limits.max_jar_bytes.min(128 * 1024 * 1024)) {
+                Some(data) => collect(&data, limits, ev, depth + 1, entries_seen, parsed_bytes),
+                None => ev.over_limits = true,
+            }
+            if ev.over_limits { return; }
+            continue;
+        }
+        if lower.ends_with(".class") {
+            if ev.classes.len() + ev.broken_classes >= limits.max_classes {
                 ev.over_limits = true;
                 continue;
             }
@@ -122,6 +142,7 @@ pub(crate) fn evidence_from_bytes(bytes: &[u8], limits: &Limits) -> JarEvidence 
             }
             continue;
         }
+        if depth != 0 { continue; }
         match name.as_str() {
             "META-INF/MANIFEST.MF" => {
                 if let Some(data) = read_entry(&mut entry, 1024 * 1024) {
@@ -142,7 +163,6 @@ pub(crate) fn evidence_from_bytes(bytes: &[u8], limits: &Limits) -> JarEvidence 
             _ => {}
         }
     }
-    ev
 }
 
 #[cfg(test)]
@@ -176,6 +196,16 @@ mod tests {
         assert!(ev.mod_json.is_some());
         assert!(!ev.over_limits);
         assert!(!ev.zip_error);
+    }
+
+    #[test]
+    fn nested_jar_classes_are_scanned() {
+        let nested = jar(&[("a/A.class".into(), ClassBuilder::new("a/A").string("nested").build())]);
+        let bytes = jar(&[("META-INF/jars/dependency.jar".into(), nested)]);
+        let ev = evidence_from_bytes(&bytes, &limits());
+        assert_eq!(ev.classes.len(), 1);
+        assert_eq!(ev.classes[0].strings, vec!["nested"]);
+        assert!(!ev.over_limits);
     }
 
     #[test]

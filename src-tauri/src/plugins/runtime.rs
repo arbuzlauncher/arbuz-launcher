@@ -564,6 +564,7 @@ fn blocking_client(plugin: &str) -> PyResult<reqwest::blocking::Client> {
     require(plugin, "network")?;
     let mut builder = reqwest::blocking::Client::builder()
         .user_agent("ArbuzLauncher-Plugin/1.0")
+        .redirect(crate::http::redirect_policy(true))
         .timeout(std::time::Duration::from_secs(30));
     builder = builder.proxy(reqwest::Proxy::custom(crate::state::manual_proxy_for));
     builder
@@ -591,9 +592,34 @@ fn http_result(resp: reqwest::blocking::Response) -> PyResult<String> {
         .iter()
         .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.to_string(), s.to_string())))
         .collect::<std::collections::HashMap<String, String>>();
-    let body = resp.text().unwrap_or_default();
-    let body = body.chars().take(5 * 1024 * 1024).collect::<String>();
+    let body = bounded_http_body(resp)
+        .map_err(|e| PyRuntimeError::new_err(format!("HTTP: {e}")))?;
     Ok(json!({ "status": status, "ok": ok, "body": body, "headers": headers }).to_string())
+}
+
+/// Limit decompressed bytes while reading, not after allocating the whole body.
+fn bounded_http_body(resp: impl std::io::Read) -> std::io::Result<String> {
+    use std::io::Read;
+    const MAX_BODY: u64 = 5 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    resp.take(MAX_BODY + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BODY {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData, "HTTP response is too large",
+        ));
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[cfg(test)]
+mod http_body_tests {
+    use super::bounded_http_body;
+
+    #[test]
+    fn plugin_http_body_is_bounded() {
+        assert_eq!(bounded_http_body(&b"ok"[..]).unwrap(), "ok");
+        assert!(bounded_http_body(std::io::repeat(b'x')).is_err());
+    }
 }
 
 #[pyfunction]

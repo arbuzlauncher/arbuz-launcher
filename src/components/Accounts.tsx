@@ -55,11 +55,17 @@ export function Accounts() {
     });
     if (!ok) return;
     try {
+      await flushConfig();
       await api.removeAccount(a.id);
       const list = await api.listAccounts();
       const st = useStore.getState();
-      st.set({ accounts: list });
-      if (st.config.activeAccount === a.id) st.setConfig({ ...st.config, activeAccount: null });
+      st.set({
+        accounts: list,
+        config: {
+          ...st.config,
+          activeAccount: st.config.activeAccount === a.id ? list[0]?.id ?? null : st.config.activeAccount,
+        },
+      });
     } catch (e) {
       useStore.getState().toastMsg(String(e));
     }

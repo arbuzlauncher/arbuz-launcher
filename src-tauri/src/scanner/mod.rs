@@ -5,8 +5,8 @@
 //! jar автоматически сканируется заново), хеш, найденный в каталогах, снижает
 //! score, но hard-находки правил 1–5 не гасятся. Перед запуском игры стоит
 //! «гейт»: в обычном режиме блокирует только danger, в усиленном — ещё и
-//! моментальные красные флаги, в параноидальном — всё, кроме чистых известных
-//! модов (заблокированные уходят в карантин, не удаляются).
+//! моментальные красные флаги, в параноидальном — непроверенное происхождение и значимые признаки; карантин только для известных
+//! вредоносных хешей.
 
 pub(crate) mod ai_note;
 pub(crate) mod cache;
@@ -32,19 +32,22 @@ use config::{ScanMode, ScannerConfig};
 use malware_db::MalwareDb;
 use rules::{Finding, Neighbors, ScanContext};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-/// Находки этих кодов блокируют запуск в усиленном режиме при любом score
-/// (ТЗ: динамическая загрузка, нативные библиотеки, обфускация, java-агент).
-const STRICT_BLOCK_CODES: &[&str] = &["r4_dynamic", "r6_native", "r7_obfuscation", "r12_agent"];
+/// Strong correlated behavior is not discounted because a file is in a catalog.
+const CORRELATED_THREAT_CODES: &[&str] = &["r2_credential_export", "r4_dynamic", "r5_download", "r13_infect"];
 
-/// В параноидальном режиме эти коды дают danger (остальные находки —
-/// suspicious, что тоже блокирует запуск).
-const PARANOID_DANGER_CODES: &[&str] = &[
-    "r4_dynamic", "r6_native", "r7_obfuscation", "r9_domain", "r12_agent", "r13_infect",
-    "r14_system_load", "r20_session_mixin", "r21_override",
-];
+/// These capabilities are common in ordinary mods and libraries. Keep them in
+/// the expandable evidence report, but never add them up as independent threats.
+fn context_only(code: &str) -> bool {
+    matches!(code,
+        "r1_ip_url" | "r2_token" | "r2_capture" | "r3_exec" | "r4_local" | "r4_unsafe" |
+        "r5_url" | "r5_download" | "r6_partial" | "r6_native" | "r6_outside" | "r6_jij" | "r7_obfuscation" |
+        "r8_encoded" | "r9_domain" | "r13_infect" | "r14_system_load" | "r14_native_methods" |
+        "r15_script" | "r16_fingerprint" | "r17_delayed" | "r18_hook" | "r19_setaccessible" |
+        "r20_session_mixin" | "r21_duplicate" | "r21_override" | "r22_no_meta" | "r22_bare")
+}
 
 /// Префиксы классов, которые мод не должен «перекрывать» (правило 21).
 const OVERRIDE_PREFIXES: &[&str] = &["net/minecraft/", "com/mojang/"];
@@ -113,38 +116,50 @@ pub(crate) fn score(
     cfg: &ScannerConfig,
 ) -> (u32, Level) {
     let t = mode.thresholds(cfg);
-    let hard_sum: i32 = findings.iter().filter(|f| f.hard).map(|f| f.weight).sum();
-    let soft_sum: i32 = findings.iter().filter(|f| !f.hard).map(|f| f.weight).sum();
+    // Multiple occurrences of one capability are evidence, not independent risks.
+    let mut weights: HashMap<&str, (i32, bool)> = HashMap::new();
+    for f in findings {
+        let entry = weights.entry(f.code.as_str()).or_default();
+        if f.hard && !entry.1 {
+            *entry = (f.weight, true);
+        } else if f.hard == entry.1 {
+            entry.0 = entry.0.max(f.weight);
+        }
+    }
+    let hard_sum: i32 = weights.values().filter(|v| v.1).map(|v| v.0).sum();
+    let meaningful_soft: i32 = weights.iter()
+        .filter(|(code, v)| !v.1 && !context_only(code)).map(|(_, v)| v.0).sum();
+    // Soft supporting context is bounded as a family: JNI, Unsafe, process
+    // creation and other common capabilities cannot jointly manufacture a threat.
+    let context: i32 = weights.iter()
+        .filter(|(code, v)| !v.1 && context_only(code)).map(|(_, v)| v.0).sum::<i32>().min(14);
+    let critical = findings.iter().any(|f| matches!(f.code.as_str(), "r11_hash" | "r6_unreadable" | "r6_limits" | "r6_traversal"));
+    let correlated = findings.iter().any(|f| f.hard && CORRELATED_THREAT_CODES.contains(&f.code.as_str()));
+    let has_hard = weights.values().any(|v| v.1);
 
-    let mut total = hard_sum + soft_sum;
+    let mut total = hard_sum + meaningful_soft + context;
     if known_hash {
-        // Хеш из каталога снижает score, но не ниже суммы hard-находок:
-        // правила 1–5 не гасятся известностью мода.
-        total -= t.modrinth_known_bonus;
-        total = total.max(hard_sum);
+        total = (total - t.modrinth_known_bonus).max(hard_sum);
     } else {
         total += t.modrinth_unknown_penalty;
     }
+    let total = if critical || correlated { total.max(t.danger) } else { total };
     let total = total.clamp(0, 100) as u32;
 
-    let level = match mode {
+    let level = if critical || correlated { Level::Danger } else { match mode {
         ScanMode::Paranoid => {
-            if findings.is_empty() && known_hash {
-                Level::Ok
-            } else if !known_hash
-                || findings
-                    .iter()
-                    .any(|f| f.hard || PARANOID_DANGER_CODES.contains(&f.code.as_str()))
-            {
+            // Origin policy is separate from malware evidence: unknown files
+            // require review, but are NOT labelled dangerous solely for that.
+            if has_hard && hard_sum >= cfg.thresholds.strict.danger {
                 Level::Danger
-            } else {
+            } else if !known_hash || has_hard || meaningful_soft > 0 {
                 Level::Suspicious
+            } else {
+                Level::Ok
             }
         }
-        ScanMode::Strict => {
-            if findings.iter().any(|f| STRICT_BLOCK_CODES.contains(&f.code.as_str()))
-                || total >= t.danger as u32
-            {
+        ScanMode::Strict | ScanMode::Normal => {
+            if total >= t.danger as u32 && has_hard {
                 Level::Danger
             } else if total >= t.suspicious as u32 {
                 Level::Suspicious
@@ -152,16 +167,8 @@ pub(crate) fn score(
                 Level::Ok
             }
         }
-        ScanMode::Normal => {
-            if total >= t.danger as u32 {
-                Level::Danger
-            } else if total >= t.suspicious as u32 {
-                Level::Suspicious
-            } else {
-                Level::Ok
-            }
-        }
-    };
+    }};
+
     (total, level)
 }
 
@@ -175,7 +182,7 @@ async fn load_config() -> ScannerConfig {
         .await
         .unwrap_or_default();
     if cfg.whitelist_domains.is_empty() {
-        cfg = ScannerConfig::with_default_whitelist();
+        cfg.whitelist_domains = ScannerConfig::with_default_whitelist().whitelist_domains;
     }
     cfg.sanitize();
     cfg
@@ -196,30 +203,38 @@ pub(crate) fn effective_mode(global: &str, instance: Option<&str>) -> ScanMode {
 #[serde(rename_all = "camelCase", default)]
 struct InstanceScanner {
     /// Разрешённые файлы: `mods/foo.jar`.
-    allowed: BTreeSet<String>,
+    allowed_hashes: BTreeMap<String, String>,
 }
 
-async fn load_allowed(id: &str) -> BTreeSet<String> {
+async fn load_allowed(id: &str) -> BTreeMap<String, String> {
     let sc: InstanceScanner = store::read_json(&paths::instance_scanner_json(id))
         .await
         .unwrap_or_default();
-    sc.allowed
+    sc.allowed_hashes
 }
 
 /// Добавляет или убирает файл из ручных исключений инстанса.
-pub async fn allow_mod(id: &str, file: &str, allow: bool) -> Res<()> {
+pub async fn allow_mod(id: &str, file: &str, allow: bool, sha256: Option<&str>) -> Res<()> {
     paths::validate_instance_id(id)?;
     let file = file.replace('\\', "/");
-    if file.is_empty() || file.contains("..") {
+    let rel = crate::content::safe_rel(&file).filter(|rel| crate::content::rel_slash(rel) == file);
+    if rel.is_none() {
         return err("Некорректный путь файла");
     }
     let mut sc: InstanceScanner = store::read_json(&paths::instance_scanner_json(id))
         .await
         .unwrap_or_default();
     if allow {
-        sc.allowed.insert(file);
+        let expected = sha256.filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| AppError::Msg("Обновите отчёт сканера".into()))?;
+        let game = paths::instance_minecraft_dir(id);
+        let src = game.join(rel.unwrap());
+        if !src.canonicalize()?.starts_with(game.canonicalize()?) || !quarantine::matches_hash(&src, expected) {
+            return err("Файл изменился, повторите сканирование");
+        }
+        sc.allowed_hashes.insert(file, expected.to_ascii_lowercase());
     } else {
-        sc.allowed.remove(&file);
+        sc.allowed_hashes.remove(&file);
     }
     store::write_json_atomic(&paths::instance_scanner_json(id), &sc).await
 }
@@ -283,20 +298,22 @@ async fn scan_dirs(
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     for d in dirs {
         collect_archives(d, game, &mut files);
-        if !d.ends_with("datapacks") {
-            let saves = game.join("saves");
-            if let Ok(rd) = std::fs::read_dir(&saves) {
-                for w in rd.flatten() {
-                    collect_archives(&w.path().join("datapacks"), game, &mut files);
-                }
+    }
+    if dirs.iter().any(|d| d.ends_with("datapacks")) {
+        let saves = game.join("saves");
+        if let Ok(rd) = std::fs::read_dir(&saves) {
+            for w in rd.flatten() {
+                collect_archives(&w.path().join("datapacks"), game, &mut files);
             }
         }
     }
     files.sort();
+    files.dedup();
 
     // 2. Чтение + хеши + улики + правила (без 21); кэш — без повторного
     //    разбора. Тяжёлое — в blocking-потоке, по одному файлу за раз.
     let mut scanned: Vec<Scanned> = Vec::new();
+    let analysis_key = cache::analysis_key(cfg, db);
     for (rel, path) in &files {
         let lim = cfg.limits;
         let p = path.clone();
@@ -304,17 +321,36 @@ async fn scan_dirs(
         let db2 = db.clone();
         let cfg2 = cfg.clone();
         let cache_dir2 = cache_dir.to_path_buf();
+        let analysis_key = analysis_key.clone();
         let done = tokio::task::spawn_blocking(move || -> Scanned {
-            let Ok(bytes) = std::fs::read(&p) else {
-                return Scanned {
-                    entry: CacheEntry::from_findings(&rel2, "", "", Vec::new(), Vec::new()),
+            use std::io::Read;
+            let incomplete = |code: &str, what: &str| Scanned {
+                    entry: CacheEntry::from_findings(&rel2, "", "", vec![FindingDto {
+                        rule: "R6".into(), code: code.into(), weight: 100, hard: true,
+                        place: rel2.clone(), what: what.into(),
+                    }], Vec::new()),
                     from_cache: false,
                     offline: false,
                     neighbor_findings: Vec::new(),
                 };
+            let Ok(file) = std::fs::File::open(&p) else {
+                return incomplete("r6_unreadable", "Не удалось открыть файл");
             };
+            let Ok(meta) = file.metadata() else {
+                return incomplete("r6_unreadable", "Не удалось прочитать метаданные файла");
+            };
+            if meta.len() > lim.max_jar_bytes {
+                return incomplete("r6_limits", "Размер файла превышает лимит сканера");
+            }
+            let mut bytes = Vec::new();
+            if file.take(lim.max_jar_bytes + 1).read_to_end(&mut bytes).is_err() {
+                return incomplete("r6_unreadable", "Не удалось прочитать файл");
+            }
+            if bytes.len() as u64 > lim.max_jar_bytes {
+                return incomplete("r6_limits", "Размер файла превышает лимит сканера");
+            }
             let (sha256, sha1) = cache::hashes(&bytes);
-            if let Some(mut entry) = cache::load(&cache_dir2, &sha256) {
+            if let Some(mut entry) = cache::load(&cache_dir2, &sha256).filter(|e| e.analysis_key == analysis_key) {
                 entry.file = rel2.clone();
                 return Scanned {
                     entry,
@@ -326,19 +362,21 @@ async fn scan_dirs(
             let ev = evidence::evidence_from_bytes(&bytes, &lim);
             let ctx = ScanContext {
                 malware_indicators: db2.indicators.clone(),
-                known_malware: db2.hashes.iter().any(|h| h == &sha256),
+                known_malware: db2.hashes.iter().any(|h| h.eq_ignore_ascii_case(&sha256)),
                 neighbors: None,
             };
             let findings = rules::analyze(&ev, &ctx, &cfg2);
             let mut classes: Vec<String> = ev.classes.iter().map(|c| c.name.clone()).collect();
             classes.truncate(MAX_CACHED_CLASSES);
-            let entry = CacheEntry::from_findings(
+            let mut entry = CacheEntry::from_findings(
                 &rel2,
                 &sha256,
                 &sha1,
                 findings.iter().map(|f| f.to_dto()).collect(),
                 classes,
             );
+            entry.analysis_key = analysis_key;
+            entry.fingerprint = cache::curseforge_fingerprint(&bytes);
             cache::save(&cache_dir2, &entry);
             Scanned {
                 entry,
@@ -348,8 +386,15 @@ async fn scan_dirs(
             }
         })
         .await;
-        if let Ok(s) = done {
-            scanned.push(s);
+        match done {
+            Ok(s) => scanned.push(s),
+            Err(_) => scanned.push(Scanned {
+                entry: CacheEntry::from_findings(rel, "", "", vec![FindingDto {
+                    rule: "R6".into(), code: "r6_unreadable".into(), weight: 100, hard: true,
+                    place: rel.clone(), what: "Сканирование файла завершилось ошибкой".into(),
+                }], Vec::new()),
+                from_cache: false, offline: false, neighbor_findings: Vec::new(),
+            }),
         }
     }
 
@@ -358,7 +403,7 @@ async fn scan_dirs(
         let idx: Vec<usize> = scanned
             .iter()
             .enumerate()
-            .filter(|(_, s)| !s.from_cache && !s.entry.sha256.is_empty())
+            .filter(|(_, s)| !s.entry.sha256.is_empty() && !s.entry.lookup_fresh(cf_key.is_some()))
             .map(|(i, _)| i)
             .collect();
         use futures_util::stream::{self, StreamExt};
@@ -367,8 +412,9 @@ async fn scan_dirs(
                 let e = &scanned[i].entry;
                 let sha1 = e.sha1.clone();
                 let key = cf_key.map(str::to_string);
+                let fingerprint = e.fingerprint;
                 async move {
-                    let r = lookup::by_hash(http, &sha1, key.as_deref()).await;
+                    let r = lookup::by_hash(http, &sha1, fingerprint, key.as_deref()).await;
                     (i, r)
                 }
             })
@@ -381,6 +427,9 @@ async fn scan_dirs(
                 e.modrinth_found = r.modrinth_found;
                 e.modrinth_project = r.modrinth_project.clone();
                 e.curseforge_found = r.curseforge_found;
+                e.lookup_offline = r.offline;
+                e.lookup_cf = cf_key.is_some();
+                e.lookup_at = cache::now_secs();
             }
             scanned[i].offline = r.offline;
             cache::save(cache_dir, &scanned[i].entry.clone());
@@ -389,38 +438,29 @@ async fn scan_dirs(
 
     // 4. Правила 21: дубли классов между модами и перекрытие классов игры.
     let mut owner: HashMap<&str, usize> = HashMap::new();
-    let mut dupes: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); scanned.len()];
-    let mut overrides: Vec<BTreeSet<String>> = vec![BTreeSet::new(); scanned.len()];
+    let mut neighbors: Vec<Neighbors> = (0..scanned.len()).map(|_| Neighbors::default()).collect();
     for (i, s) in scanned.iter().enumerate() {
         for class in &s.entry.classes {
-            if OVERRIDE_PREFIXES.iter().any(|p| class.starts_with(p)) {
-                overrides[i].insert(class.clone());
+            if OVERRIDE_PREFIXES.iter().any(|p| class.starts_with(p)) && neighbors[i].overrides.len() < 3
+                && !neighbors[i].overrides.contains(class) {
+                neighbors[i].overrides.push(class.clone());
             }
             if let Some(&j) = owner.get(class.as_str()) {
-                dupes[i].insert(j);
-                dupes[j].insert(i);
+                if j != i {
+                    for (from, other) in [(i, j), (j, i)] {
+                        let dup = &mut neighbors[from].duplicated;
+                        if dup.len() < 3 && !dup.iter().any(|(x, _)| x == class) {
+                            dup.push((class.clone(), scanned[other].entry.file.clone()));
+                        }
+                    }
+                }
             } else {
                 owner.insert(class.as_str(), i);
             }
         }
     }
     let mut neighbor_findings: Vec<Vec<Finding>> = vec![Vec::new(); scanned.len()];
-    for (i, s) in scanned.iter().enumerate() {
-        let mut nb = Neighbors::default();
-        for j in &dupes[i] {
-            for c in &scanned[*j].entry.classes {
-                if s.entry.classes.contains(c) && !nb.duplicated.iter().any(|(x, _)| x == c) {
-                    nb.duplicated.push((c.clone(), scanned[*j].entry.file.clone()));
-                    if nb.duplicated.len() >= 3 {
-                        break;
-                    }
-                }
-            }
-            if nb.duplicated.len() >= 3 {
-                break;
-            }
-        }
-        nb.overrides = overrides[i].iter().take(3).cloned().collect();
+    for (i, nb) in neighbors.into_iter().enumerate() {
         if !nb.duplicated.is_empty() || !nb.overrides.is_empty() {
             let ctx = ScanContext {
                 malware_indicators: Vec::new(),
@@ -462,7 +502,7 @@ async fn scan_dirs(
                 findings,
                 known_hash: known,
                 modrinth_project: s.entry.modrinth_project.clone(),
-                offline_lookup: s.offline,
+                offline_lookup: s.offline || s.entry.lookup_offline,
                 allowed: false,
             }
         })
@@ -517,7 +557,8 @@ pub async fn scan_instance(
     .await;
     let allowed = load_allowed(id).await;
     for r in &mut reports {
-        r.allowed = allowed.contains(&r.file);
+        r.allowed = allowed.get(&r.file).is_some_and(|h| h == &r.sha256)
+            && !r.findings.iter().any(|f| matches!(f.code.as_str(), "r11_hash" | "r6_unreadable" | "r6_limits" | "r6_traversal"));
     }
     reports.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.file.cmp(&b.file)));
     Ok(reports)
@@ -526,7 +567,7 @@ pub async fn scan_instance(
 /// Гейт перед запуском: сканирует контент и решает, пускать ли игру.
 /// `Err` — запуск остановлен с перечнем файлов; в параноидальном режиме
 /// заблокированные файлы переносятся в карантин.
-pub async fn launch_gate(state: &crate::state::AppState, id: &str) -> Res<()> {
+pub async fn launch_gate(state: &crate::state::AppState, id: &str, scan_override: bool) -> Res<()> {
     let enabled = state.config.lock().await.scanner_enabled;
     if !enabled {
         return Ok(());
@@ -537,12 +578,12 @@ pub async fn launch_gate(state: &crate::state::AppState, id: &str) -> Res<()> {
         let inst_mode = store::read_instance(id).await.ok().and_then(|i| i.scanner_mode);
         effective_mode(&g.scanner_mode, inst_mode.as_deref())
     };
-    let allowed: BTreeSet<String> = load_allowed(id).await;
 
     let blocked: Vec<&ModReport> = reports
         .iter()
         .filter(|r| {
-            !allowed.contains(&r.file)
+            !r.allowed
+                && (!scan_override || mode == ScanMode::Paranoid || r.findings.iter().any(|f| matches!(f.code.as_str(), "r11_hash" | "r6_unreadable" | "r6_limits" | "r6_traversal")))
                 && r.level != Level::Ok
                 && (mode == ScanMode::Paranoid || r.level == Level::Danger)
         })
@@ -552,29 +593,37 @@ pub async fn launch_gate(state: &crate::state::AppState, id: &str) -> Res<()> {
     }
 
     // Параноидальный режим: переносим заблокированное в карантин.
+    let mut quarantined = 0;
     if mode == ScanMode::Paranoid {
         let game = paths::instance_minecraft_dir(id);
         let qdir = paths::instance_quarantine_dir(id);
         for b in &blocked {
+            if !b.findings.iter().any(|f| f.code == "r11_hash") {
+                continue;
+            }
             let src = game.join(&b.file);
-            if src.is_file() {
+            if b.file.starts_with("mods/") && quarantine::matches_hash(&src, &b.sha256) {
                 let name = src.file_name().and_then(|n| n.to_str()).unwrap_or("mod.jar");
-                let _ = quarantine::move_file(&src, &qdir, name);
+                if quarantine::move_file(&src, &qdir, name).is_ok() {
+                    quarantined += 1;
+                }
             }
         }
     }
 
+    let critical = blocked.iter().any(|r| r.findings.iter().any(|f| matches!(f.code.as_str(), "r11_hash" | "r6_unreadable" | "r6_limits" | "r6_traversal")));
     let list: Vec<String> = blocked
         .iter()
         .map(|b| format!("{} — {}, score {}", b.name, b.level.label(), b.score))
         .collect();
-    let note = if mode == ScanMode::Paranoid {
-        " Файлы перенесены в папку quarantine профиля."
+    let note = if quarantined > 0 {
+        format!(" В карантин перенесено файлов: {quarantined}. Остальные не перемещались.")
     } else {
-        ""
+        String::new()
     };
+    let prefix = if critical { "Запуск заблокирован: опасный или непроверенный архив" } else { "Запуск остановлен сканером модов" };
     Err(AppError::Msg(format!(
-        "Запуск остановлен сканером модов: {}.{} Подробности — во вкладке «Сканер».",
+        "{prefix}: {}.{} Подробности — во вкладке «Сканер».",
         list.join(", "),
         note
     )))
@@ -671,6 +720,104 @@ mod tests {
         }
     }
 
+    /// Harmless class-file fixtures: constant pool only, no executable payload,
+    /// no access to accounts, network, filesystem or process execution.
+    #[test]
+    fn synthetic_threat_and_control_matrix() {
+        let cfg = ScannerConfig::with_default_whitelist();
+        let meta = ("fabric.mod.json".into(), br#"{"id":"fixture","version":"1.0","description":"inert scanner fixture"}"#.to_vec());
+        let sample = |name: &str, c: ClassBuilder| (name.to_owned(), jar(&[meta.clone(), ("fixture/Main.class".into(), c.build())]));
+        let credential = || ClassBuilder::new("fixture/Main").method_ref("net/minecraft/client/session/Session", "getAccessToken", "()Ljava/lang/String;");
+        let send = |c: ClassBuilder| c.method_ref("java/net/HttpURLConnection", "getOutputStream", "()Ljava/io/OutputStream;");
+        let cases = vec![
+            (sample("account-export", send(credential()).string("https://collector.invalid/test")), true),
+            (sample("account-file-export", send(ClassBuilder::new("fixture/Main").string("launcher_accounts.json")
+                .method_ref("java/nio/file/Files", "readAllBytes", "(Ljava/nio/file/Path;)[B")).string("https://collector.invalid/test")), true),
+            (sample("download-execute", ClassBuilder::new("fixture/Main").string("https://payload.invalid/test.exe")
+                .method_ref("java/net/URL", "openStream", "()Ljava/io/InputStream;")
+                .method_ref("java/nio/file/Files", "copy", "(Ljava/io/InputStream;Ljava/nio/file/Path;)J")
+                .method_ref("java/lang/ProcessBuilder", "start", "()Ljava/lang/Process;")), true),
+            (sample("remote-code", ClassBuilder::new("fixture/Main").string("https://payload.invalid/lib.jar")
+                .method_ref("java/net/URLClassLoader", "<init>", "([Ljava/net/URL;)V")), true),
+            (sample("archive-rewrite", ClassBuilder::new("fixture/Main").string("mods/example.jar")
+                .method_ref("java/util/zip/ZipFile", "getInputStream", "(Ljava/util/zip/ZipEntry;)Ljava/io/InputStream;")
+                .method_ref("java/util/zip/ZipOutputStream", "putNextEntry", "(Ljava/util/zip/ZipEntry;)V")), true),
+            (sample("browser-data-export", send(ClassBuilder::new("fixture/Main").string("Chrome/User Data/Login Data")
+                .method_ref("java/nio/file/Files", "readAllBytes", "(Ljava/nio/file/Path;)[B")).string("https://collector.invalid/test")), true),
+            (sample("encoded-endpoint", send(credential()).string("aHR0cHM6Ly9jb2xsZWN0b3IuaW52YWxpZC90ZXN0")), true),
+            (sample("decode-and-load", ClassBuilder::new("fixture/Main").string("fixture.class")
+                .method_ref("java/lang/Class", "getResourceAsStream", "(Ljava/lang/String;)Ljava/io/InputStream;")
+                .method_ref("java/util/Base64", "decode", "([B)[B")
+                .method_ref("java/lang/ClassLoader", "defineClass", "([BII)Ljava/lang/Class;")), true),
+            (("nested-threat".into(), jar(&[meta.clone(), ("fixture/Main.class".into(), ClassBuilder::new("fixture/Main").build()),
+                ("META-INF/jars/test.jar".into(), jar(&[("fixture/Nested.class".into(),
+                    send(ClassBuilder::new("fixture/Nested").method_ref("net/minecraft/client/session/Session", "getAccessToken", "()Ljava/lang/String;"))
+                    .string("https://collector.invalid/test").build())]))])), true),
+            (("unrelated-classes".into(), jar(&[meta.clone(), ("fixture/Main.class".into(), credential().build()),
+                ("fixture/Network.class".into(), send(ClassBuilder::new("fixture/Network")).string("https://collector.invalid/test").build())])), false),
+            (sample("decode-resource-only", ClassBuilder::new("fixture/Main").string("fixture.class")
+                .method_ref("java/lang/Class", "getResourceAsStream", "(Ljava/lang/String;)Ljava/io/InputStream;")
+                .method_ref("java/util/Base64", "decode", "([B)[B")), false),
+            (sample("account-local", credential()), false),
+            (sample("official-login", send(credential()).string("https://api.minecraftservices.com/test")), false),
+            (sample("network-only", send(ClassBuilder::new("fixture/Main")).string("https://collector.invalid/test")), false),
+            (sample("mod-updater", ClassBuilder::new("fixture/Main").string("mods/example.jar")
+                .method_ref("java/nio/file/Files", "copy", "(Ljava/io/InputStream;Ljava/nio/file/Path;)J")), false),
+            (sample("ordinary-native", ClassBuilder::new("fixture/Main").native_method("nativeCall", "()V")
+                .method_ref("java/lang/System", "loadLibrary", "(Ljava/lang/String;)V")
+                .method_ref("java/lang/Runtime", "addShutdownHook", "(Ljava/lang/Thread;)V")), false),
+            (sample("shell-compatibility-option", ClassBuilder::new("fixture/Main").string("-EncodedCommand")
+                .method_ref("java/lang/ProcessBuilder", "start", "()Ljava/lang/Process;")), false),
+            (sample("process-builder-only", ClassBuilder::new("fixture/Main")
+                .method_ref("java/lang/ProcessBuilder", "<init>", "([Ljava/lang/String;)V")), false),
+        ];
+        let mut failures = Vec::new();
+        for ((name, bytes), positive) in cases {
+            if let Ok(dir) = std::env::var("ARBUZ_FIXTURE_DIR") {
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(Path::new(&dir).join(format!("{name}.jar")), &bytes).unwrap();
+            }
+            let ev = evidence::evidence_from_bytes(&bytes, &cfg.limits);
+            assert_eq!(ev.classes.len(), if matches!(name.as_str(), "nested-threat" | "unrelated-classes") { 2 } else { 1 }, "{name}: class parse");
+            assert!(ev.classes[0].declared_methods.is_empty() || name == "ordinary-native");
+            let findings: Vec<_> = rules::analyze(&ev, &ScanContext::default(), &cfg).iter().map(Finding::to_dto).collect();
+            for known in [false, true] {
+                for mode in [ScanMode::Normal, ScanMode::Strict] {
+                    let (value, level) = score(&findings, known, mode, &cfg);
+                    eprintln!("{name} known={known} {mode:?}: {level:?} {value}");
+                    if positive && level != Level::Danger || !positive && level != Level::Ok {
+                        failures.push(format!("{name} known={known} {mode:?}: {level:?} {value}"));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn unparsed_code_is_not_reported_clean() {
+        let cfg = ScannerConfig::with_default_whitelist();
+        let bytes = jar(&[("fixture/Main.class".into(), b"not a class".to_vec())]);
+        let ev = evidence::evidence_from_bytes(&bytes, &cfg.limits);
+        let findings: Vec<_> = rules::analyze(&ev, &ScanContext::default(), &cfg).iter().map(Finding::to_dto).collect();
+        assert_eq!(score(&findings, true, ScanMode::Normal, &cfg).1, Level::Danger);
+    }
+
+    #[test]
+    fn webhook_literal_is_not_a_verdict() {
+        let cfg = ScannerConfig::with_default_whitelist();
+        let cls = ClassBuilder::new("fixture/Main").string("https://discord.com/api/webhooks/0/fixture").build();
+        let bytes = jar(&[("fixture/Main.class".into(), cls)]);
+        let ev = evidence::evidence_from_bytes(&bytes, &cfg.limits);
+        let findings: Vec<_> = rules::analyze(&ev, &ScanContext::default(), &cfg).iter().map(Finding::to_dto).collect();
+        assert!(findings.iter().any(|f| f.code == "r1_exfil"));
+        for known in [false, true] {
+            for mode in [ScanMode::Normal, ScanMode::Strict] {
+                assert_ne!(score(&findings, known, mode, &cfg).1, Level::Danger);
+            }
+        }
+    }
+
     #[test]
     fn normal_mode_score_with_modrinth_bonus() {
         let cfg = ScannerConfig::with_default_whitelist();
@@ -678,6 +825,21 @@ mod tests {
         let (sc, lv) = score(&[dto("R9", "r9_domain", 30, false)], true, ScanMode::Normal, &cfg);
         assert_eq!(sc, 0);
         assert_eq!(lv, Level::Ok);
+    }
+
+    #[test]
+    fn repeated_capability_is_not_independent_evidence() {
+        let cfg = ScannerConfig::with_default_whitelist();
+        let items = vec![dto("R3", "r3_exec", 18, false); 100];
+        assert_eq!(score(&items, true, ScanMode::Normal, &cfg), (0, Level::Ok));
+    }
+
+    #[test]
+    fn incomplete_archive_cannot_be_trusted_by_catalog_hash() {
+        let cfg = ScannerConfig::with_default_whitelist();
+        for mode in [ScanMode::Normal, ScanMode::Strict, ScanMode::Paranoid] {
+            assert_eq!(score(&[dto("R6", "r6_limits", 1, false)], true, mode, &cfg).1, Level::Danger);
+        }
     }
 
     #[test]
@@ -700,9 +862,9 @@ mod tests {
     #[test]
     fn strict_mode_instant_blocks_and_unknown_penalty() {
         let cfg = ScannerConfig::with_default_whitelist();
-        // Нативная библиотека — блок при любой находке, даже известного мода.
+        // Нативная библиотека известного мода — не доказательство угрозы.
         let (_, lv) = score(&[dto("R6", "r6_native", 20, false)], true, ScanMode::Strict, &cfg);
-        assert_eq!(lv, Level::Danger);
+        assert_eq!(lv, Level::Ok);
         // Неизвестный хеш: 6 + 20 = 26 — ниже порогов.
         let (sc, lv) = score(&[dto("R9", "r9_domain", 6, false)], false, ScanMode::Strict, &cfg);
         assert_eq!(sc, 26);
@@ -714,15 +876,15 @@ mod tests {
         let cfg = ScannerConfig::with_default_whitelist();
         assert_eq!(score(&[], true, ScanMode::Paranoid, &cfg).1, Level::Ok);
         // Неизвестный даже чистый мод заблокирован.
-        assert_eq!(score(&[], false, ScanMode::Paranoid, &cfg).1, Level::Danger);
-        // Известный с мягкой находкой — не ok.
+        assert_eq!(score(&[], false, ScanMode::Paranoid, &cfg).1, Level::Suspicious);
+        // Известный мод с обычной возможностью — ok.
         assert_eq!(
             score(&[dto("R16", "r16_fingerprint", 8, false)], true, ScanMode::Paranoid, &cfg).1,
-            Level::Suspicious
+            Level::Ok
         );
         // Известный с красным флагом — danger.
         assert_eq!(
-            score(&[dto("R4", "r4_dynamic", 30, false)], true, ScanMode::Paranoid, &cfg).1,
+            score(&[dto("R4", "r4_dynamic", 30, true)], true, ScanMode::Paranoid, &cfg).1,
             Level::Danger
         );
     }
@@ -776,7 +938,7 @@ mod tests {
         assert_eq!(reports.len(), 2, "оба мода в отчёте");
         let evil_r = reports.iter().find(|r| r.file.contains("evil")).expect("evil");
         let good_r = reports.iter().find(|r| r.file.contains("good")).expect("good");
-        assert!(evil_r.findings.iter().any(|f| f.rule == "R1" && f.hard));
+        assert!(evil_r.findings.iter().any(|f| f.rule == "R1" && !f.hard));
         assert!(evil_r.findings.iter().any(|f| f.rule == "R3"));
         // Хешей в каталогах не проверяли -> обычный режим без штрафа.
         assert!(good_r.findings.is_empty(), "чистый мод без находок: {:?}", good_r.findings);
@@ -785,7 +947,7 @@ mod tests {
         // Повторный прогон берёт находки из кэша по sha256.
         let reports2 = scan_dirs(&http, &game, &[mods], &cfg, &db, None, &cache_dir, ScanMode::Normal, false).await;
         let evil2 = reports2.iter().find(|r| r.file.contains("evil")).expect("evil2");
-        assert!(evil2.findings.iter().any(|f| f.rule == "R1" && f.hard));
+        assert!(evil2.findings.iter().any(|f| f.rule == "R1" && !f.hard));
         assert_eq!(evil2.sha256, evil_r.sha256);
 
         let _ = std::fs::remove_dir_all(&dir);

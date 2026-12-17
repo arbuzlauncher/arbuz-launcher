@@ -174,8 +174,10 @@ pub async fn offline_add(state: State<'_, AppState>, name: String) -> Res<Accoun
         return err(&msg);
     }
     let acc = crate::accounts::offline::add(&name).await?;
-    let cfg = read_config().await?;
-    *state.config.lock().await = cfg;
+    {
+        let mut guard = state.config.lock().await;
+        *guard = read_config().await?;
+    }
     crate::plugins::hook(
         "auth.account.add.after",
         serde_json::json!({ "account": &acc }),
@@ -192,8 +194,10 @@ pub async fn set_active_account(state: State<'_, AppState>, id: String) -> Res<(
         return err(&msg);
     }
     crate::accounts::set_active(&id).await?;
-    let cfg = read_config().await?;
-    *state.config.lock().await = cfg;
+    {
+        let mut guard = state.config.lock().await;
+        *guard = read_config().await?;
+    }
     crate::plugins::hook(
         "auth.account.switch.after",
         serde_json::json!({ "id": id }),
@@ -210,8 +214,10 @@ pub async fn remove_account(state: State<'_, AppState>, id: String) -> Res<()> {
         return err(&msg);
     }
     crate::accounts::remove(&id).await?;
-    let cfg = read_config().await?;
-    *state.config.lock().await = cfg;
+    {
+        let mut guard = state.config.lock().await;
+        *guard = read_config().await?;
+    }
     crate::plugins::hook(
         "auth.account.remove.after",
         serde_json::json!({ "id": id }),
@@ -232,8 +238,10 @@ pub async fn little_login(
         return err(&msg);
     }
     let acc = crate::accounts::littleskin::login(&state.http, login.trim(), &password).await?;
-    let cfg = read_config().await?;
-    *state.config.lock().await = cfg;
+    {
+        let mut guard = state.config.lock().await;
+        *guard = read_config().await?;
+    }
     crate::plugins::hook(
         "auth.login.after",
         serde_json::json!({ "provider": "littleskin", "account": &acc }),
@@ -254,8 +262,10 @@ pub async fn ely_login(
         return err(&msg);
     }
     let acc = crate::accounts::elyby::login(&state.http, login.trim(), &password).await?;
-    let cfg = read_config().await?;
-    *state.config.lock().await = cfg;
+    {
+        let mut guard = state.config.lock().await;
+        *guard = read_config().await?;
+    }
     crate::plugins::hook(
         "auth.login.after",
         serde_json::json!({ "provider": "elyby", "account": &acc }),
@@ -286,8 +296,10 @@ pub async fn ms_poll(
         serde_json::json!({ "interval": interval }),
     );
     let acc = crate::accounts::microsoft::poll(&app, &state, &device_code, interval).await?;
-    let cfg = read_config().await?;
-    *state.config.lock().await = cfg;
+    {
+        let mut guard = state.config.lock().await;
+        *guard = read_config().await?;
+    }
     crate::plugins::hook(
         "auth.login.after",
         serde_json::json!({ "provider": "microsoft", "account": &acc }),

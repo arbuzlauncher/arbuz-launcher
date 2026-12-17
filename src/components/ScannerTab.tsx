@@ -3,11 +3,11 @@
 // Формулировки — «найдены подозрительные признаки», не «вирус»: решение
 // всегда остаётся за пользователем. Карантин из параноидального режима
 // можно вернуть в mods/ или удалить отсюда.
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { api, type AiNote, type Instance, type ModReport } from '../lib/api';
 import { useT } from '../lib/i18n';
-import { askConfirm, saveInstance, useStore } from '../store';
+import { askConfirm, flushConfig, flushInstance, saveInstance, useStore } from '../store';
 import { Seg, Toggle } from './Controls';
 
 const LEVEL_LABEL: Record<string, string> = {
@@ -32,6 +32,7 @@ export function ScannerTab({ inst }: { inst: Instance }) {
   const s = useStore();
   const t = useT();
   const [reports, setReports] = useState<ModReport[] | null>(null);
+  const scanSeq = useRef(0);
   const [busy, setBusy] = useState(false);
   const [quarantine, setQuarantine] = useState<string[]>([]);
   const [openFile, setOpenFile] = useState<string | null>(null);
@@ -42,20 +43,29 @@ export function ScannerTab({ inst }: { inst: Instance }) {
   const upd = (patch: Partial<Instance>) => saveInstance({ ...inst, ...patch });
 
   const rescan = useCallback(async () => {
+    const request = ++scanSeq.current;
     setBusy(true);
     try {
+      await Promise.all([flushConfig(), flushInstance(inst.id)]);
+      if (request !== scanSeq.current) return;
       const [list, q] = await Promise.all([api.scanMods(inst.id), api.scannerQuarantine(inst.id)]);
+      if (request !== scanSeq.current) return;
       setReports(list);
       setQuarantine(q);
     } catch (e) {
-      useStore.getState().toastMsg(String(e));
+      if (request === scanSeq.current) useStore.getState().toastMsg(String(e));
     } finally {
-      setBusy(false);
+      if (request === scanSeq.current) setBusy(false);
     }
   }, [inst.id]);
 
   useEffect(() => {
+    setReports(null);
+    setQuarantine([]);
+    setOpenFile(null);
+    setAiNotes({});
     void rescan();
+    return () => { ++scanSeq.current; };
   }, [rescan, mode]);
 
   const danger = reports?.filter((r) => r.level === 'danger') ?? [];
@@ -73,7 +83,7 @@ export function ScannerTab({ inst }: { inst: Instance }) {
       : true;
     if (!ok) return;
     try {
-      await api.scannerAllowMod(inst.id, r.file, value);
+      await api.scannerAllowMod(inst.id, r.file, value, r.sha256);
       await rescan();
     } catch (e) {
       useStore.getState().toastMsg(String(e));
@@ -106,15 +116,15 @@ export function ScannerTab({ inst }: { inst: Instance }) {
   };
 
   const askAi = async (r: ModReport) => {
-    setAiNotes((n) => ({ ...n, [r.file]: null }));
+    setAiNotes((n) => ({ ...n, [r.sha256]: null }));
     try {
       const lang = useStore.getState().config.lang;
       const note = await api.aiScanNote(inst.id, r.file, lang);
-      setAiNotes((n) => ({ ...n, [r.file]: note }));
+      setAiNotes((n) => ({ ...n, [r.sha256]: note }));
     } catch (e) {
       setAiNotes((n) => {
         const copy = { ...n };
-        delete copy[r.file];
+        delete copy[r.sha256];
         return copy;
       });
       useStore.getState().toastMsg(String(e));
@@ -157,9 +167,9 @@ export function ScannerTab({ inst }: { inst: Instance }) {
         {mode === 'normal' &&
           t('Обычный: блокируется запуск только при опасных признаках; подозрительные — на ваше усмотрение.')}
         {mode === 'strict' &&
-          t('Усиленный: блокировка при подозрительных признаках, проверяются и конфиги с паков.')}
+          t('Усиленный: более строгая оценка значимых признаков; обычные возможности модов не блокируют запуск.')}
         {mode === 'paranoid' &&
-          t('Параноидальный: запуск только модов с известным хешем и без признаков; заблокированные уходят в карантин.')}
+          t('Параноидальный: проверяет происхождение и значимые признаки; неизвестный хеш требует подтверждения.')}
       </div>
 
       <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', marginTop: 18 }}>
@@ -237,7 +247,7 @@ export function ScannerTab({ inst }: { inst: Instance }) {
                     <div className="hint">{t('Причин для оценки нет — признаков не найдено.')}</div>
                   ) : (
                     <div className="hint" style={{ marginBottom: 6 }}>
-                      {t('Почему такая оценка:')}
+                      {t('Найденные признаки (веса не суммируются напрямую):')}
                     </div>
                   )}
                   {r.findings.map((f, i) => (
@@ -254,7 +264,7 @@ export function ScannerTab({ inst }: { inst: Instance }) {
                         </div>
                       </div>
                       <span className="lab" style={{ flex: 'none' }}>
-                        +{f.weight}
+                        {f.weight}
                       </span>
                     </div>
                   ))}
@@ -262,12 +272,12 @@ export function ScannerTab({ inst }: { inst: Instance }) {
                     {r.level !== 'ok' && s.config.aiScanner && (
                       <button
                         className="btn sm"
-                        disabled={aiNotes[r.file] === null}
+                        disabled={aiNotes[r.sha256] === null}
                         onClick={() => void askAi(r)}
                       >
-                        {aiNotes[r.file] === null
+                        {aiNotes[r.sha256] === null
                           ? t('ИИ думает…')
-                          : aiNotes[r.file]
+                          : aiNotes[r.sha256]
                             ? t('Обновить ИИ-заметку')
                             : t('ИИ-заметка')}
                       </button>
@@ -288,15 +298,15 @@ export function ScannerTab({ inst }: { inst: Instance }) {
                       <button className="btn sm" onClick={() => void allow(r, false)}>
                         {t('Снова проверять')}
                       </button>
-                    ) : (
+                    ) : !r.findings.some(f => ["r11_hash", "r6_unreadable", "r6_limits", "r6_traversal"].includes(f.code)) && (
                       <button className="btn sm" onClick={() => void allow(r, true)}>
                         {t('Исключить из проверок')}
                       </button>
                     )}
                   </div>
-                  {aiNotes[r.file] && (
+                  {aiNotes[r.sha256] && (
                     (() => {
-                      const n = aiNotes[r.file];
+                      const n = aiNotes[r.sha256];
                       return (
                     <div className="panel" style={{ marginTop: 10, padding: 12 }}>
                       <div className="hint" style={{ marginBottom: 4 }}>

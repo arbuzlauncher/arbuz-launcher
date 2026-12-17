@@ -19,6 +19,36 @@ fn safe_name(name: &str) -> Res<String> {
     Ok(n.to_string())
 }
 
+/// Проверка хеша непосредственно перед переносом.
+pub(crate) fn matches_hash(path: &Path, expected: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    let Ok(mut file) = std::fs::File::open(path) else { return false; };
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file, &mut hash).is_ok() && hex::encode(hash.finalize()).eq_ignore_ascii_case(expected)
+}
+
+/// Не перезаписывает существующий файл, включая гонку между проверкой и переносом.
+fn move_no_replace(src: &Path, dst: &Path) -> Res<()> {
+    match std::fs::hard_link(src, dst) {
+        Ok(()) => {},
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+        Err(_) => {
+            let mut input = std::fs::File::open(src)?;
+            let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
+            if let Err(e) = std::io::copy(&mut input, &mut output).and_then(|_| output.sync_all()) {
+                drop(output);
+                let _ = std::fs::remove_file(dst);
+                return Err(e.into());
+            }
+        }
+    }
+    if let Err(e) = std::fs::remove_file(src) {
+        let _ = std::fs::remove_file(dst);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
 /// Переносит файл в папку карантина. Если имя занято — добавляет суффикс.
 /// Возвращает имя файла в карантине.
 pub(crate) fn move_file(src: &Path, quarantine_dir: &Path, name: &str) -> Res<String> {
@@ -35,7 +65,7 @@ pub(crate) fn move_file(src: &Path, quarantine_dir: &Path, name: &str) -> Res<St
         dst = quarantine_dir.join(format!("{stem}.{i}.{ext}"));
         i += 1;
     }
-    std::fs::rename(src, &dst)?;
+    move_no_replace(src, &dst)?;
     Ok(dst.file_name().and_then(|s| s.to_str()).unwrap_or(&name).to_string())
 }
 
@@ -64,7 +94,7 @@ pub(crate) fn restore(quarantine_dir: &Path, mods_dir: &Path, name: &str) -> Res
         return err("Файла нет в карантине");
     }
     std::fs::create_dir_all(mods_dir)?;
-    std::fs::rename(&src, mods_dir.join(&name))?;
+    move_no_replace(&src, &mods_dir.join(&name))?;
     Ok(())
 }
 
@@ -124,6 +154,20 @@ mod tests {
         assert_ne!(second, "a.jar");
         assert!(q.join(&second).is_file());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_does_not_overwrite() {
+        let dir = tmp("restore_collision");
+        let mods = dir.join("mods");
+        let q = dir.join("q");
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::create_dir_all(&q).unwrap();
+        std::fs::write(mods.join("same.jar"), b"original").unwrap();
+        std::fs::write(q.join("same.jar"), b"quarantined").unwrap();
+        assert!(restore(&q, &mods, "same.jar").is_err());
+        assert_eq!(std::fs::read(mods.join("same.jar")).unwrap(), b"original");
+        assert_eq!(std::fs::read(q.join("same.jar")).unwrap(), b"quarantined");
     }
 
     #[test]

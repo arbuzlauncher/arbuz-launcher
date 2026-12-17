@@ -133,9 +133,8 @@ const SESSION_CLASSES: &[&str] = &[
     "util/session",
     "authlib/yggdrasil",
     "authlib/minecraft",
-    "network/connection",
-    "network/protocol",
-    "minecraft/client/minecraft",
+    "client/session/session",
+    "minecraft/client/user",
 ];
 
 /// Префиксы известных библиотек: классы под ними не считаются «чужими» (R6).
@@ -155,6 +154,26 @@ static RE_URL_IP: Lazy<Regex> =
 fn sig_hits(text: &str) -> Vec<&'static Sig> {
     let lower = text.to_ascii_lowercase();
     SIGS.iter().filter(|s| lower.contains(s.needle)).collect()
+}
+
+fn signature_is_hard(sig: &Sig) -> bool {
+    match sig.rule {
+        "R1" => sig.needle.contains("/api/webhooks") || sig.needle.contains("/bot")
+            || matches!(sig.needle, "iplogger" | "2no.co"),
+        "R2" => !matches!(sig.needle, "launcher_profiles.json" | "exodus" | "metamask" | "login data"),
+        "R3" => matches!(sig.needle, "powershell -enc" | "-encodedcommand" | "currentversion\\run" | "currentversion/run" | "reg add "),
+        _ => false,
+    }
+}
+
+fn public_ip_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else { return false; };
+    let Some(host) = parsed.host_str() else { return false; };
+    match host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => !(ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()),
+        Ok(std::net::IpAddr::V6(ip)) => !(ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local() || ip.is_unspecified()),
+        Err(_) => false,
+    }
 }
 
 /// Урезает длинные значения для сообщения о находке.
@@ -192,16 +211,22 @@ impl Sink {
         place: &str,
         what: String,
     ) {
-        if self.findings.len() >= MAX_FINDINGS {
+        // Keep representative evidence, not hundreds of identical hits.
+        if self.findings.iter().any(|f| f.code == code && f.place == place && f.what == what) {
             return;
         }
-        let n = self.count(rule);
-        if n >= MAX_PER_RULE {
-            // Последняя находка правила дописывает счётчик.
-            if let Some(last) = self.findings.iter_mut().filter(|f| f.rule == rule).next_back() {
-                last.what = format!("{}; и ещё находки этого типа", last.what);
+        let n = self.findings.iter().filter(|f| f.code == code).count();
+        if n >= MAX_PER_RULE || self.findings.len() >= MAX_FINDINGS {
+            // A later high-confidence hit must not disappear behind soft noise.
+            if hard {
+                if let Some(i) = self.findings.iter().position(|f| !f.hard && (n < MAX_PER_RULE || f.code == code)) {
+                    self.findings.remove(i);
+                } else {
+                    return;
+                }
+            } else {
+                return;
             }
-            return;
         }
         self.findings.push(Finding {
             rule,
@@ -269,17 +294,9 @@ fn collect_json_urls(v: &serde_json::Value, out: &mut BTreeSet<String>) {
 
 /// Хост из URL (нижний регистр) или `None`.
 fn url_host(u: &str) -> Option<String> {
-    let rest = u
-        .strip_prefix("https://")
-        .or_else(|| u.strip_prefix("http://"))
-        .or_else(|| u.strip_prefix("HTTPS://"))
-        .or_else(|| u.strip_prefix("HTTP://"))?;
-    let host = rest.split(['/', '?', '#', ':']).next()?;
-    let host = host.trim_end_matches('.');
-    if host.is_empty() {
-        return None;
-    }
-    Some(host.to_ascii_lowercase())
+    let parsed = reqwest::Url::parse(u).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") { return None; }
+    Some(parsed.host_str()?.trim_end_matches('.').to_ascii_lowercase())
 }
 
 /// Хост допущен: точное совпадение или поддомен белого списка.
@@ -315,7 +332,7 @@ fn writes_files(c: &ClassData) -> bool {
     c.method_calls.iter().any(|m| {
         m.class == "java/io/FileOutputStream"
             || m.class == "java/io/RandomAccessFile"
-            || m.class == "java/util/zip/ZipOutputStream"
+            || matches!(m.class.as_str(), "java/util/zip/ZipOutputStream" | "java/util/jar/JarOutputStream")
             || (m.class == "java/nio/file/Files" && matches!(m.name.as_str(), "write" | "copy" | "newOutputStream" | "writeString"))
     })
 }
@@ -323,7 +340,61 @@ fn writes_files(c: &ClassData) -> bool {
 /// Класс запускает процессы (правило 3).
 fn runs_processes(c: &ClassData) -> bool {
     c.method_calls.iter().any(|m| {
-        m.class == "java/lang/ProcessBuilder" || (m.class == "java/lang/Runtime" && m.name == "exec")
+        (m.class == "java/lang/ProcessBuilder" && matches!(m.name.as_str(), "start" | "startPipeline")) || (m.class == "java/lang/Runtime" && m.name == "exec")
+    })
+}
+
+/// Ссылка на сетевую отправку (не просто URL или создание клиента).
+fn network_send(c: &ClassData) -> bool {
+    c.method_calls.iter().any(|m| {
+        (matches!(m.class.as_str(), "java/net/URLConnection" | "java/net/HttpURLConnection" | "javax/net/ssl/HttpsURLConnection" | "java/net/Socket")
+            && m.name == "getOutputStream")
+        || (m.class == "java/net/http/HttpClient" && matches!(m.name.as_str(), "send" | "sendAsync"))
+        || (m.class.ends_with("Request$Builder") && matches!(m.name.as_str(), "post" | "put" | "patch"))
+    })
+}
+
+fn credential_accessor(c: &ClassData) -> bool {
+    c.method_calls.iter().any(|m| {
+        matches!(m.name.as_str(), "getAccessToken" | "getToken")
+            && (m.class.starts_with("com/mojang/authlib/") ||
+                (m.class.starts_with("net/minecraft/") && (m.class.ends_with("/Session") || m.class.ends_with("/User"))))
+    })
+}
+
+fn reads_sensitive_file(c: &ClassData) -> bool {
+    let read = c.method_calls.iter().any(|m| {
+        (m.class == "java/nio/file/Files" && matches!(m.name.as_str(), "readAllBytes" | "readString" | "readAllLines" | "newInputStream" | "newBufferedReader"))
+            || matches!(m.class.as_str(), "java/io/FileInputStream" | "java/io/FileReader")
+    });
+    read && c.strings.iter().any(|v| {
+        let lower = v.to_ascii_lowercase();
+        sig_hits(v).iter().any(|sig| sig.rule == "R2" && signature_is_hard(sig))
+            || (["chrome", "chromium", "firefox", "brave", "discord"].iter().any(|x| lower.contains(x))
+                && ["cookies", "login data", "local state", "local storage", "leveldb"].iter().any(|x| lower.contains(x)))
+    })
+}
+
+/// Known authentication endpoints are not in themselves evidence of exfiltration.
+/// This list is intentionally independent of user-configured domain allowlists.
+fn authentication_host(host: &str) -> bool {
+    matches!(host, "api.minecraftservices.com" | "sessionserver.mojang.com" |
+        "authserver.mojang.com" | "login.live.com" | "login.microsoftonline.com" |
+        "user.auth.xboxlive.com" | "xsts.auth.xboxlive.com")
+}
+
+fn has_external_endpoint(c: &ClassData) -> bool {
+    fn external(text: &str) -> bool {
+        RE_URL.find_iter(text).filter_map(|v| url_host(v.as_str()))
+            .any(|h| !authentication_host(&h))
+    }
+    c.strings.iter().any(|v| {
+        if external(v) { return true; }
+        if v.len() > 2048 { return false; }
+        // Only decode bounded constant strings; never execute the contents.
+        let decoded = if decode::looks_base64(v) { decode::base64_decode(v) }
+            else if decode::looks_hex(v) { decode::hex_decode(v) } else { None };
+        decoded.as_deref().and_then(|b| std::str::from_utf8(b).ok()).is_some_and(external)
     })
 }
 
@@ -357,7 +428,7 @@ pub(crate) fn analyze(ev: &JarEvidence, ctx: &ScanContext, cfg: &ScannerConfig) 
         for str_ in &c.strings {
             for sig in sig_hits(str_) {
                 let weight = sig_weight(sig.rule, cfg);
-                let hard = matches!(sig.rule, "R1" | "R2" | "R3");
+                let hard = false;
                 let kind = static_kind(sig.kind);
                 s.push(sig.rule, sig.code, weight, hard, &c.name, format!("{kind}: {}", trunc(str_, 80)));
             }
@@ -367,8 +438,10 @@ pub(crate) fn analyze(ev: &JarEvidence, ctx: &ScanContext, cfg: &ScannerConfig) 
     // Голые IP в URL (R1).
     for c in &ev.classes {
         for str_ in &c.strings {
-            if RE_URL_IP.is_match(str_) {
-                s.push("R1", "r1_exfil", w.exfil_channel, true, &c.name, format!("URL с IP-адресом: {}", trunc(str_, 80)));
+            for url in RE_URL.find_iter(str_) {
+                if public_ip_url(url.as_str()) {
+                    s.push("R1", "r1_ip_url", w.unknown_domain, false, &c.name, format!("URL с IP-адресом: {}", trunc(url.as_str(), 80)));
+                }
             }
         }
     }
@@ -384,10 +457,10 @@ pub(crate) fn analyze(ev: &JarEvidence, ctx: &ScanContext, cfg: &ScannerConfig) 
                 .iter()
                 .any(|x| lower.contains(x));
             if browser && creds {
-                s.push("R2", "r2_theft", w.data_theft, true, &c.name, format!("данные браузера: {}", trunc(str_, 80)));
+                s.push("R2", "r2_theft", w.data_theft, false, &c.name, format!("данные браузера: {}", trunc(str_, 80)));
             }
             if lower.contains("discord") && (lower.contains("local storage") || lower.contains("leveldb")) {
-                s.push("R2", "r2_theft", w.data_theft, true, &c.name, "хранилище Discord (Local Storage)".into());
+                s.push("R2", "r2_theft", w.data_theft, false, &c.name, "хранилище Discord (Local Storage)".into());
             }
         }
     }
@@ -395,17 +468,20 @@ pub(crate) fn analyze(ev: &JarEvidence, ctx: &ScanContext, cfg: &ScannerConfig) 
     // --- R2: скриншоты, буфер обмена, токены ---
     for c in &ev.classes {
         if c.method_calls.iter().any(|m| m.class == "java/awt/Robot" && m.name.starts_with("createScreenCapture")) {
-            s.push("R2", "r2_theft", w.data_theft, true, &c.name, "снимок экрана через java.awt.Robot".into());
+            s.push("R2", "r2_capture", w.session_token_access, false, &c.name, "снимок экрана через java.awt.Robot".into());
         }
         if c.method_calls.iter().any(|m| m.class == "java/awt/datatransfer/Clipboard" && m.name == "getContents") {
-            s.push("R2", "r2_theft", w.data_theft, true, &c.name, "чтение буфера обмена".into());
+            s.push("R2", "r2_capture", w.session_token_access, false, &c.name, "чтение буфера обмена".into());
         }
-        for m in &c.method_calls {
-            if m.name == "getAccessToken" {
-                s.push("R2", "r2_token", w.session_token_access, false, &c.name, format!("getAccessToken ({})", m.class));
-            }
-            if m.name == "getSession" && (m.class.contains("authlib") || m.class.to_ascii_lowercase().contains("session")) {
-                s.push("R2", "r2_token", w.session_token_access, false, &c.name, format!("getSession ({})", m.class));
+        let sensitive = credential_accessor(c);
+        let file = reads_sensitive_file(c);
+        if sensitive {
+            s.push("R2", "r2_token", w.session_token_access, false, &c.name, "доступ к токену игрового аккаунта".into());
+        }
+        if sensitive || file {
+            if network_send(c) && has_external_endpoint(c) {
+                s.push("R2", "r2_credential_export", w.data_theft.max(85), true, &c.name,
+                    "доступ к учётным данным и признаки отправки на внешний адрес в одном классе".into());
             }
         }
     }
@@ -430,36 +506,26 @@ pub(crate) fn analyze(ev: &JarEvidence, ctx: &ScanContext, cfg: &ScannerConfig) 
     // Сам по себе exec — приём легитимных модов (проба GPU, открытие ссылки
     // в браузере, xdg-open): мягкий вес. Жёстким делаем только комбинацию с
     // записью файлов, скачиванием или подозрительными командами.
-    let any_exec = ev
-        .classes
-        .iter()
-        .any(|c| c.method_calls.iter().any(|m| m.class == "java/lang/ProcessBuilder" || (m.class == "java/lang/Runtime" && m.name == "exec")));
-    let exec_escalation = any_exec
-        && (ev.classes.iter().any(|c| writes_files(c))
-            || urls.iter().any(|(_, u)| exec_ext(u).is_some())
-            || ev
-                .classes
-                .iter()
-                .flat_map(|c| c.strings.iter())
-                .any(|str_| sig_hits(str_).iter().any(|s| s.rule == "R3")));
-    for c in classes_calling(ev, |cl, _| cl == "java/lang/ProcessBuilder") {
-        s.push("R3", "r3_exec", w.process_exec, exec_escalation, &c.name, "запуск процессов через ProcessBuilder".into());
-    }
-    for c in classes_calling(ev, |cl, n| cl == "java/lang/Runtime" && n == "exec") {
-        s.push("R3", "r3_exec", w.process_exec, exec_escalation, &c.name, "запуск процессов через Runtime.exec".into());
+    for c in ev.classes.iter().filter(|c| runs_processes(c)) {
+        let hard = writes_files(c) && urls.iter().any(|(owner, u)| owner == &c.name && exec_ext(u).is_some());
+        s.push("R3", "r3_exec", w.process_exec, hard, &c.name, "запуск процессов через ProcessBuilder/Runtime.exec".into());
     }
 
     // --- R4: динамическая загрузка кода ---
     for c in &ev.classes {
         // Полноценная загрузка кода: URLClassLoader/defineClass.
         let loader = c.method_calls.iter().any(|m| {
-            m.class == "java/net/URLClassLoader"
-                || (m.class.ends_with("ClassLoader") && matches!(m.name.as_str(), "defineClass" | "loadClass"))
+            (m.class == "java/net/URLClassLoader" && matches!(m.name.as_str(), "<init>" | "newInstance" | "addURL"))
+                || (m.class.ends_with("ClassLoader") && m.name == "defineClass")
                 || (m.class == "java/lang/invoke/MethodHandles$Lookup"
-                    && matches!(m.name.as_str(), "defineClass" | "privateLookupIn"))
+                    && matches!(m.name.as_str(), "defineClass" | "defineHiddenClass"))
         });
         if loader {
-            s.push("R4", "r4_dynamic", w.dynamic_code_load, false, &c.name, "динамическая загрузка кода (ClassLoader/defineClass)".into());
+            let remote = c.method_calls.iter().any(|m| m.class == "java/net/URLClassLoader")
+                && urls.iter().any(|(owner, u)| owner == &c.name && exec_ext(u) == Some(".jar"));
+            s.push("R4", if remote { "r4_dynamic" } else { "r4_local" },
+                if remote { w.dynamic_code_load } else { w.unsafe_use }, remote, &c.name,
+                if remote { "загрузка внешнего JAR через ClassLoader" } else { "локальная генерация/загрузка классов" }.into());
         }
         // Unsafe сам по себе — приём оптимизаторов (lithium и др.): отдельный
         // мягкий вес, не мгновенный блок в усиленном режиме.
@@ -476,7 +542,8 @@ pub(crate) fn analyze(ev: &JarEvidence, ctx: &ScanContext, cfg: &ScannerConfig) 
                 || (m.class == "java/util/Base64" && m.name == "decode")
         });
         if crypto && has_call(c, "", "getResourceAsStream") && c.strings.iter().any(|x| x.ends_with(".class")) {
-            s.push("R4", "r4_dynamic", w.dynamic_code_load, false, &c.name, "расшифровка ресурса в class-файл".into());
+            s.push("R4", if loader { "r4_dynamic" } else { "r4_local" }, if loader { w.dynamic_code_load } else { w.unsafe_use }, loader, &c.name,
+                if loader { "декодирование ресурса и динамическое определение класса" } else { "декодирование ресурса class без признака запуска" }.into());
         }
     }
 
@@ -488,7 +555,7 @@ pub(crate) fn analyze(ev: &JarEvidence, ctx: &ScanContext, cfg: &ScannerConfig) 
             Some(".jar") => has_jar_url = true,
             Some(_) => {
                 has_exec_url = true;
-                s.push("R5", "r5_url", w.executable_download_url_only, true, class, format!("URL исполняемого файла: {}", trunc(u, 80)));
+                s.push("R5", "r5_url", w.executable_download_url_only, false, class, format!("URL исполняемого файла: {}", trunc(u, 80)));
             }
             None => {}
         }
@@ -496,18 +563,22 @@ pub(crate) fn analyze(ev: &JarEvidence, ctx: &ScanContext, cfg: &ScannerConfig) 
     let writes = ev.classes.iter().any(|c| writes_files(c));
     let runs = ev.classes.iter().any(|c| runs_processes(c));
     if (has_exec_url || has_jar_url) && writes && runs {
-        s.push("R5", "r5_download", w.executable_download, true, "jar", "скачивание файла + запись на диск + запуск процесса".into());
+        let same_class = ev.classes.iter().any(|c| writes_files(c) && runs_processes(c)
+            && urls.iter().any(|(owner, u)| owner == &c.name && exec_ext(u).is_some()));
+        s.push("R5", "r5_download", w.executable_download, same_class, "jar",
+            if same_class { "URL исполняемого файла, запись и запуск процесса в одном классе" }
+            else { "URL исполняемого файла, запись и запуск процесса в разных классах (связь не доказана)" }.into());
     }
 
     // --- R6: структура jar ---
     if ev.zip_error {
-        s.push("R6", "r6_broken", w.broken_class, false, "архив", "архив повреждён или не открывается".into());
+        s.push("R6", "r6_unreadable", 100, true, "архив", "архив повреждён или не открывается".into());
     }
     if ev.over_limits {
         s.push("R6", "r6_limits", w.archive_limits, false, "архив", "превышены лимиты архива (подозрение на zip-бомбу)".into());
     }
-    if ev.entries.iter().any(|e| e.contains("../") || e.starts_with('/')) {
-        s.push("R6", "r6_traversal", w.path_traversal, false, "архив", "записи с выходом за пределы каталога (../)".into());
+    if ev.entries.iter().any(|e| e.split('/').any(|part| part == "..") || e.starts_with('/') || e.as_bytes().get(1) == Some(&b':')) {
+        s.push("R6", "r6_traversal", w.path_traversal, true, "архив", "записи с выходом за пределы каталога (../)".into());
     }
     let mut natives: BTreeSet<&str> = BTreeSet::new();
     let mut jar_in_jar = 0usize;
@@ -534,8 +605,16 @@ pub(crate) fn analyze(ev: &JarEvidence, ctx: &ScanContext, cfg: &ScannerConfig) 
     if jar_in_jar > 0 {
         s.push("R6", "r6_jij", w.jar_in_jar, false, "архив", format!("jar-in-jar в META-INF/jars ({jar_in_jar} шт., обычно легитимно)"));
     }
+    let partial_annotations = ev.classes.iter().filter(|c| c.partial_annotations).count();
+    if partial_annotations > 0 {
+        s.push("R6", "r6_partial", w.broken_class, false, "архив", format!("не разобраны аннотации {} классов; пул констант проверен", partial_annotations));
+    }
     if ev.broken_classes > 0 {
-        s.push("R6", "r6_broken", w.broken_class, false, "архив", format!("битые class-файлы: {}", ev.broken_classes));
+        let none_parsed = ev.classes.is_empty();
+        let high_ratio = ev.broken_classes > ev.classes.len() / 4;
+        s.push("R6", if none_parsed { "r6_unreadable" } else { "r6_broken" },
+            if none_parsed { 100 } else if high_ratio { w.broken_class.max(35) } else { w.broken_class },
+            none_parsed, "архив", format!("не удалось разобрать class-файлы: {} из {}", ev.broken_classes, ev.broken_classes + ev.classes.len()));
     }
 
     // Классы вне пакета modid (R6). modid ↔ имя пакета связано не всегда
@@ -610,8 +689,8 @@ pub(crate) fn analyze(ev: &JarEvidence, ctx: &ScanContext, cfg: &ScannerConfig) 
             .flat_map(|c| c.strings.iter())
             .filter(|s| s.bytes().filter(|b| *b < 0x20 && *b != b'\n' && *b != b'\r' && *b != b'\t').count() >= 8)
             .count();
-        if control >= 3 {
-            reasons.push("непечатаемые строки (зашифрованные данные)");
+        if control >= 3 && (high_entropy >= 3 || !reasons.is_empty()) {
+            reasons.push("непечатаемые строки");
         }
         if !reasons.is_empty() {
             s.push("R7", "r7_obfuscation", w.obfuscation, false, "jar", format!("сильная обфускация: {}", reasons.join(", ")));
@@ -621,7 +700,6 @@ pub(crate) fn analyze(ev: &JarEvidence, ctx: &ScanContext, cfg: &ScannerConfig) 
     // --- R8: base64/hex/XOR ---
     {
         let mut encoded_n = 0usize;
-        let mut decoded_hit_n = 0usize;
         let mut xor_scanned = 0usize;
         for c in &ev.classes {
             for str_ in &c.strings {
@@ -631,9 +709,8 @@ pub(crate) fn analyze(ev: &JarEvidence, ctx: &ScanContext, cfg: &ScannerConfig) 
                         if decode::printable_ratio(&bytes) >= 0.85 {
                             let text = String::from_utf8_lossy(&bytes).to_string();
                             for sig in sig_hits(&text) {
-                                if decoded_hit_n < MAX_PER_RULE {
-                                    decoded_hit_n += 1;
-                                    let hard = matches!(sig.rule, "R1" | "R2" | "R3");
+                                {
+                                    let hard = false;
                                     let kind = static_kind(sig.kind);
                                     s.push(sig.rule, sig.code, sig_weight(sig.rule, cfg), hard, &c.name, format!("base64 скрывает {kind}: {}", trunc(&text, 60)));
                                 }
@@ -651,9 +728,8 @@ pub(crate) fn analyze(ev: &JarEvidence, ctx: &ScanContext, cfg: &ScannerConfig) 
                         if decode::printable_ratio(&bytes) >= 0.85 {
                             let text = String::from_utf8_lossy(&bytes).to_string();
                             for sig in sig_hits(&text) {
-                                if decoded_hit_n < MAX_PER_RULE {
-                                    decoded_hit_n += 1;
-                                    let hard = matches!(sig.rule, "R1" | "R2" | "R3");
+                                {
+                                    let hard = false;
                                     let kind = static_kind(sig.kind);
                                     s.push(sig.rule, sig.code, sig_weight(sig.rule, cfg), hard, &c.name, format!("hex скрывает {kind}: {}", trunc(&text, 60)));
                                 }
@@ -665,7 +741,10 @@ pub(crate) fn analyze(ev: &JarEvidence, ctx: &ScanContext, cfg: &ScannerConfig) 
                 // хватает на реальные обфускаторы, а сканирование дешёвое.
                 if (24..=512).contains(&str_.len()) && !str_.contains("http") && xor_scanned < 200 {
                     if let Some((key, text)) = decode::xor_find_marker(str_, XOR_MARKERS) {
-                        s.push("R1", "r1_exfil", w.exfil_channel, true, &c.name, format!("XOR(0x{key:02x}) скрывает {}", trunc(&text, 60)));
+                        for sig in sig_hits(&text) {
+                            let hard = false;
+                            s.push(sig.rule, sig.code, sig_weight(sig.rule, cfg), hard, &c.name, format!("XOR(0x{key:02x}) скрывает {}", trunc(&text, 60)));
+                        }
                     }
                     xor_scanned += 1;
                 }
@@ -681,7 +760,7 @@ pub(crate) fn analyze(ev: &JarEvidence, ctx: &ScanContext, cfg: &ScannerConfig) 
             for str_ in &c.strings {
                 for m in RE_URL.find_iter(str_) {
                     if let Some(h) = url_host(m.as_str()) {
-                        if !RE_URL_IP.is_match(m.as_str()) && !host_allowed(&h, &cfg.whitelist_domains, &meta_hosts) {
+                        if !RE_URL_IP.is_match(m.as_str()) && !matches!(h.as_str(), "localhost" | "example.com" | "example.org" | "example.net" | "javax.xml.xmlconstants") && !host_allowed(&h, &cfg.whitelist_domains, &meta_hosts) {
                             unknown.insert(h);
                         }
                     }
@@ -720,7 +799,17 @@ pub(crate) fn analyze(ev: &JarEvidence, ctx: &ScanContext, cfg: &ScannerConfig) 
             .iter()
             .any(|s| s.contains(".jar") && (s.contains("mods/") || s.contains("\\mods\\") || s.split('/').any(|p| p == "mods")));
         if mods_jar && writes_files(c) {
-            s.push("R13", "r13_infect", w.infect_other_mods, false, &c.name, "запись в jar-файлы папки mods".into());
+            let reads_archive = c.method_calls.iter().any(|m| {
+                matches!(m.class.as_str(), "java/util/zip/ZipFile" | "java/util/jar/JarFile" | "java/util/zip/ZipInputStream" | "java/util/jar/JarInputStream")
+                    && matches!(m.name.as_str(), "getInputStream" | "getNextEntry" | "getNextJarEntry")
+            });
+            let rewrites_archive = c.method_calls.iter().any(|m| {
+                matches!(m.class.as_str(), "java/util/zip/ZipOutputStream" | "java/util/jar/JarOutputStream") && m.name == "putNextEntry"
+            });
+            let correlated = reads_archive && rewrites_archive;
+            s.push("R13", "r13_infect", if correlated { w.infect_other_mods.max(80) } else { w.infect_other_mods.min(15) },
+                correlated, &c.name, if correlated { "чтение и перепаковка архива в папке mods" }
+                else { "запись файла в папку mods (возможное обновление)" }.into());
         }
     }
 
@@ -807,19 +896,8 @@ pub(crate) fn analyze(ev: &JarEvidence, ctx: &ScanContext, cfg: &ScannerConfig) 
 
     // --- R20: mixin на сессию/аккаунты/сеть ---
     for c in &ev.classes {
-        let is_mixin = c
-            .interfaces
-            .iter()
-            .any(|i| i == "org/spongepowered/asm/mixin/Mixin" || i == "org/spongepowered/asm/mixin/Extends");
-        if is_mixin {
-            let target = c
-                .class_refs
-                .iter()
-                .chain(c.strings.iter())
-                .find(|r| SESSION_CLASSES.iter().any(|t| r.to_ascii_lowercase().contains(t)));
-            if let Some(t) = target {
-                s.push("R20", "r20_session_mixin", w.session_mixin, false, &c.name, format!("mixin на класс сессии/сети: {}", trunc(t, 70)));
-            }
+        if let Some(t) = c.mixin_targets.iter().find(|r| SESSION_CLASSES.iter().any(|t| r.to_ascii_lowercase().contains(t))) {
+            s.push("R20", "r20_session_mixin", w.session_mixin, false, &c.name, format!("mixin на класс сессии/сети: {}", trunc(t, 70)));
         }
     }
 
@@ -977,7 +1055,7 @@ mod tests {
             .string("payload/hidden.class")
             .build();
         let f6 = scan(&[meta("encmod"), ("org/evil/Enc.class".into(), enc)]);
-        assert!(f6.iter().any(|x| x.code == "r4_dynamic"));
+        assert!(!f6.iter().any(|x| x.code == "r4_dynamic"));
     }
 
     #[test]
@@ -992,14 +1070,14 @@ mod tests {
     }
 
     #[test]
-    fn r1_discord_webhook_is_hard() {
+    fn r1_discord_webhook_is_evidence_not_proof() {
         let cls = ClassBuilder::new("com/example/w/W")
             .string("https://discord.com/api/webhooks/123456/abcdef")
             .build();
         let f = scan(&[meta("w"), ("com/example/w/W.class".into(), cls)]);
         assert!(has(&f, "R1"));
         let hit = f.iter().find(|x| x.rule == "R1").unwrap();
-        assert!(hit.hard);
+        assert!(!hit.hard);
         assert_eq!(hit.weight, 45);
     }
 
@@ -1061,7 +1139,7 @@ mod tests {
             .method_ref("java/io/FileOutputStream", "<init>", "(Ljava/lang/String;)V")
             .build();
         let runner = ClassBuilder::new("com/example/d/Runner")
-            .method_ref("java/lang/ProcessBuilder", "<init>", "([Ljava/lang/String;)V")
+            .method_ref("java/lang/ProcessBuilder", "start", "()Ljava/lang/Process;")
             .build();
         let f2 = scan(&[
             meta("d"),
@@ -1069,7 +1147,7 @@ mod tests {
             ("com/example/d/Writer.class".into(), writer),
             ("com/example/d/Runner.class".into(), runner),
         ]);
-        let combo = f2.iter().find(|x| x.what.contains("запуск процесса"));
+        let combo = f2.iter().find(|x| x.code == "r5_download");
         assert!(combo.is_some(), "комбо: {f2:?}");
         assert_eq!(combo.unwrap().weight, 60);
     }
@@ -1268,8 +1346,7 @@ mod tests {
     #[test]
     fn r20_mixin_on_session() {
         let cls = ClassBuilder::new("com/example/mx/MxSession")
-            .interface("org/spongepowered/asm/mixin/Mixin")
-            .method_ref("net/minecraft/util/Session", "getToken", "()Ljava/lang/String;")
+            .mixin("net/minecraft/util/Session")
             .build();
         let f = scan(&[meta("mx"), ("com/example/mx/MxSession.class".into(), cls)]);
         assert!(has(&f, "R20"), "находки: {f:?}");

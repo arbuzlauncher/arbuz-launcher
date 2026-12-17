@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Счётчик временных файлов: две параллельные записи одного JSON не должны
 /// делить один `.tmp` (иначе одна перезапись утащит чужой снимок).
+/// Serializes config read-modify-write transactions across command modules.
+pub(crate) static CONFIG_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Читает JSON. Если файла нет — возвращает `T::default()`.
@@ -53,19 +55,21 @@ pub async fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Res<()> 
 
 /// Читает `instances/<id>/instance.json`. Нет файла или битый JSON — «Профиль не найден».
 pub async fn read_instance(id: &str) -> Res<Instance> {
+    paths::validate_instance_id(id)?;
     let path = paths::instance_json(id);
     let raw = match tokio::fs::read_to_string(&path).await {
         Ok(s) => s,
         Err(_) => return err("Профиль не найден"),
     };
     match serde_json::from_str::<Instance>(&raw) {
-        Ok(inst) => Ok(inst),
-        Err(_) => err("Профиль не найден"),
+        Ok(inst) if inst.id == id => Ok(inst),
+        _ => err("Профиль не найден"),
     }
 }
 
 /// Пишет `instances/<id>/instance.json`.
 pub async fn write_instance(inst: &Instance) -> Res<()> {
+    paths::validate_instance_id(&inst.id)?;
     write_json_atomic(&paths::instance_json(&inst.id), inst).await
 }
 

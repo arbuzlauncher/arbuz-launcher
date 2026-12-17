@@ -1,7 +1,7 @@
 // Запуск и остановка профилей игры
 import { api } from "./api";
 import { t } from "./i18n";
-import { askConfirm, useStore } from "../store";
+import { askConfirm, flushConfig, flushInstance, useStore } from "../store";
 
 /** Идёт ли процесс игры для профиля (запускается или уже запущен). */
 export function isRunning(
@@ -40,6 +40,7 @@ export async function playInstance(
   }
   useStore.getState().set({ running: { ...st.running, [id]: 0 } });
   try {
+    await Promise.all([flushConfig(), flushInstance(id)]);
     await api.launchInstance(id, world, server, false);
   } catch (e) {
     const s2 = useStore.getState();
@@ -79,6 +80,7 @@ async function onLaunchError(id: string, world: string | null, server: string | 
   if (isRunning(s2, id)) return;
   s2.set({ running: { ...s2.running, [id]: 0 } });
   try {
+    await Promise.all([flushConfig(), flushInstance(id)]);
     await api.launchInstance(id, world, server, true);
   } catch (e) {
     const s3 = useStore.getState();

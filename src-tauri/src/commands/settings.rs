@@ -54,7 +54,10 @@ pub async fn set_config(state: State<'_, AppState>, mut cfg: Config) -> Res<()> 
             }
         }
     }
+    let _config = store::CONFIG_WRITE_LOCK.lock().await;
     let mut guard = state.config.lock().await;
+    // Account selection belongs to account commands, not a delayed UI snapshot.
+    cfg.active_account = read_config().await?.active_account;
     // Пришла маска — значит ключ не меняли, оставляем сохранённый.
     if cfg.curseforge_api_key == CF_KEY_MASK {
         cfg.curseforge_api_key = if guard.curseforge_api_key.is_empty() {
@@ -89,6 +92,7 @@ pub async fn set_config(state: State<'_, AppState>, mut cfg: Config) -> Res<()> 
     let now_plugins_enabled = guard.plugins_enabled;
     let snapshot = serde_json::to_value(&*guard).unwrap_or_default();
     drop(guard);
+    drop(_config);
     let _ = crate::plugins::call_hook("config.after_save", &snapshot);
     crate::plugins::hook("config.changed", snapshot);
     if was_plugins_enabled != now_plugins_enabled {
@@ -133,15 +137,19 @@ pub async fn import_settings(state: State<'_, AppState>, path: String) -> Res<Co
     let mut cfg: Config = serde_json::from_str(&text)
         .map_err(|e| AppError::Msg(format!("Это не файл настроек Arbuz Launcher: {e}")))?;
     cfg.sanitize();
-    // Маска вместо ключа или пароля — оставляем текущие значения.
+    // Один мьютекс на чтение секретов, запись на диск и смену настроек.
+    let config_lock = store::CONFIG_WRITE_LOCK.lock().await;
+    let mut guard = state.config.lock().await;
+    // Importing settings from another computer must not change local login.
+    cfg.active_account = read_config().await?.active_account;
     if cfg.curseforge_api_key == CF_KEY_MASK {
-        cfg.curseforge_api_key = state.config.lock().await.curseforge_api_key.clone();
+        cfg.curseforge_api_key = guard.curseforge_api_key.clone();
     }
     if cfg.proxy_pass == PROXY_PASS_MASK {
-        cfg.proxy_pass = state.config.lock().await.proxy_pass.clone();
+        cfg.proxy_pass = guard.proxy_pass.clone();
     }
     if cfg.ai_api_key == AI_KEY_MASK {
-        cfg.ai_api_key = state.config.lock().await.ai_api_key.clone();
+        cfg.ai_api_key = guard.ai_api_key.clone();
     }
     // Визард знакомства после импорта не нужен.
     cfg.onboarded = true;
@@ -151,7 +159,17 @@ pub async fn import_settings(state: State<'_, AppState>, path: String) -> Res<Co
         .store(cfg.launcher_accel, std::sync::atomic::Ordering::Relaxed);
     crate::state::set_manual_proxy(&cfg);
     crate::ai::set_settings(&cfg);
-    *state.config.lock().await = cfg.clone();
+    let plugins_changed = guard.plugins_enabled != cfg.plugins_enabled;
+    *guard = cfg.clone();
+    drop(guard);
+    drop(config_lock);
+    if plugins_changed {
+        crate::plugins::manager::reload(cfg.plugins_enabled);
+        crate::plugins::runtime::emit(
+            "plugins.changed",
+            serde_json::json!({ "action": "global" }),
+        );
+    }
     let mut shown = cfg;
     if !shown.curseforge_api_key.is_empty() {
         shown.curseforge_api_key = CF_KEY_MASK.to_string();
@@ -321,7 +339,7 @@ pub async fn update_instance(mut instance: Instance) -> Res<()> {
 
 /// Своя папка игры: `path = None` — вернуть папку профиля.
 #[tauri::command]
-pub async fn set_instance_game_dir(id: String, path: Option<String>) -> Res<Instance> {
+pub async fn set_instance_game_dir(state: State<'_, AppState>, id: String, path: Option<String>) -> Res<Instance> {
     paths::validate_instance_id(&id)?;
     if let Some(msg) = crate::plugins::hook_cancel(
         "instance.game_dir.before",
@@ -329,9 +347,14 @@ pub async fn set_instance_game_dir(id: String, path: Option<String>) -> Res<Inst
     ) {
         return err(&msg);
     }
+    let operation = state.lock_profile_operation(&id).await;
+    if state.running.lock().await.contains_key(&id) {
+        return err("Профиль уже запущен");
+    }
     let mut inst = store::read_instance(&id).await?;
     crate::gamedir::switch(&mut inst, path.as_deref()).await?;
     store::write_instance(&inst).await?;
+    drop(operation);
     crate::plugins::hook(
         "instance.game_dir.after",
         serde_json::json!({ "id": id, "instance": &inst }),
@@ -340,7 +363,7 @@ pub async fn set_instance_game_dir(id: String, path: Option<String>) -> Res<Inst
 }
 
 #[tauri::command]
-pub async fn delete_instance(id: String) -> Res<()> {
+pub async fn delete_instance(state: State<'_, AppState>, id: String) -> Res<()> {
     paths::validate_instance_id(&id)?;
     let hook = crate::plugins::call_hook("instance.delete.before", &serde_json::json!({ "id": id }));
     if hook
@@ -349,15 +372,20 @@ pub async fn delete_instance(id: String) -> Res<()> {
     {
         return err("Удаление профиля отменено плагином");
     }
+    let operation = state.lock_profile_operation(&id).await;
+    if state.running.lock().await.contains_key(&id) {
+        return err("Профиль уже запущен");
+    }
     let dir = paths::instance_dir(&id);
     // Ссылку на вынесенную папку игры снимаем до удаления профиля,
     // иначе remove_dir_all заденет данные игрока.
     if let Ok(inst) = store::read_instance(&id).await {
-        crate::gamedir::detach(&inst).await;
+        crate::gamedir::detach(&inst).await?;
     }
     if tokio::fs::metadata(&dir).await.is_ok() {
         tokio::fs::remove_dir_all(&dir).await?;
     }
+    drop(operation);
     let _ = crate::plugins::call_hook("instance.delete.after", &serde_json::json!({ "id": id }));
     Ok(())
 }

@@ -354,7 +354,9 @@ pub async fn install(
     }
 
     // Автоматическая проверка Fractureiser сразу после скачивания.
-    crate::scanner::fractureiser::guard_profile(instance_id).await?;
+    if kind == "mod" && state.config.lock().await.fractureiser_guard {
+        crate::scanner::fractureiser::guard_profile(instance_id).await?;
+    }
     let _ = crate::plugins::call_hook(
         "mod.download.after",
         &serde_json::json!({

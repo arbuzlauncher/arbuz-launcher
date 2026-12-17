@@ -1,6 +1,6 @@
 //! Автоматическая защита от Fractureiser.
 //!
-//! Проверка работает всегда, даже если «Сканер модов» выключен:
+//! Если защита включена, работает независимо от обычного сканера:
 //! * при запуске лаунчера — фоновая проверка всех профилей;
 //! * при установке/скачивании мода — проверка нового файла;
 //! * перед запуском игры — гейт, который не пускает заражённый профиль.
@@ -18,21 +18,9 @@ use std::path::{Path, PathBuf};
 
 /// Характерные строки Fractureiser (в нижнем регистре).
 const INDICATORS: &[&str] = &[
-    "fractureiser",
     "files.gamewise.co",
     "85.217.144.130",
     "libwebgl64.jar",
-    "libwebgl64",
-    "stage0.class",
-    "stage1.class",
-    "stage2.class",
-    "stage3.class",
-    "venE",
-    "fractureiser.xyz",
-    "https://files.gamewise.co",
-    "https://85.217.144.130",
-    "client.jar",
-    "lib.jar",
 ];
 
 /// Известные имена файлов, которые Fractureiser создаёт вне mods/.
@@ -40,7 +28,6 @@ const KNOWN_PATHS: &[&str] = &[
     ".config/.data/lib.jar",
     ".local/share/.data/lib.jar",
     "AppData/Local/Microsoft/EdgeUpdate/MicrosoftEdgeUpdate.exe",
-    "AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup",
     "AppData/Local/Temp/libwebgl64.jar",
 ];
 
@@ -77,7 +64,7 @@ fn lower_contains(haystack: &[u8], needle: &str) -> bool {
 }
 
 /// Ищет индикаторы в сырых байтах (в том числе внутри class-файлов).
-fn scan_bytes(bytes: &[u8], label: &str) -> Option<String> {
+pub(crate) fn scan_bytes(bytes: &[u8], label: &str) -> Option<String> {
     for ind in INDICATORS {
         if lower_contains(bytes, ind) {
             return Some(format!("найден индикатор «{ind}» в {label}"));
@@ -87,67 +74,50 @@ fn scan_bytes(bytes: &[u8], label: &str) -> Option<String> {
 }
 
 /// Проверяет jar/zip по записям, а обычный файл — целиком.
-fn scan_archive(path: &Path) -> Option<String> {
-    let file = std::fs::File::open(path).ok()?;
-    let mut zip = zip::ZipArchive::new(file).ok()?;
-    if zip.len() > 20_000 {
-        return Some("слишком много файлов внутри архива".into());
-    }
+pub(crate) fn scan_archive(bytes: &[u8]) -> Option<String> {
+    scan_zip(bytes, 0, &mut 0)
+}
+
+fn scan_zip(bytes: &[u8], depth: usize, budget: &mut u64) -> Option<String> {
+    if depth > 4 { return None; }
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
+    if zip.len() > 50_000 { return None; }
     for i in 0..zip.len() {
-        let e = zip.by_index(i).ok()?;
-        if e.is_dir() || e.size() > 64 * 1024 * 1024 {
-            continue;
-        }
+        let Ok(e) = zip.by_index(i) else { continue; };
         let name = e.name().to_string();
+        let lower = name.to_ascii_lowercase();
+        let nested = lower.ends_with(".jar");
+        if e.is_dir() || (!nested && !lower.ends_with(".class")) { continue; }
+        let max = if nested { 128 * 1024 * 1024 } else { 16 * 1024 * 1024 };
+        if e.size() > max { continue; }
+        *budget = budget.saturating_add(e.size());
+        if *budget > 256 * 1024 * 1024 { return None; }
         let mut buf = Vec::new();
-        if e.take(8 * 1024 * 1024).read_to_end(&mut buf).is_err() {
-            continue;
-        }
-        if let Some(r) = scan_bytes(&buf, &name) {
-            return Some(r);
-        }
+        if e.take(max + 1).read_to_end(&mut buf).is_err() || buf.len() as u64 > max { continue; }
+        if nested {
+            if let Some(r) = scan_zip(&buf, depth + 1, budget) { return Some(r); }
+        } else if let Some(r) = scan_bytes(&buf, &name) { return Some(r); }
     }
     None
 }
 
-fn known_hash(bytes: &[u8]) -> Option<String> {
-    let sha = sha256_hex(bytes);
-    let db = crate::scanner::malware_db::load(&paths::malware_db_file());
-    if db.hashes.iter().any(|h| h.eq_ignore_ascii_case(&sha)) {
-        return Some(format!("хеш {sha} есть в базе известной малвари"));
-    }
-    None
-}
-
-/// Проверяет один файл. `None` — чисто.
+/// Проверяет один активный файл. None означает отсутствие известных индикаторов.
 pub fn check_file(path: &Path) -> Option<FsHit> {
     let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > 512 * 1024 * 1024 {
-        return None;
-    }
-    let bytes = std::fs::read(path).ok()?;
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    if !meta.is_file() || !matches!(ext.as_str(), "jar" | "zip" | "exe" | "class")
+        || meta.len() > 512 * 1024 * 1024 { return None; }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).ok()?.take(512 * 1024 * 1024 + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 512 * 1024 * 1024 { return None; }
     let sha = sha256_hex(&bytes);
-    let reason = known_hash(&bytes)
-        .or_else(|| scan_bytes(&bytes, &path.display().to_string()))
-        .or_else(|| {
-            let ext = path
-                .extension()
-                .and_then(|x| x.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if matches!(ext.as_str(), "jar" | "zip") {
-                scan_archive(path)
-            } else {
-                None
-            }
-        })?;
-    Some(FsHit {
-        file: path.to_string_lossy().to_string(),
-        sha256: sha,
-        reason,
-        instance: None,
-        quarantined: false,
-    })
+    let db = crate::scanner::malware_db::load(&paths::malware_db_file());
+    let reason = if db.hashes.iter().any(|h| h.eq_ignore_ascii_case(&sha)) {
+        Some(format!("хеш {sha} есть в базе известной малвари"))
+    } else if matches!(ext.as_str(), "jar" | "zip") {
+        scan_archive(&bytes)
+    } else { scan_bytes(&bytes, &path.display().to_string()) }?;
+    Some(FsHit { file: path.to_string_lossy().to_string(), sha256: sha, reason, instance: None, quarantined: false })
 }
 
 /// Все jar-файлы в `mods/` профиля.
@@ -159,7 +129,7 @@ pub fn scan_instance_sync(id: &str) -> Vec<FsHit> {
     };
     for e in rd.flatten() {
         let p = e.path();
-        if p.is_file() {
+        if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("jar")) && p.is_file() {
             if let Some(mut hit) = check_file(&p) {
                 hit.file = p
                     .strip_prefix(paths::instance_minecraft_dir(id))
@@ -203,7 +173,7 @@ pub fn scan_all_sync() -> Vec<FsHit> {
 fn quarantine_hit(id: &str, hit: &FsHit) -> bool {
     let game = paths::instance_minecraft_dir(id);
     let src = game.join(&hit.file);
-    if !src.is_file() {
+    if !crate::scanner::quarantine::matches_hash(&src, &hit.sha256) {
         return false;
     }
     let name = src
@@ -224,42 +194,28 @@ pub async fn enforce_instance(id: &str) -> Res<()> {
     for hit in &mut hits {
         hit.quarantined = quarantine_hit(id, hit);
     }
+    let moved = hits.iter().filter(|h| h.quarantined).count();
     let list: Vec<String> = hits
         .iter()
         .map(|h| format!("{} — {}", h.file, h.reason))
         .collect();
     Err(AppError::Msg(format!(
-        "Запуск остановлен защитой Fractureiser: {}. Файлы перенесены в quarantine профиля.",
-        list.join("; ")
+        "Запуск остановлен защитой Fractureiser: {}. В карантин перенесено {moved} из {} файлов.",
+        list.join("; "), hits.len()
     )))
 }
 
-/// Проверяет профиль после установки модов. Заражённые файлы удаляются.
+/// Проверяет профиль после установки модов; файлы не удаляются.
 pub async fn guard_profile(id: &str) -> Res<()> {
-    paths::validate_instance_id(id)?;
-    let id2 = id.to_string();
-    let hits = tokio::task::spawn_blocking(move || scan_instance_sync(&id2)).await?;
-    if hits.is_empty() {
-        return Ok(());
-    }
-    let mut names = Vec::new();
-    for hit in &hits {
-        let p = paths::instance_minecraft_dir(id).join(&hit.file);
-        if p.is_file() {
-            let _ = std::fs::remove_file(&p);
-        }
-        names.push(format!("{} — {}", hit.file, hit.reason));
-    }
-    Err(AppError::Msg(format!(
-        "Fractureiser: установка остановлена, опасные файлы удалены: {}",
-        names.join("; ")
-    )))
+    enforce_instance(id).await
 }
 
 /// Фоновая проверка при старте лаунчера. Результаты уходят событием
 /// `security-alert`, заражённые файлы в профилях отправляются в карантин.
 pub fn startup_scan(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
+        use tauri::Manager;
+        if !app.state::<crate::state::AppState>().config.lock().await.fractureiser_guard { return; }
         let hits = tokio::task::spawn_blocking(scan_all_sync)
             .await
             .unwrap_or_default();
@@ -298,6 +254,7 @@ mod tests {
         let data = b"some class ... https://files.gamewise.co/stage0 ...";
         assert!(scan_bytes(data, "test").is_some());
         assert!(scan_bytes(b"clean code", "test").is_none());
+        assert!(scan_bytes(b"evenEvent stage1.class client.jar lib.jar fractureiser", "test").is_none());
     }
 
     #[test]

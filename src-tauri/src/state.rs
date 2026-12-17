@@ -3,7 +3,7 @@ use crate::paths;
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 use tokio::sync::{oneshot, Mutex};
 
@@ -17,6 +17,8 @@ pub struct AppState {
     pub config: Mutex<Config>,
     /// instance id -> сигнал kill (None после запроса остановки, пока идёт очистка)
     pub running: Mutex<HashMap<String, Option<oneshot::Sender<()>>>>,
+    // Serialize launch registration, deletion and directory changes per profile.
+    profile_operations: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     /// instance id -> PID процесса игры (для монитора RAM/CPU).
     pub game_pids: Mutex<HashMap<String, u32>>,
     /// Живой монитор: один sysinfo::System на процесс, чтобы cpu_usage
@@ -41,7 +43,8 @@ impl AppState {
             .user_agent("ArbuzLauncher/1.0")
             .connect_timeout(Duration::from_secs(30))
             .read_timeout(Duration::from_secs(60))
-            .pool_max_idle_per_host(16);
+            .pool_max_idle_per_host(16)
+            .redirect(crate::http::redirect_policy(false));
 
         // Один прокси-слой на все запросы: сначала ручной прокси из настроек,
         // иначе — локальный ускоритель (если он включён).
@@ -67,8 +70,9 @@ impl AppState {
             let scheme = target.scheme();
             let port = target.port_or_known_default();
             let host = target.host_str().unwrap_or("");
-            let proxied = (scheme == "https" && port == Some(443))
-                || (scheme == "http" && port == Some(80) && !is_local_host(host));
+            let proxied = !is_local_host(host)
+                && ((scheme == "https" && port == Some(443))
+                    || (scheme == "http" && port == Some(80)));
             if proxied {
                 Some(accel_url.clone())
             } else {
@@ -83,11 +87,27 @@ impl AppState {
             http,
             config: Mutex::new(cfg),
             running: Mutex::new(HashMap::new()),
+            profile_operations: Mutex::new(HashMap::new()),
             game_pids: Mutex::new(HashMap::new()),
             monitor: std::sync::Mutex::new(sysinfo::System::new()),
             ms_cancel: AtomicBool::new(false),
             launcher_accel,
         }
+    }
+
+    pub async fn lock_profile_operation(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.profile_operations.lock().await;
+            locks.retain(|_, weak| weak.strong_count() > 0);
+            if let Some(lock) = locks.get(id).and_then(Weak::upgrade) {
+                lock
+            } else {
+                let lock = Arc::new(Mutex::new(()));
+                locks.insert(id.to_owned(), Arc::downgrade(&lock));
+                lock
+            }
+        };
+        lock.lock_owned().await
     }
 }
 
@@ -99,18 +119,28 @@ impl Default for AppState {
 
 /// Локальные адреса не гоняем через ускоритель: там DPI не мешает, а
 /// UPnP/SSDP и свои сервисы должны работать напрямую.
-fn is_local_host(host: &str) -> bool {
+pub(crate) fn is_local_host(host: &str) -> bool {
     let h = host
         .trim_matches(|c| c == '[' || c == ']')
         .to_ascii_lowercase();
-    if h == "localhost" || h == "::1" {
+    let h = h.trim_end_matches('.');
+    if h == "localhost" || h.ends_with(".localhost") {
         return true;
     }
     match h.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
-        Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback(),
+        Ok(std::net::IpAddr::V4(ip)) => local_v4(ip),
+        Ok(std::net::IpAddr::V6(ip)) => {
+            ip.is_loopback() || ip.is_unspecified() || ip.is_unique_local()
+                || ip.is_unicast_link_local() || ip.is_multicast()
+                || ip.to_ipv4_mapped().is_some_and(local_v4)
+        }
         Err(_) => false,
     }
+}
+
+fn local_v4(ip: std::net::Ipv4Addr) -> bool {
+    ip.is_loopback() || ip.is_private() || ip.is_link_local()
+        || ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast()
 }
 
 /// URL ручного прокси из настроек: HTTP, SOCKS5 или SOCKS5 с удалённым DNS.
@@ -157,13 +187,18 @@ pub fn set_manual_proxy(cfg: &Config) {
 /// URL ручного прокси для конкретного запроса. Локальные адреса и не-HTTP
 /// схемы идут напрямую: через прокси им делать нечего.
 pub fn manual_proxy_for(target: &reqwest::Url) -> Option<String> {
-    if !matches!(target.scheme(), "http" | "https") {
+    let guard = MANUAL_PROXY.read().ok()?;
+    proxy_for_target(target, guard.as_deref()).map(str::to_owned)
+}
+
+// Решение не зависит от глобального состояния и тестируется без гонок.
+fn proxy_for_target<'a>(target: &reqwest::Url, proxy: Option<&'a str>) -> Option<&'a str> {
+    if !matches!(target.scheme(), "http" | "https")
+        || is_local_host(target.host_str().unwrap_or(""))
+    {
         return None;
     }
-    if is_local_host(target.host_str().unwrap_or("")) {
-        return None;
-    }
-    MANUAL_PROXY.read().ok().and_then(|guard| guard.clone())
+    proxy
 }
 
 /// Синхронная загрузка config.json (вызывается до старта рантайма).
@@ -272,6 +307,11 @@ mod tests {
         assert!(is_local_host("[::1]"));
         assert!(is_local_host("192.168.0.1"));
         assert!(is_local_host("10.1.2.3"));
+        assert!(is_local_host("LOCALHOST."));
+        assert!(is_local_host("sub.localhost"));
+        assert!(is_local_host("[::ffff:127.0.0.1]"));
+        assert!(is_local_host("fd00::1"));
+        assert!(is_local_host("fe80::1"));
         assert!(!is_local_host("api.modrinth.com"));
     }
 
@@ -281,19 +321,18 @@ mod tests {
         cfg.proxy_enabled = true;
         cfg.proxy_host = "127.0.0.1".into();
         cfg.proxy_port = 9999;
-        super::set_manual_proxy(&cfg);
+        let proxy = manual_proxy_url(&cfg);
 
         let remote = reqwest::Url::parse("https://api.modrinth.com/v2/search").unwrap();
         assert_eq!(
-            super::manual_proxy_for(&remote).as_deref(),
+            super::proxy_for_target(&remote, proxy.as_deref()),
             Some("http://127.0.0.1:9999")
         );
         let local = reqwest::Url::parse("http://localhost:8080/x").unwrap();
-        assert_eq!(super::manual_proxy_for(&local), None);
-
-        // Не оставляем глобальное состояние включённым для других тестов.
-        super::set_manual_proxy(&Config::default());
-        assert_eq!(super::manual_proxy_for(&remote), None);
+        assert_eq!(super::proxy_for_target(&local, proxy.as_deref()), None);
+        let local_https = reqwest::Url::parse("https://[fd00::1]/x").unwrap();
+        assert_eq!(super::proxy_for_target(&local_https, proxy.as_deref()), None);
+        assert_eq!(super::proxy_for_target(&remote, None), None);
     }
 
     /// Живая проверка: ручной прокси с логином и паролем действительно

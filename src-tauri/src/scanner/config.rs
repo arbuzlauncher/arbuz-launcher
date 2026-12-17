@@ -178,7 +178,7 @@ impl Default for Thresholds {
             normal: ModeThresholds::new(70, 35, 50, 0),
             // Усиленный: danger при 45, Modrinth −25, неизвестный хеш +20.
             strict: ModeThresholds::new(45, 35, 25, 20),
-            // Параноидальный: подозрительно всё, кроме чистого известного мода.
+            // Параноидальный: отдельно требует известного происхождения и значимых признаков.
             paranoid: ModeThresholds::new(1, 1, 0, 100),
         }
     }
