@@ -225,7 +225,7 @@ export function ContentTab({
           {t('Добавить')}
         </button>
       </div>
-      {showConflicts && <ConflictsPanel inst={inst} onApplied={reload} />}
+      {showConflicts && <ConflictsPanel inst={inst} onApplied={reload} revision={items} />}
       {showLists && <ModListsPanel inst={inst} onInstalled={reload} />}
       <div className="panel">
         {shown.length > 0 ? (

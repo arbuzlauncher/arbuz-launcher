@@ -30,22 +30,6 @@ const CFG_EXT: [&str; 12] = [
     "xml",
 ];
 
-/// Зависимости, которые поставляет сама игра или загрузчик.
-const BUILTIN_DEPS: [&str; 12] = [
-    "minecraft",
-    "java",
-    "fabricloader",
-    "fabric-loader",
-    "fabric_loader",
-    "quilt_loader",
-    "quiltloader",
-    "forge",
-    "neoforge",
-    "javafml",
-    "lowcodefml",
-    "mclanguage",
-];
-
 // ---------------------------------------------------------------------------
 // Модели
 // ---------------------------------------------------------------------------
@@ -135,6 +119,18 @@ pub struct ExportResult {
     pub bytes: u64,
 }
 
+#[derive(Clone, Debug, Default)]
+struct ModFormat {
+    loader: String,
+    id: String,
+    name: String,
+    version: String,
+    /// IDs declared by this archive itself (not bundled dependencies).
+    ids: Vec<String>,
+    depends: Vec<String>,
+    provides: Vec<String>,
+}
+
 /// Метаданные установленного мода.
 #[derive(Clone, Debug)]
 struct ModMeta {
@@ -151,24 +147,26 @@ struct ModMeta {
     depends: Vec<String>,
     /// id, которые мод предоставляет (модули Fabric API и т.п.).
     provides: Vec<String>,
+    formats: Vec<ModFormat>,
+    ids: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
 // Кэш метаданных jar: вкладка открывается часто, а zip-архивы читать дорого.
 // ---------------------------------------------------------------------------
 
-type CachedMod = (u64, u64, ModMeta);
+type CachedMod = (u128, u64, ModMeta);
 
 static MOD_CACHE: Lazy<Mutex<HashMap<PathBuf, CachedMod>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
-fn stamp(path: &Path) -> (u64, u64) {
+fn stamp(path: &Path) -> (u128, u64) {
     match std::fs::metadata(path) {
         Ok(m) => (
             m.modified()
                 .ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
+                .map(|d| d.as_nanos())
                 .unwrap_or(0),
             m.len(),
         ),
@@ -306,8 +304,9 @@ fn detect_loader_version(inst: &Instance) -> Option<String> {
     let log = paths::instance_minecraft_dir(&inst.id)
         .join("logs")
         .join("latest.log");
-    let raw = std::fs::read(&log).ok()?;
-    let head = String::from_utf8_lossy(&raw[..raw.len().min(8192)]).to_string();
+    let mut raw = Vec::new();
+    std::fs::File::open(&log).ok()?.take(8192).read_to_end(&mut raw).ok()?;
+    let head = String::from_utf8_lossy(&raw).to_string();
     let patterns: &[&str] = match inst.loader {
         Loader::Fabric => &[r"Fabric Loader[^\d]{0,10}([\w.\-+]+)"],
         Loader::Quilt => &[r"Quilt Loader[^\d]{0,10}([\w.\-+]+)"],
@@ -410,146 +409,129 @@ fn clean_ver(v: &str) -> String {
     }
 }
 
-fn read_mod_meta(path: &Path, rel: &str, enabled: bool) -> ModMeta {
-    let stem = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let mut m = ModMeta {
-        id: clean_id(&stem),
-        name: stem.clone(),
-        file: rel.to_string(),
-        enabled,
-        version: String::new(),
-        loader: None,
-        depends: Vec::new(),
-        provides: Vec::new(),
-    };
-    let Ok(f) = std::fs::File::open(path) else {
-        return m;
-    };
-    let Ok(mut z) = zip::ZipArchive::new(f) else {
-        return m;
-    };
+fn read_bounded<R: Read + std::io::Seek>(z: &mut zip::ZipArchive<R>, path: &str, max: u64) -> Option<Vec<u8>> {
+    let entry = z.by_name(path).ok()?;
+    if entry.size() > max { return None; }
+    let mut bytes = Vec::new();
+    entry.take(max + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= max).then_some(bytes)
+}
 
-    // Fabric.
-    if let Ok(e) = z.by_name("fabric.mod.json") {
-        m.loader = Some("fabric".into());
-        if let Ok(v) = serde_json::from_reader::<_, Value>(e) {
-            if let Some(id) = v["id"].as_str() {
-                m.id = id.to_string();
-            }
-            if let Some(n) = v["name"].as_str() {
-                if !n.trim().is_empty() {
-                    m.name = n.to_string();
-                }
-            }
-            if let Some(d) = v["depends"].as_object() {
-                m.depends = d.keys().cloned().collect();
-            }
-            if let Some(ver) = v["version"].as_str() {
-                m.version = clean_ver(ver);
-            }
-            if let Some(p) = v["provides"].as_array() {
-                m.provides = p
-                    .iter()
-                    .filter_map(|x| x.as_str())
-                    .map(str::to_string)
-                    .collect();
-            }
-        }
-    }
-
-    // Quilt.
-    if let Ok(e) = z.by_name("quilt.mod.json") {
-        m.loader = Some("quilt".into());
-        if let Ok(v) = serde_json::from_reader::<_, Value>(e) {
-            let q = &v["quilt_loader"];
-            if let Some(id) = q["id"].as_str() {
-                m.id = id.to_string();
-            }
-            if let Some(n) = q["metadata"]["name"].as_str() {
-                if !n.trim().is_empty() {
-                    m.name = n.to_string();
-                }
-            }
-            if let Some(ver) = q["version"].as_str() {
-                m.version = clean_ver(ver);
-            }
-            if let Some(arr) = q["depends"].as_array() {
-                for d in arr {
-                    if let Some(s) = d.as_str() {
-                        m.depends.push(s.to_string());
-                    } else if let Some(s) = d["id"].as_str() {
-                        m.depends.push(s.to_string());
-                    }
-                }
-            }
-            if let Some(arr) = q["provides"].as_array() {
-                for d in arr {
-                    if let Some(s) = d.as_str() {
-                        m.provides.push(s.to_string());
-                    } else if let Some(s) = d["id"].as_str() {
-                        m.provides.push(s.to_string());
-                    }
-                }
-            }
-        }
-    }
-
-    // Forge / NeoForge.
-    for name in ["META-INF/neoforge.mods.toml", "META-INF/mods.toml"] {
-        let Ok(mut e) = z.by_name(name) else {
-            continue;
-        };
-        m.loader = Some(if name.contains("neoforge") {
-            "neoforge".into()
+/// Gson/Fabric accepts raw control characters inside metadata strings.
+/// Retry with those characters escaped, without guessing or changing fields.
+fn parse_metadata_json(bytes: &[u8]) -> Option<Value> {
+    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+    if let Ok(v) = serde_json::from_slice(bytes) { return Some(v); }
+    let mut repaired = Vec::with_capacity(bytes.len());
+    let mut quoted = false;
+    let mut escaped = false;
+    for &b in bytes {
+        if escaped { repaired.push(b); escaped = false; continue; }
+        if b == b'"' { quoted = !quoted; }
+        if quoted && b == b'\\' { escaped = true; }
+        if quoted && b < 0x20 {
+            repaired.extend_from_slice(format!("\\u{:04x}", b).as_bytes());
         } else {
-            "forge".into()
-        });
-        let mut s = String::new();
-        if e.read_to_string(&mut s).is_err() {
-            continue;
+            repaired.push(b);
         }
-        let Ok(t) = toml::from_str::<toml::Value>(&s) else {
-            continue;
-        };
-        if let Some(mm) = t
-            .get("mods")
-            .and_then(|x| x.as_array())
-            .and_then(|a| a.first())
-        {
-            if let Some(id) = mm.get("modId").and_then(|x| x.as_str()) {
-                m.id = id.to_string();
-            }
-            if let Some(n) = mm.get("displayName").and_then(|x| x.as_str()) {
-                if !n.trim().is_empty() {
-                    m.name = n.to_string();
-                }
-            }
-            if let Some(ver) = mm.get("version").and_then(|x| x.as_str()) {
-                m.version = clean_ver(ver);
-            }
-        }
-        if let Some(deps) = t.get("dependencies").and_then(|x| x.as_table()) {
-            for (_, arr) in deps {
-                let Some(list) = arr.as_array() else {
-                    continue;
-                };
-                for d in list {
-                    if d.get("mandatory").and_then(|x| x.as_bool()) == Some(false) {
-                        continue;
-                    }
-                    if let Some(id) = d.get("modId").and_then(|x| x.as_str()) {
-                        m.depends.push(id.to_string());
-                    }
-                }
-            }
-        }
-        break;
     }
+    serde_json::from_slice(&repaired).ok()
+}
 
+fn json_id(v: &Value) -> Option<String> {
+    v.as_str().or_else(|| v.get("id").and_then(Value::as_str)).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+fn metadata_formats<R: Read + std::io::Seek>(z: &mut zip::ZipArchive<R>, depth: u8, budget: &mut u64) -> Vec<ModFormat> {
+    let mut variants: Vec<(ModFormat, Vec<String>)> = Vec::new();
+    for (path, loader) in [("fabric.mod.json", "fabric"), ("quilt.mod.json", "quilt")] {
+        let Some(v) = read_bounded(z, path, MAX_CFG).and_then(|b| parse_metadata_json(&b)) else { continue };
+        let q = if loader == "quilt" { &v["quilt_loader"] } else { &v };
+        let Some(id) = q["id"].as_str().filter(|id| !id.is_empty()) else { continue };
+        let mut m = ModFormat {
+            loader: loader.into(), id: id.into(), ids: vec![id.into()],
+            name: q["name"].as_str().or_else(|| q["metadata"]["name"].as_str()).unwrap_or(id).into(),
+            version: clean_ver(q["version"].as_str().unwrap_or("")),
+            ..Default::default()
+        };
+        if loader == "fabric" {
+            if let Some(deps) = q["depends"].as_object() { m.depends.extend(deps.keys().cloned()); }
+        } else if let Some(deps) = q["depends"].as_array() {
+            // Conditional/alternative Quilt dependencies cannot be treated as
+            // unconditional required IDs without resolving their expressions.
+            m.depends.extend(deps.iter().filter(|d| d["optional"].as_bool() != Some(true) && d.get("unless").is_none()).filter_map(json_id));
+        }
+        if let Some(p) = q["provides"].as_array() { m.provides.extend(p.iter().filter_map(json_id)); }
+        let jars = q["jars"].as_array().map(|a| a.iter().filter_map(|j| j.as_str().or_else(|| j["file"].as_str())).map(str::to_owned).collect()).unwrap_or_default();
+        variants.push((m, jars));
+    }
+    for (path, loader) in [("META-INF/neoforge.mods.toml", "neoforge"), ("META-INF/mods.toml", "forge")] {
+        let Some(t) = read_bounded(z, path, MAX_CFG).and_then(|b| String::from_utf8(b).ok()).and_then(|s| toml::from_str::<toml::Value>(&s).ok()) else { continue };
+        let Some(modules) = t.get("mods").and_then(|x| x.as_array()) else { continue };
+        let ids: Vec<String> = modules.iter().filter_map(|m| m.get("modId").and_then(|x| x.as_str())).map(str::to_owned).collect();
+        let Some(id) = ids.first() else { continue };
+        let first = &modules[0];
+        let mut m = ModFormat {loader:loader.into(),id:id.clone(), ids:ids.clone(),name:first.get("displayName").and_then(|v|v.as_str()).unwrap_or(id).into(),version:clean_ver(first.get("version").and_then(|v|v.as_str()).unwrap_or("")),..Default::default()};
+        if let Some(deps) = t.get("dependencies").and_then(|v| v.as_table()) {
+            for id in &ids {
+                if let Some(list) = deps.get(id).and_then(|v| v.as_array()) {
+                    for d in list {
+                        if d.get("mandatory").and_then(|v|v.as_bool()) == Some(false)
+                            || d.get("type").and_then(|v|v.as_str()).is_some_and(|v| v != "required")
+                            || d.get("side").and_then(|v|v.as_str()).is_some_and(|v| v.eq_ignore_ascii_case("server")) { continue; }
+                        if let Some(id) = d.get("modId").and_then(|v|v.as_str()) { m.depends.push(id.into()); }
+                    }
+                }
+            }
+        }
+        // Old NeoForge versions used mods.toml; a mandatory neoforge dependency
+        // identifies that format, not Forge.
+        if loader == "forge" && m.depends.iter().any(|id| id == "neoforge") { m.loader = "neoforge".into(); }
+        let jars = read_bounded(z, "META-INF/jarjar/metadata.json", MAX_CFG).and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| v["jars"].as_array().map(|a| a.iter().filter_map(|j|j["path"].as_str()).map(str::to_owned).collect())).unwrap_or_default();
+        variants.push((m, jars));
+    }
+    for (m, jars) in &mut variants {
+        m.ids.sort(); m.ids.dedup();
+        for path in jars.iter().filter(|_| depth < 4) {
+            let Some(b) = read_bounded(z, path, (*budget).min(64 * 1024 * 1024)) else { continue };
+            *budget = budget.saturating_sub(b.len() as u64);
+            let Ok(mut nested) = zip::ZipArchive::new(std::io::Cursor::new(b)) else { continue };
+            let formats = metadata_formats(&mut nested, depth + 1, budget);
+            if let Some(n) = select_format(&formats, &m.loader) {
+                m.provides.extend(n.ids.iter().cloned());
+                m.provides.extend(n.provides.iter().cloned());
+                m.depends.extend(n.depends.iter().cloned());
+            }
+        }
+        m.depends.sort(); m.depends.dedup();
+        m.provides.sort(); m.provides.dedup();
+    }
+    variants.into_iter().map(|(m,_)|m).collect()
+}
+
+fn select_format<'a>(formats: &'a [ModFormat], loader: &str) -> Option<&'a ModFormat> {
+    formats.iter().find(|m| m.loader == loader)
+        .or_else(|| if loader == "quilt" { formats.iter().find(|m| m.loader == "fabric") } else { None })
+}
+
+fn read_mod_meta(path: &Path, rel: &str, enabled: bool) -> ModMeta {
+    let stem = Path::new(rel).file_stem().map(|s|s.to_string_lossy().to_string()).unwrap_or_default();
+    let mut m = ModMeta { id: clean_id(&stem), name: stem, file:rel.into(), enabled,
+        version:String::new(), loader:None, depends:vec![], provides:vec![], formats:vec![], ids:vec![] };
+    if let Ok(file) = std::fs::File::open(path) {
+        if let Ok(mut z) = zip::ZipArchive::new(file) {
+            m.formats = metadata_formats(&mut z, 0, &mut (256 * 1024 * 1024));
+        }
+    }
+    if let Some(f) = m.formats.first().cloned() { apply_format(&mut m, &f); }
     m
+}
+
+fn apply_format(m: &mut ModMeta, f: &ModFormat) {
+    m.id = f.id.clone(); m.name = f.name.clone(); m.version = f.version.clone();
+    m.loader = Some(f.loader.clone()); m.ids = f.ids.clone();
+    m.depends = f.depends.clone(); m.provides = f.provides.clone();
 }
 
 // ---------------------------------------------------------------------------
@@ -1072,58 +1054,53 @@ fn version_parts(v: &str) -> Vec<u64> {
         .collect()
 }
 
-fn newer(a: &str, b: &str) -> std::cmp::Ordering {
-    let (pa, pb) = (version_parts(a), version_parts(b));
-    match pa.cmp(&pb) {
-        std::cmp::Ordering::Equal => a.cmp(b),
-        other => other,
-    }
-}
-
 /// Анализатор конфликтов: дубликаты, чужой загрузчик, отсутствующие
 /// зависимости и известные несовместимые пары. Для каждой проблемы есть
 /// готовые действия (`disable`/`enable`/`remove`/`open_catalog`).
 pub async fn conflicts(id: &str) -> Res<Vec<ModConflict>> {
     let inst = load(id).await?;
-    let mods = scan_mods(&inst);
+    let loader = loader_key(inst.loader);
+    let version = detect_loader_version(&inst);
+    let mods = tokio::task::spawn_blocking(move || scan_mods(&inst)).await?;
+    Ok(analyze_conflicts(&mods, loader, version.as_deref()))
+}
+
+fn compatible(m: &ModMeta, want: &str) -> bool {
+    select_format(&m.formats, want).is_some()
+}
+
+fn builtin_dep(dep: &str, want: &str, loader_version: Option<&str>) -> bool {
+    match dep {
+        "minecraft" | "java" => true,
+        "fabricloader" | "fabric-loader" | "fabric_loader" => matches!(want, "fabric" | "quilt"),
+        "quilt_loader" | "quiltloader" => want == "quilt",
+        "forge" => want == "forge",
+        "neoforge" => want == "neoforge",
+        "javafml" | "lowcodefml" | "mclanguage" => matches!(want, "forge" | "neoforge"),
+        "mixinextras" => want == "fabric" && loader_version.map(|v| version_parts(v) >= vec![0, 15]).unwrap_or(false),
+        _ => false
+    }
+}
+
+fn analyze_conflicts(input: &[ModMeta], want: &str, loader_version: Option<&str>) -> Vec<ModConflict> {
+    let mut mods = input.to_vec();
+    for m in &mut mods {
+        if let Some(f) = select_format(&m.formats, want).cloned() { apply_format(m, &f); }
+    }
     let mut out: Vec<ModConflict> = Vec::new();
 
     // 1. Дубликаты по mod id.
     let mut by_id: HashMap<String, Vec<&ModMeta>> = HashMap::new();
-    for m in &mods {
-        by_id.entry(m.id.to_ascii_lowercase()).or_default().push(m);
+    for m in mods.iter().filter(|m| m.enabled && compatible(m, want)) {
+        for id in &m.ids { by_id.entry(id.to_ascii_lowercase()).or_default().push(m); }
     }
     let mut dupes: Vec<(&String, &Vec<&ModMeta>)> =
         by_id.iter().filter(|(_, l)| l.len() > 1).collect();
     dupes.sort_by(|a, b| a.0.cmp(b.0));
     for (mid, list) in dupes {
-        let mut sorted = list.clone();
-        sorted.sort_by(|a, b| newer(&b.version, &a.version));
-        let keep = sorted.first().map(|m| m.file.clone());
-        let extra: Vec<String> = sorted
-            .iter()
-            .filter(|m| Some(&m.file) != keep.as_ref())
-            .map(|m| m.file.clone())
-            .collect();
-        let mut actions = Vec::new();
-        if !extra.is_empty() {
-            actions.push(conflict_action(
-                format!("dup-newest-{mid}"),
-                "Оставить новейшую версию",
-                "disable",
-                extra.clone(),
-                Some(mid.to_string()),
-                None,
-            ));
-            actions.push(conflict_action(
-                format!("dup-all-{mid}"),
-                "Отключить все дубликаты",
-                "disable",
-                list.iter().map(|m| m.file.clone()).collect(),
-                Some(mid.to_string()),
-                None,
-            ));
-        }
+        let actions: Vec<_> = list.iter().enumerate().map(|(i,m)| conflict_action(
+            format!("dup-disable-{mid}-{i}"), &format!("Отключить {}", m.file), "disable",
+            vec![m.file.clone()], Some(mid.to_owned()), None)).collect();
         let files = list.iter().map(|m| m.file.clone()).collect::<Vec<_>>().join(", ");
         out.push(ModConflict {
             id: format!("duplicate-{mid}"),
@@ -1131,7 +1108,7 @@ pub async fn conflicts(id: &str) -> Res<Vec<ModConflict>> {
             severity: "error".into(),
             title: format!("Дубликат мода «{mid}»"),
             detail: format!(
-                "Найдено файлов: {}. Версии: {}. Загрузчик возьмёт случайную — оставьте одну.",
+                "Найдено файлов: {}. Версии: {}. Одновременно включены несколько файлов с одним ID; оставьте совместимую версию.",
                 files,
                 list.iter()
                     .map(|m| if m.version.is_empty() { "неизвестна".to_string() } else { m.version.clone() })
@@ -1143,28 +1120,22 @@ pub async fn conflicts(id: &str) -> Res<Vec<ModConflict>> {
     }
 
     // 2. Мод собран под другой загрузчик.
-    let want = loader_key(inst.loader);
     for m in mods.iter().filter(|m| m.enabled) {
-        let Some(loader) = &m.loader else { continue };
-        let ok = match (want, loader.as_str()) {
-            ("fabric", "fabric") => true,
-            ("quilt", "fabric" | "quilt") => true,
-            ("forge", "forge") => true,
-            ("neoforge", "neoforge") => true,
-            ("vanilla", _) => false,
-            _ => false,
-        };
-        if ok {
+        if m.formats.is_empty() {
+            out.push(ModConflict { id:format!("metadata-{}",m.file), kind:"metadata".into(), severity:"warn".into(),
+                title:format!("Не удалось определить мод «{}»",m.name), detail:"Метаданные загрузчика отсутствуют или не прочитались. Совместимость не проверена.".into(), actions:vec![] });
             continue;
         }
+        if compatible(m, want) { continue; }
+        let loader = m.formats.iter().map(|f|f.loader.as_str()).collect::<Vec<_>>().join(", ");
         out.push(ModConflict {
-            id: format!("loader-{}", m.id),
+            id: format!("loader-{}", m.file),
             kind: "loader".into(),
             severity: "error".into(),
             title: format!("«{}» не для этого загрузчика", m.name),
             detail: format!(
                 "Профиль использует {}, а мод собран для {}. Игра не загрузит его.",
-                inst.loader.label(),
+                want,
                 loader
             ),
             actions: vec![conflict_action(
@@ -1179,48 +1150,19 @@ pub async fn conflicts(id: &str) -> Res<Vec<ModConflict>> {
     }
 
     // 3. Зависимости.
-    let enabled: Vec<&ModMeta> = mods.iter().filter(|m| m.enabled).collect();
-    let mut have: HashSet<String> = HashSet::new();
+    let enabled: Vec<&ModMeta> = mods.iter().filter(|m| m.enabled && compatible(m,want)).collect();
+    let mut have = HashSet::new();
     for m in &enabled {
-        have.insert(m.id.to_ascii_lowercase());
-        for p in &m.provides {
-            have.insert(p.to_ascii_lowercase());
-        }
+        have.extend(m.ids.iter().chain(&m.provides).cloned());
     }
-    let all: HashMap<String, &ModMeta> = mods
-        .iter()
-        .map(|m| (m.id.to_ascii_lowercase(), m))
-        .collect();
-    let have_fabric_api = have.contains("fabric-api")
-        || have.contains("fabric_api")
-        || have.contains("fabricapi");
-    let have_qfapi = have.contains("qfapi")
-        || have.contains("quilted_fabric_api")
-        || have.contains("quilted-fabric-api");
     for m in &enabled {
         for dep in &m.depends {
-            let d = dep.to_ascii_lowercase();
-            if d.is_empty() || BUILTIN_DEPS.contains(&d.as_str()) || have.contains(&d) {
-                continue;
-            }
-            if (d.starts_with("fabric-") || d.starts_with("fabric_")) && have_fabric_api {
-                continue;
-            }
-            if (d.starts_with("quilted-") || d.starts_with("quilt-"))
-                && (have_qfapi || have_fabric_api)
-            {
-                continue;
-            }
-            let dn = norm_id(&d);
-            let soft = dn.len() >= 4
-                && enabled.iter().any(|x| {
-                    let xn = norm_id(&x.id);
-                    xn.len() >= 4 && (xn == dn || xn.contains(&dn) || dn.contains(&xn))
-                });
-            if soft {
-                continue;
-            }
-            let disabled = all.get(&d).filter(|x| !x.enabled);
+            let d = dep.to_owned();
+            if d.is_empty() || builtin_dep(&d,want,loader_version) || have.contains(&d) { continue; }
+            // If Fabric Loader version is automatic/unresolved, don't assert
+            // that its bundled MixinExtras is missing.
+            if d == "mixinextras" && want == "fabric" && loader_version.is_none() { continue; }
+            let disabled = mods.iter().find(|m| !m.enabled && compatible(m,want) && m.ids.iter().chain(&m.provides).any(|p|p == &d));
             let actions = if let Some(x) = disabled {
                 vec![conflict_action(
                     format!("dep-enable-{}-{}", m.id, d),
@@ -1241,7 +1183,7 @@ pub async fn conflicts(id: &str) -> Res<Vec<ModConflict>> {
                 )]
             };
             out.push(ModConflict {
-                id: format!("dep-{}-{}", m.id, d),
+                id: format!("dep-{}-{}", m.file, d),
                 kind: if disabled.is_some() {
                     "disabled_dep".into()
                 } else {
@@ -1275,8 +1217,8 @@ pub async fn conflicts(id: &str) -> Res<Vec<ModConflict>> {
         ("starlight", "phosphor", "Starlight и Phosphor — аналоги"),
     ];
     for (a, b, why) in KNOWN {
-        let ma = mods.iter().find(|m| norm_id(&m.id) == norm_id(a) && m.enabled);
-        let mb = mods.iter().find(|m| norm_id(&m.id) == norm_id(b) && m.enabled);
+        let ma = enabled.iter().copied().find(|m| m.ids.iter().any(|id| id.eq_ignore_ascii_case(a)));
+        let mb = enabled.iter().copied().find(|m| m.ids.iter().any(|id| id.eq_ignore_ascii_case(b)));
         if let (Some(x), Some(y)) = (ma, mb) {
             out.push(ModConflict {
                 id: format!("known-{a}-{b}"),
@@ -1309,14 +1251,106 @@ pub async fn conflicts(id: &str) -> Res<Vec<ModConflict>> {
         }
     }
 
-    Ok(out)
+    out
 }
 
-fn norm_id(s: &str) -> String {
-    s.chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect::<String>()
-        .to_ascii_lowercase()
+#[cfg(test)]
+mod compatibility_tests {
+    use super::*;
+    use std::io::{Cursor, Write};
+
+    fn jar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, bytes) in entries {
+            z.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+            z.write_all(bytes).unwrap();
+        }
+        z.finish().unwrap().into_inner()
+    }
+
+    fn module(file: &str, enabled: bool, entries: &[(&str, &[u8])]) -> ModMeta {
+        let mut z = zip::ZipArchive::new(Cursor::new(jar(entries))).unwrap();
+        let formats = metadata_formats(&mut z, 0, &mut (32 * 1024 * 1024));
+        let mut m = ModMeta { id:file.into(), name:file.into(), file:file.into(), enabled,
+            version:String::new(), loader:None, depends:vec![], provides:vec![], formats, ids:vec![] };
+        if let Some(f) = m.formats.first().cloned() { apply_format(&mut m,&f); }
+        m
+    }
+
+    #[test]
+    fn disabled_duplicate_does_not_conflict() {
+        let entries = [("fabric.mod.json", br#"{"id":"example","version":"1"}"#.as_slice())];
+        let a = module("a.jar",true,&entries);
+        let mut b = module("b.jar",false,&entries);
+        assert!(analyze_conflicts(&[a.clone(),b.clone()],"fabric",None).is_empty());
+        b.enabled = true;
+        let issues = analyze_conflicts(&[a,b],"fabric",None);
+        assert_eq!(issues.len(),1);
+        assert_eq!(issues[0].kind,"duplicate");
+        assert_eq!(issues[0].actions.len(),2);
+        assert_eq!(issues[0].actions[0].files,vec!["a.jar"]);
+    }
+
+    #[test]
+    fn multi_loader_and_optional_dependencies() {
+        let fabric = br#"{"id":"example","depends":{"fabricloader":"*","minecraft":"*"}}"#;
+        let neo = br#"
+[[mods]]
+modId="example"
+[[dependencies.example]]
+modId="neoforge"
+type="required"
+[[dependencies.example]]
+modId="optional"
+type="optional"
+[[dependencies.example]]
+modId="server_only"
+type="required"
+side="SERVER"
+"#;
+        let multi = module("multi.jar",true,&[("fabric.mod.json",fabric),("META-INF/neoforge.mods.toml",neo)]);
+        assert!(analyze_conflicts(&[multi.clone()],"fabric",None).is_empty());
+        assert!(analyze_conflicts(&[multi],"neoforge",None).is_empty());
+        let legacy = module("legacy.jar",true,&[("META-INF/mods.toml",neo)]);
+        assert!(analyze_conflicts(&[legacy],"neoforge",None).is_empty());
+    }
+
+    #[test]
+    fn nested_dependencies_and_exact_ids() {
+        let root = br#"{"id":"example","depends":{"library":"*","alias":"*"},"jars":[{"file":"nested.jar"}]}"#;
+        let nested = jar(&[("fabric.mod.json",br#"{"id":"library","provides":["alias"]}"#)]);
+        let m = module("root.jar",true,&[("fabric.mod.json",root),("nested.jar",&nested)]);
+        assert!(analyze_conflicts(&[m],"fabric",None).is_empty());
+        let root = module("root.jar",true,&[("fabric.mod.json",br#"{"id":"example","depends":{"library":"*"}}"#)]);
+        let wrong = module("wrong.jar",true,&[("fabric.mod.json",br#"{"id":"library-addon"}"#)]);
+        let disabled = module("disabled.jar",false,&[("fabric.mod.json",br#"{"id":"actual","provides":["library"]}"#)]);
+        assert_eq!(analyze_conflicts(&[root.clone(),wrong],"fabric",None)[0].kind,"missing_dep");
+        assert_eq!(analyze_conflicts(&[root,disabled],"fabric",None)[0].kind,"disabled_dep");
+    }
+
+    #[test]
+    fn loader_builtins_are_version_and_loader_specific() {
+        let m = module("a.jar",true,&[("fabric.mod.json",br#"{"id":"example","depends":{"mixinextras":"*"}}"#)]);
+        assert!(analyze_conflicts(&[m.clone()],"fabric",Some("0.19.3")).is_empty());
+        assert_eq!(analyze_conflicts(&[m],"fabric",Some("0.14.0"))[0].kind,"missing_dep");
+        let m = module("wrong.jar",true,&[("fabric.mod.json",br#"{"id":"example","depends":{"forge":"*"}}"#)]);
+        assert_eq!(analyze_conflicts(&[m],"fabric",None)[0].kind,"missing_dep");
+    }
+
+    #[test]
+    fn accepts_fabric_metadata_with_raw_newlines() {
+        let bytes = b"{\"id\":\"example\",\"description\":\"first\nsecond\"}";
+        let m = module("a.jar",true,&[("fabric.mod.json", bytes)]);
+        assert!(analyze_conflicts(&[m],"fabric",None).is_empty());
+        assert_eq!(parse_metadata_json(bytes).unwrap()["description"], "first\nsecond");
+        assert!(parse_metadata_json(b"{broken").is_none());
+    }
+
+    #[test]
+    fn unknown_metadata_is_not_reported_as_clean() {
+        let m = module("a.jar",true,&[]);
+        assert_eq!(analyze_conflicts(&[m],"fabric",None)[0].severity,"warn");
+    }
 }
 
 pub async fn validate(id: &str) -> Res<Vec<PackIssue>> {
@@ -1324,109 +1358,12 @@ pub async fn validate(id: &str) -> Res<Vec<PackIssue>> {
     let mods = scan_mods(&inst);
     let mut out: Vec<PackIssue> = Vec::new();
 
-    // Дубликаты: несколько jar с одним mod id — это либо один и тот же мод
-    // дважды, либо две версии одной библиотеки (игра возьмёт случайную).
-    let mut by_id: HashMap<String, Vec<&ModMeta>> = HashMap::new();
-    for m in &mods {
-        by_id.entry(m.id.to_ascii_lowercase()).or_default().push(m);
-    }
-    let mut dupes: Vec<(&String, &Vec<&ModMeta>)> =
-        by_id.iter().filter(|(_, l)| l.len() > 1).collect();
-    dupes.sort_by(|a, b| a.0.cmp(b.0));
-    for (mid, list) in dupes {
-        let files = list
-            .iter()
-            .map(|m| m.file.clone())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let mut versions: Vec<String> = list
-            .iter()
-            .map(|m| {
-                if m.version.is_empty() {
-                    "версия неизвестна".to_string()
-                } else {
-                    m.version.clone()
-                }
-            })
-            .collect();
-        versions.sort();
-        versions.dedup();
-        if versions.len() > 1 || (!versions.is_empty() && versions[0] != "версия неизвестна") {
-            out.push(PackIssue {
-                severity: "error".into(),
-                title: format!("Разные версии «{mid}»"),
-                detail: format!(
-                    "Файлы: {files}. Версии: {}. Оставьте одну — иначе загрузчик возьмёт случайную.",
-                    versions.join(", ")
-                ),
-            });
-        } else {
-            out.push(PackIssue {
-                severity: "error".into(),
-                title: format!("Дубликат мода «{mid}»"),
-                detail: format!("Установлено несколько файлов: {files}. Оставьте один."),
-            });
-        }
-    }
-
-    let enabled: Vec<&ModMeta> = mods.iter().filter(|m| m.enabled).collect();
-    let mut have: HashSet<String> = HashSet::new();
-    for m in &enabled {
-        have.insert(m.id.to_ascii_lowercase());
-        for p in &m.provides {
-            have.insert(p.to_ascii_lowercase());
-        }
-    }
-    let all: HashSet<String> = mods.iter().map(|m| m.id.to_ascii_lowercase()).collect();
-    let have_fabric_api = have.contains("fabric-api")
-        || have.contains("fabric_api")
-        || have.contains("fabricapi");
-    let have_qfapi = have.contains("qfapi")
-        || have.contains("quilted_fabric_api")
-        || have.contains("quilted-fabric-api");
-
-    for m in &enabled {
-        for dep in &m.depends {
-            let d = dep.to_ascii_lowercase();
-            if d.is_empty() || BUILTIN_DEPS.contains(&d.as_str()) || have.contains(&d) {
-                continue;
-            }
-            // Fabric API поставляет модули вида fabric-rendering-v1.
-            if (d.starts_with("fabric-") || d.starts_with("fabric_")) && have_fabric_api {
-                continue;
-            }
-            if (d.starts_with("quilted-") || d.starts_with("quilt-")) && (have_qfapi || have_fabric_api) {
-                continue;
-            }
-            // Мягкое сравнение id: cloth-config2 ~ cloth-config.
-            let dn = norm_id(&d);
-            let soft = dn.len() >= 4
-                && enabled.iter().any(|x| {
-                    let xn = norm_id(&x.id);
-                    xn.len() >= 4 && (xn == dn || xn.contains(&dn) || dn.contains(&xn))
-                });
-            if soft {
-                continue;
-            }
-
-            if all.contains(&d) {
-                out.push(PackIssue {
-                    severity: "warn".into(),
-                    title: format!("Зависимость отключена: {d}"),
-                    detail: format!("Мод «{}» требует «{d}», но этот мод выключен.", m.name),
-                });
-            } else {
-                out.push(PackIssue {
-                    severity: "error".into(),
-                    title: format!("Не хватает зависимости: {d}"),
-                    detail: format!(
-                        "Моду «{}» нужен «{d}». Добавьте его на вкладке «Контент».",
-                        m.name
-                    ),
-                });
-            }
-        }
-    }
+    let loader = loader_key(inst.loader);
+    let version = detect_loader_version(&inst);
+    out.extend(analyze_conflicts(&mods,loader,version.as_deref()).into_iter().map(|c| PackIssue {
+        severity:c.severity, title:c.title, detail:c.detail
+    }));
+    let enabled: Vec<&ModMeta> = mods.iter().filter(|m|m.enabled).collect();
 
     if enabled.is_empty() {
         out.push(PackIssue {
@@ -1437,7 +1374,7 @@ pub async fn validate(id: &str) -> Res<Vec<PackIssue>> {
     }
 
     let need = default_java(&inst.mc_version);
-    if need > inst.java_major {
+    if inst.java_path.as_deref().map_or(true, |p|p.trim().is_empty()) && need > inst.java_major {
         out.push(PackIssue {
             severity: "warn".into(),
             title: format!("Нужна Java {need}"),
@@ -1462,7 +1399,7 @@ pub async fn validate(id: &str) -> Res<Vec<PackIssue>> {
     let max = inst.ram_max_mb as u64;
     let mods_n = enabled.len() as u64;
     let need_mb = (2048 + mods_n * 40).min(12 * 1024);
-    if total > 0 && max + 1024 > total {
+    if total > 0 && max > total {
         out.push(PackIssue {
             severity: "error".into(),
             title: format!("ОЗУ больше, чем в системе: {} МБ", max),
@@ -1470,12 +1407,14 @@ pub async fn validate(id: &str) -> Res<Vec<PackIssue>> {
                 "В системе {total} МБ. Оставьте системе хотя бы 1 ГБ, иначе игра вылетит с OutOfMemoryError."
             ),
         });
+    } else if total > 0 && max + 1024 > total {
+        out.push(PackIssue { severity: "warn".into(), title: "Мало памяти для системы".into(), detail: format!("Лимит Java {max} МБ при {total} МБ ОЗУ: оставьте запас для ОС.") });
     } else if max < need_mb {
         out.push(PackIssue {
-            severity: if mods_n >= 40 || max < 2048 { "error" } else { "warn" }.into(),
+            severity: "warn".into(),
             title: format!("Мало ОЗУ: выделено {} МБ", max),
             detail: format!(
-                "В сборке {mods_n} модов, для них разумно {need_mb}–{} МБ. Поднимите лимит в настройках профиля.",
+                "В сборке {mods_n} модов. Грубая оценка по числу модов: {need_mb}–{} МБ; реальная потребность зависит от модов и настроек.",
                 (need_mb * 2).min(12 * 1024)
             ),
         });
@@ -1873,6 +1812,8 @@ mod tests {
             loader: None,
             depends: Vec::new(),
             provides: Vec::new(),
+            formats: Vec::new(),
+            ids: Vec::new(),
         }
     }
 

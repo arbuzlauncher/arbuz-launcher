@@ -319,13 +319,14 @@ async fn run(
 
     // Проверяем требуемую Java сразу: иначе пользователь узнает о ней только
     // после скачивания сотен мегабайт ассетов.
-    if let Some(jv) = &vj.java_version {
-        if (inst.java_major as u32) < jv.major_version {
-            return err(format!(
-                "Для Minecraft {} нужна Java {}. Выберите её в «Настройках» профиля.",
-                inst.mc_version, jv.major_version
-            ));
-        }
+    let required_java = vj.java_version.as_ref().map(|j| j.major_version).unwrap_or(0);
+    if let Some(path) = inst.java_path.as_ref().filter(|p| !p.trim().is_empty()) {
+        crate::java::verify_java(std::path::Path::new(path), required_java).await?;
+    } else if (inst.java_major as u32) < required_java {
+        return err(format!(
+            "Для Minecraft {} нужна Java {}. Выберите её в «Настройках» профиля.",
+            inst.mc_version, required_java
+        ));
     }
 
     let mut client_items: Vec<Dl> = Vec::new();

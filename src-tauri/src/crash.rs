@@ -112,9 +112,8 @@ pub async fn diagnose(id: &str) -> Res<Diagnosis> {
         );
         return Ok(d);
     };
-    let text = read_capped(&path, 2_000_000);
-
-    let from_log = source.ends_with("log");
+    let from_log = matches!(source, "latest-log" | "debug-log");
+    let text = read_capped(&path, 2_000_000, from_log)?;
     let mut d = analyze(&text, from_log);
     d.found = true;
     d.source = source.to_string();
@@ -124,21 +123,22 @@ pub async fn diagnose(id: &str) -> Res<Diagnosis> {
 
 /// Ближайший к игре отчёт или лог. Возвращает путь и метку источника.
 fn find_report(game: &Path) -> Option<(PathBuf, &'static str)> {
-    if let Some(p) = newest(&game.join("crash-reports"), Some("txt")) {
-        return Some((p, "crash-report"));
+    let crash = newest(&game.join("crash-reports"), |p| p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("txt")))
+        .map(|p| (p, "crash-report"));
+    let native = newest(game, is_hs_err).map(|p| (p, "hs-err"));
+    let report = [crash, native].into_iter().flatten().max_by_key(|(p, _)| modified(p));
+    let latest = ["latest.log", "debug.log"].into_iter()
+        .map(|name| (game.join("logs").join(name), if name == "latest.log" { "latest-log" } else { "debug-log" }))
+        .find(|(p, _)| p.is_file());
+    match (report, latest) {
+        (Some(r), Some(l)) if modified(&l.0).duration_since(modified(&r.0)).is_ok_and(|d| d.as_secs() > 30) => Some(l),
+        (Some(r), _) => Some(r),
+        (None, l) => l,
     }
-    if let Some(p) = newest(&game, None).filter(|p| is_hs_err(p)) {
-        return Some((p, "hs-err"));
-    }
-    let latest = game.join("logs").join("latest.log");
-    if latest.is_file() {
-        return Some((latest, "latest-log"));
-    }
-    let debug = game.join("logs").join("debug.log");
-    if debug.is_file() {
-        return Some((debug, "debug-log"));
-    }
-    None
+}
+
+fn modified(path: &Path) -> std::time::SystemTime {
+    path.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH)
 }
 
 fn is_hs_err(p: &Path) -> bool {
@@ -149,7 +149,7 @@ fn is_hs_err(p: &Path) -> bool {
 }
 
 /// Самый свежий файл каталога (при желании — только с заданным расширением).
-fn newest(dir: &Path, ext: Option<&str>) -> Option<PathBuf> {
+fn newest(dir: &Path, matches: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     let rd = std::fs::read_dir(dir).ok()?;
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
     for e in rd.flatten() {
@@ -157,16 +157,7 @@ fn newest(dir: &Path, ext: Option<&str>) -> Option<PathBuf> {
         if !p.is_file() {
             continue;
         }
-        if let Some(ext) = ext {
-            let ok = p
-                .extension()
-                .and_then(|s| s.to_str())
-                .map(|s| s.eq_ignore_ascii_case(ext))
-                .unwrap_or(false);
-            if !ok {
-                continue;
-            }
-        }
+        if !matches(&p) { continue; }
         let mt = e
             .metadata()
             .and_then(|m| m.modified())
@@ -179,16 +170,16 @@ fn newest(dir: &Path, ext: Option<&str>) -> Option<PathBuf> {
 }
 
 /// Читает файл, обрезая по размеру и корректной границе UTF-8.
-fn read_capped(path: &Path, max: usize) -> String {
-    let Ok(bytes) = std::fs::read(path) else {
-        return String::new();
-    };
-    let slice = if bytes.len() > max { &bytes[..max] } else { &bytes[..] };
-    let end = match std::str::from_utf8(slice) {
-        Ok(_) => slice.len(),
-        Err(e) => e.valid_up_to(),
-    };
-    String::from_utf8_lossy(&slice[..end]).to_string()
+fn read_capped(path: &Path, max: usize, tail: bool) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    if tail {
+        let start = file.metadata()?.len().saturating_sub(max as u64);
+        file.seek(SeekFrom::Start(start))?;
+    }
+    let mut bytes = Vec::new();
+    file.take(max as u64).read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Подставляет `{name}` в шаблон.
@@ -228,13 +219,13 @@ fn log_looks_clean(text: &str) -> bool {
     if !normal {
         return false;
     }
-    let low = text.to_lowercase();
+    let low = tail;
     let markers = [
         "exception in thread \"main\"",
         "uncaught exception",
         "a fatal error has been detected",
         "---- minecraft crash report ----",
-        "crash report",
+        "crash report saved to",
         "failed to start the minecraft",
     ];
     !markers.iter().any(|m| low.contains(m))
@@ -242,7 +233,10 @@ fn log_looks_clean(text: &str) -> bool {
 
 /// Разбирает текст отчёта/лога.
 fn analyze(text: &str, from_log: bool) -> Diagnosis {
-    let low = text.to_lowercase();
+    let diagnostic_text = if from_log {
+        text.lines().filter(|line| !line.contains("/INFO]") && !line.contains("/WARN]")).collect::<Vec<_>>().join("\n")
+    } else { text.to_string() };
+    let low = diagnostic_text.to_lowercase();
     let mods = parse_mods(text);
     let suspects = parse_suspected(text);
     let description = RE_DESC
@@ -272,6 +266,22 @@ fn analyze(text: &str, from_log: bool) -> Diagnosis {
         } else {
             format!("{description} — {primary}")
         };
+    }
+
+    // 4. latest.log без падения: не выдумываем GPU из-за слова OpenGL.
+    if from_log && log_looks_clean(text) {
+        d.kind = "unknown".into();
+        set_text(
+            &mut d,
+            "В логе нет падения",
+            "latest.log заканчивается нормальным выходом игры, стека ошибки нет. Скорее всего, это лог прошлого запуска, а текущее падение не успело в него записаться.",
+            &[
+                "Посмотрите консоль лаунчера — ошибка могла остаться только в stderr.",
+                "Запустите игру снова: при новом падении появится crash-report.",
+            ],
+            BTreeMap::new(),
+        );
+        return d;
     }
 
     // 1. Память.
@@ -384,24 +394,8 @@ fn analyze(text: &str, from_log: bool) -> Diagnosis {
         return d;
     }
 
-    // 4. latest.log без падения: не выдумываем GPU из-за слова OpenGL.
-    if from_log && log_looks_clean(text) {
-        d.kind = "unknown".into();
-        set_text(
-            &mut d,
-            "В логе нет падения",
-            "latest.log заканчивается нормальным выходом игры, стека ошибки нет. Скорее всего, это лог прошлого запуска, а текущее падение не успело в него записаться.",
-            &[
-                "Посмотрите консоль лаунчера — ошибка могла остаться только в stderr.",
-                "Запустите игру снова: при новом падении появится crash-report.",
-            ],
-            BTreeMap::new(),
-        );
-        return d;
-    }
-
     // 5. Графика: только настоящие ошибки окна/контекста.
-    if RE_GPU.is_match(text) {
+    if RE_GPU.is_match(&diagnostic_text) {
         d.kind = "gpu".into();
         set_text(
             &mut d,
@@ -460,7 +454,7 @@ fn analyze(text: &str, from_log: bool) -> Diagnosis {
     if low.contains("mixin apply")
         || low.contains("mixinapplyerror")
         || low.contains("critical injection failure")
-        || low.contains("mixing")
+        || low.contains("mixin transformation of") && low.contains("failed")
     {
         d.kind = "mixin".into();
         let (culprit, file) = find_culprit(&stack, &mods, &suspects);
@@ -667,6 +661,7 @@ fn collect_throws(text: &str, from_log: bool) -> Vec<String> {
         if t.is_empty() {
             continue;
         }
+        let t = if from_log { t.split_once("/ERROR]: ").or_else(|| t.split_once("/FATAL]: ")).map(|(_,t)|t).unwrap_or(t) } else { t };
         let body = t.strip_prefix("Caused by: ").unwrap_or(t);
         if RE_THROW.is_match(body) {
             out.push(t.to_string());
@@ -739,7 +734,7 @@ fn find_culprit(
         if id.len() < 4 || SKIP.contains(&id.as_str()) {
             continue;
         }
-        let hits = low.matches(&id).count();
+        let hits = low.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-').filter(|token| *token == id).count();
         if hits > 0 && best.as_ref().map(|(_, s)| hits > *s).unwrap_or(true) {
             best = Some((m, hits));
         }
@@ -852,6 +847,35 @@ Details:\n\
             d.kind, d.title, d.source, d.file
         );
         assert_ne!(d.kind, "gpu", "успешный latest.log не должен быть GPU-крашем");
+    }
+
+    #[test]
+    fn recovered_memory_error_is_not_crash() {
+        let log = "[main/ERROR]: java.lang.OutOfMemoryError: recovered\n[Render thread/INFO]: Stopping!";
+        assert_eq!(analyze(log, true).title_key.as_deref(), Some("В логе нет падения"));
+    }
+
+    #[test]
+    fn normal_mixin_message_is_not_crash() {
+        let log = "[main/INFO]: Mixing Foo into Bar\n[main/ERROR]: java.lang.IllegalStateException: something else";
+        assert_ne!(analyze(log, true).kind, "mixin");
+    }
+
+    #[test]
+    fn stale_report_does_not_override_current_log() {
+        let dir = std::env::temp_dir().join(format!("arbuz-crash-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("crash-reports")).unwrap();
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        let crash = dir.join("crash-reports/old.txt");
+        let log = dir.join("logs/latest.log");
+        let f = std::fs::File::create(crash).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120))).unwrap();
+        std::fs::write(&log, b"startup\n\xff\nlast error").unwrap();
+        assert_eq!(find_report(&dir).unwrap().0, log);
+        assert_eq!(read_capped(&log, 10, true).unwrap(), "last error");
+        assert!(read_capped(&log, 100, false).unwrap().contains("last error"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

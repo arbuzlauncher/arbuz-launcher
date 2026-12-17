@@ -40,6 +40,7 @@ export function LauncherUpdateModal() {
   };
 
   const install = async () => {
+    if (!upd.autoInstall) return;
     setBusy(true);
     setPct(0);
     try {
@@ -94,9 +95,9 @@ export function LauncherUpdateModal() {
             <button className="btn sm" onClick={() => open(upd.download)} disabled={busy}>
               {t('Скачать вручную')}
             </button>
-            <button className="btn pr" onClick={() => void install()} disabled={busy}>
+            {upd.autoInstall && <button className="btn pr" onClick={() => void install()} disabled={busy}>
               {busy ? t('Устанавливаем…') : t('Обновить и перезапустить')}
-            </button>
+            </button>}
           </div>
         </div>
       </div>

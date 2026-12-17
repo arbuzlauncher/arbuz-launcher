@@ -1,5 +1,5 @@
 // Анализатор конфликтов модов: дубликаты, загрузчик, зависимости, известные пары.
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, type ConflictAction, type Instance, type ModConflict } from '../lib/api';
 import { useT } from '../lib/i18n';
 import { useStore } from '../store';
@@ -10,32 +10,40 @@ const KIND_LABEL: Record<string, string> = {
   missing_dep: 'Нет зависимости',
   disabled_dep: 'Зависимость выключена',
   known: 'Несовместимость',
+  metadata: 'Не проверено',
 };
 
 export function ConflictsPanel({
   inst,
   onApplied,
+  revision,
 }: {
   inst: Instance;
+  revision: unknown;
   /** Перечитать контент после отключения/включения файлов. */
   onApplied?: () => Promise<void> | void;
 }) {
   const t = useT();
-  const [list, setList] = useState<ModConflict[]>([]);
+  const [list, setList] = useState<ModConflict[] | null>(null);
+  const request = useRef(0);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
 
   const load = useCallback(async () => {
+    const seq = ++request.current;
+    setErr('');
+    setList(null);
     try {
-      setErr('');
-      setList(await api.analyzeConflicts(inst.id));
+      const next = await api.analyzeConflicts(inst.id);
+      if (seq === request.current) setList(next);
     } catch (e) {
-      setErr(String(e));
+      if (seq === request.current) setErr(String(e));
     }
-  }, [inst.id]);
+  }, [inst.id, inst.loader, inst.loaderVersion, revision]);
 
   useEffect(() => {
     void load();
+    return () => { request.current++; };
   }, [load]);
 
   const apply = async (a: ConflictAction) => {
@@ -77,10 +85,12 @@ export function ConflictsPanel({
     );
   }
 
+  if (list === null) return <div className="panel conflict-panel"><div className="hint" style={{padding:14}}>{t("Проверяем конфликты…")}</div></div>;
+
   if (list.length === 0) {
     return (
       <div className="panel conflict-panel">
-        <div className="conflict-ok">✓ {t('Конфликтов не найдено — сборка выглядит чистой.')}</div>
+        <div className="conflict-ok">✓ {t('По проверенным метаданным конфликтов не найдено.')} <button className="btn sm" onClick={() => void load()}>{t('Перепроверить')}</button></div>
       </div>
     );
   }

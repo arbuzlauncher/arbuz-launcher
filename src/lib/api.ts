@@ -88,6 +88,7 @@ export interface LauncherUpdate {
   page: string;
   download: string;
   notes: string;
+  autoInstall: boolean;
 }
 
 export interface AnimConfig {

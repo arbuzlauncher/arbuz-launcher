@@ -89,23 +89,25 @@ fn parse_major(text: &str) -> Option<u8> {
 
 /// Запуск `java -version` и разбор результата. `None` — кандидат невалиден.
 async fn probe(path: &Path) -> Option<(u8, String)> {
+    // javaw has no console output; probe its sibling java.exe instead.
+    #[cfg(windows)]
+    let path = if path.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("javaw.exe")) {
+        path.with_file_name("java.exe")
+    } else { path.to_path_buf() };
     let mut cmd = tokio::process::Command::new(path);
-    cmd.arg("-version");
+    cmd.arg("-version").kill_on_drop(true);
     // GUI-процесс без этого флага показывает на Windows мигающее окно консоли.
     crate::winproc::hide_console(&mut cmd);
     let out = tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output())
         .await
         .ok()?
         .ok()?;
-    let text = if !out.stderr.is_empty() {
-        String::from_utf8_lossy(&out.stderr).to_string()
-    } else {
-        String::from_utf8_lossy(&out.stdout).to_string()
-    };
+    if !out.status.success() { return None; }
+    let text = format!("{}\n{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
     let version = text
         .lines()
         .map(|l| l.trim())
-        .find(|l| !l.is_empty())
+        .find(|l| parse_major(l).is_some())
         .unwrap_or("")
         .to_string();
     let major = parse_major(&text)?;
@@ -160,8 +162,9 @@ pub async fn detect_javas() -> Res<Vec<JavaInstall>> {
     for d in &direct {
         for n in PROBE_EXES {
             let p = d.join(n);
-            if p.is_file() && is_java_home(&p) {
-                cands.push(p);
+            if p.is_file() {
+                let canon = std::fs::canonicalize(&p).unwrap_or(p);
+                if is_java_home(&canon) { cands.push(canon); }
             }
         }
     }
@@ -188,6 +191,17 @@ pub async fn detect_javas() -> Res<Vec<JavaInstall>> {
 
     out.sort_by_key(|j| j.major);
     Ok(out)
+}
+
+/// Validate an explicitly configured executable before downloading game assets.
+pub async fn verify_java(path: &Path, required: u32) -> Res<()> {
+    let Some((major, _)) = probe(path).await else {
+        return err(format!("Не удалось запустить Java по пути {}", path.display()));
+    };
+    if u32::from(major) < required {
+        return err(format!("Выбранный файл Java имеет версию {major}; игре требуется Java {required} или новее"));
+    }
+    Ok(())
 }
 
 /// Скачивание и распаковка JRE Adoptium, если нужной версии нет локально.
@@ -281,7 +295,11 @@ pub async fn ensure_java(
     let _ = tokio::fs::remove_file(&tmp).await;
 
     match found {
-        Some(p) => Ok(p),
+        Some(p) => {
+            let Some((actual, _)) = probe(&p).await else { return err("Скачанная Java не запускается"); };
+            if actual != major { return err(format!("Нужна Java {major}, но найдена {actual}")); }
+            Ok(p)
+        },
         None => err("Не удалось найти java после распаковки"),
     }
 }
@@ -358,4 +376,28 @@ fn find_java(root: &Path) -> Option<PathBuf> {
         }
     }
     fallback
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+    #[test]
+    fn version_strings() {
+        assert_eq!(parse_major("java version \"1.8.0_312\""),Some(8));
+        assert_eq!(parse_major("openjdk version \"21.0.6\""),Some(21));
+        assert_eq!(parse_major("openjdk version \"25-ea\""),Some(25));
+        assert_eq!(parse_major("not java"),None);
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_checks_status_and_both_streams() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = std::env::temp_dir().join(format!("arbuz-probe-test-{}",std::process::id()));
+        std::fs::write(&p, "#!/bin/sh\necho warning >&2\necho 'openjdk version \"21.0.6\"'\nexit 0\n").unwrap();
+        std::fs::set_permissions(&p,std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(probe(&p).await.unwrap().0,21);
+        std::fs::write(&p, "#!/bin/sh\necho 'openjdk version \"21.0.6\"'\nexit 1\n").unwrap();
+        assert!(probe(&p).await.is_none());
+        std::fs::remove_file(p).unwrap();
+    }
 }
