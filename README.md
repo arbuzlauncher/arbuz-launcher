@@ -125,8 +125,23 @@ set a version (for example `1.0.11-dev.rc1`). The output ZIPs are in **Actions â
 Artifacts**, not GitHub Releases. CI uses the same version for filenames and
 binaries, runs an import smoke test from the packaged binaries, and does not
 write tags in this mode. PRs also build without publishing. For publishing
-manually, select **publish** from main/master only; prereleases are marked as
-such and tags are written after packaging succeeds.
+manually, select **publish** from main/master or dev (prereleases only on dev).
+Tags are written only after the required tests and packaging succeed.
+
+#### Publish verified dev packages without rebuilding
+
+1. Set the intended prerelease version with `node scripts/set-version.mjs <version>`
+   and push that commit to `dev`.
+2. Wait for its **Build** push run to succeed. Take the run ID from the last
+   segment of the run's URL.
+3. Dispatch **Build** on `dev` with **publish** checked, bump **none**, and
+   **source_run_id** set to that ID. Leave the version blank or enter the
+   checked-in version exactly.
+
+This path verifies the current dev commit, successful platform and test jobs,
+and all seven packages before publishing. The original build artifacts must
+still be available. If dev has advanced, or the artifacts have expired, use a
+fresh successful push build or dispatch without **source_run_id** to rebuild.
 
 ## Documentation
 

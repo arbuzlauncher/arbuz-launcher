@@ -18,6 +18,11 @@ on:
         description: 'Опубликовать после сборок (dev: только prerelease)'
         type: boolean
         default: false
+      source_run_id:
+        description: 'ID успешного push-прогона dev для публикации без пересборки (необязательно)'
+        required: false
+        type: string
+        default: ''
   push:
     branches: [main, master, dev]
     tags: ['v*']
@@ -39,8 +44,10 @@ jobs:
   # A single immutable checkout SHA and version for all platforms.
   prepare:
     name: Версия и тег
-    needs: [check, ui-smoke]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     timeout-minutes: 10
     outputs:
       version: ${{ steps.ver.outputs.version }}
@@ -50,6 +57,7 @@ jobs:
       prerelease: ${{ steps.ver.outputs.prerelease }}
       create_tag: ${{ steps.ver.outputs.create_tag }}
       branch: ${{ steps.ver.outputs.branch }}
+      artifact_ids: ${{ steps.source.outputs.artifact_ids }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -68,8 +76,20 @@ jobs:
           COMMIT_MSG: ${{ github.event.head_commit.message }}
         run: node scripts/ci-release.mjs
 
+      - name: Проверить исходный CI-прогон
+        id: source
+        if: inputs.source_run_id != ''
+        env:
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+          BUMP: ${{ inputs.bump }}
+          PUBLISH: ${{ inputs.publish }}
+        run: node scripts/ci-promote.mjs verify-run
+
   # Типы и тесты Rust — на каждый PR и push.
   check:
+    if: inputs.source_run_id == ''
     name: Проверка (tsc + cargo test)
     runs-on: ubuntu-22.04
     timeout-minutes: 45
@@ -113,12 +133,13 @@ jobs:
         run: pnpm exec vite build
 
       - name: План релиза и версии
-        run: node --test scripts/release.test.mjs
+        run: node --test scripts/release.test.mjs scripts/ci-promote.test.mjs
 
       - name: Тесты Rust
         run: pnpm test
 
   ui-smoke:
+    if: inputs.source_run_id == ''
     name: Проверка интерфейса в Chromium
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -160,6 +181,7 @@ jobs:
           python scripts/test-frontend-ipc.py
 
   windows:
+    if: inputs.source_run_id == ''
     name: Windows (exe + setup)
     needs: prepare
     runs-on: windows-latest
@@ -249,10 +271,14 @@ jobs:
           path: out/*
 
   macos:
+    if: inputs.source_run_id == ''
     name: macOS (universal dmg)
     needs: prepare
     runs-on: macos-15-intel
     timeout-minutes: 90
+    env:
+      CARGO_PROFILE_RELEASE_LTO: 'thin'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '8'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -343,6 +369,7 @@ jobs:
           path: out/*
 
   linux:
+    if: inputs.source_run_id == ''
     name: Linux (AppImage, deb, rpm, tar.xz)
     needs: prepare
     runs-on: ubuntu-22.04
@@ -437,17 +464,49 @@ jobs:
 
   release:
     name: Публикация релиза
-    needs: [prepare, windows, macos, linux]
-    if: needs.prepare.outputs.publish == 'true'
+    needs: [prepare, check, ui-smoke, windows, macos, linux]
+    if: >-
+      ${{ !cancelled() && needs.prepare.result == 'success' &&
+          needs.prepare.outputs.publish == 'true' &&
+          ((inputs.source_run_id != '' && needs.prepare.outputs.artifact_ids != '') ||
+           (inputs.source_run_id == '' &&
+            needs.check.result == 'success' && needs.ui-smoke.result == 'success' &&
+            needs.windows.result == 'success' && needs.macos.result == 'success' &&
+            needs.linux.result == 'success')) }}
     permissions:
+      actions: read
       contents: write
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/download-artifact@v4
+        if: inputs.source_run_id == ''
         with:
           path: dist
           merge-multiple: true
+
+      - uses: actions/download-artifact@v8
+        if: inputs.source_run_id != ''
+        with:
+          path: dist
+          merge-multiple: true
+          artifact-ids: ${{ needs.prepare.outputs.artifact_ids }}
+          run-id: ${{ inputs.source_run_id }}
+          github-token: ${{ github.token }}
+          digest-mismatch: error
+
+      - uses: actions/checkout@v4
+        if: needs.prepare.outputs.create_tag == 'true'
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+          path: source
+
+      - name: Проверить набор артефактов релиза
+        if: inputs.source_run_id != ''
+        working-directory: source
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: node scripts/ci-promote.mjs verify-files ../dist
 
       - name: Список файлов
         run: find dist -type f | sort
@@ -457,12 +516,6 @@ jobs:
           cd dist
           find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt
           cat SHA256SUMS.txt
-
-      - uses: actions/checkout@v4
-        if: needs.prepare.outputs.create_tag == 'true'
-        with:
-          ref: ${{ needs.prepare.outputs.ref }}
-          path: source
 
       - name: Версионный коммит и тег
         if: needs.prepare.outputs.create_tag == 'true'
