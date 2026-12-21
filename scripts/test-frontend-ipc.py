@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from urllib.parse import urlparse
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 DIST = (Path(__file__).resolve().parents[1] / "dist").resolve()
 URL = "http://arbuz.test/"
@@ -145,6 +145,8 @@ def test_custom_versions_and_first_neoforge_line(page):
     page.evaluate('window.finishVersionForm()')
     page.wait_for_function("count('remove_custom_version') === 1")
     manager.locator('.sw', has_text='local~fixture').wait_for(state='detached')
+    # The store repaint and the modal's pending state clear independently.
+    expect(manager.get_by_role('button', name='Отмена', exact=True)).to_be_enabled()
     page.keyboard.press('Escape')
     manager.wait_for(state='detached')
 

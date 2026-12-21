@@ -370,11 +370,15 @@ jobs:
           if ($repair.ExitCode -ne 0 -or [IO.File]::ReadAllText($pointer, [Text.Encoding]::Unicode) -ine $old) {
             throw 'A blank repair lost the existing data selection'
           }
-          $un = Join-Path $moved 'uninstall.exe'
+          # _?= runs synchronously without NSIS's usual temporary self-copy.
+          # Run a copy outside INSTDIR so the uninstaller can stage its original.
+          $un = Join-Path $base 'uninstall-relocation-smoke.exe'
+          Copy-Item -LiteralPath (Join-Path $moved 'uninstall.exe') -Destination $un -Force
           $removed = Start-Process -FilePath $un -ArgumentList "/S _?=$moved" -Wait -PassThru
-          if ($removed.ExitCode -ne 0 -or (Test-Path -LiteralPath $pointer) -or -not (Test-Path -LiteralPath $fixture)) {
-            throw 'Uninstall did not remove only the relocation pointer'
-          }
+          if ($removed.ExitCode -ne 0) { throw "Relocated uninstall exited with $($removed.ExitCode)" }
+          if (Test-Path -LiteralPath $pointer) { throw 'Relocated uninstall left the relocation pointer' }
+          if (-not (Test-Path -LiteralPath $fixture -PathType Leaf)) { throw 'Relocated uninstall removed the previous data fixture' }
+          if ((Get-Content -LiteralPath $fixture -Raw) -ne '{"fixture":true}') { throw 'Relocated uninstall changed the previous data fixture' }
           # Simulate the marker left behind by a previous installer version.
           New-Item -ItemType Directory -Force $moved | Out-Null
           [IO.File]::WriteAllText($pointer, $old, [Text.Encoding]::Unicode)
