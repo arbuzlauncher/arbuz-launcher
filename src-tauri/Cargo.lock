@@ -93,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "arbuz-launcher"
-version = "1.0.10-dev.rc2"
+version = "1.0.11-dev.rc2"
 dependencies = [
  "base64 0.22.1",
  "cafebabe",

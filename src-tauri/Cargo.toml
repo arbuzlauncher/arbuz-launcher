@@ -1,6 +1,6 @@
 [package]
 name = "arbuz-launcher"
-version = "1.0.10-dev.rc2"
+version = "1.0.11-dev.rc2"
 edition = "2021"
 
 [lib]
