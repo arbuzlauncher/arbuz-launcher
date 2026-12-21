@@ -353,8 +353,8 @@ input.cp-hex[type=text]{flex:1;min-width:0;padding:7px 10px;font:12px/1 ui-monos
 .cp-swatch:hover{transform:scale(1.14)}
 .cp-swatch.on{box-shadow:inset 0 0 0 2px #fff,0 0 0 2px var(--on)}
 .cp-ramp{display:flex;height:22px;border-radius:7px;overflow:hidden;margin-top:12px}
-.cp-ramp i{flex:1;cursor:pointer;transition:transform var(--d-press) var(--anim-ease)}
-.cp-ramp i:hover{transform:scaleY(1.18)}
+.cp-ramp button{flex:1;border:0;border-radius:0;padding:0;cursor:pointer;transition:transform var(--d-press) var(--anim-ease)}
+.cp-ramp button:hover{transform:scaleY(1.18)}
 .accent-row{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
 .accent-meta{display:flex;flex-direction:column;gap:2px;min-width:0}
 .accent-meta b{font:600 19px/1.15 ui-monospace,Consolas,monospace;letter-spacing:.05em}

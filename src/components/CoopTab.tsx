@@ -2,14 +2,14 @@ import { useT } from '../lib/i18n';
 import { MaterialIcon } from '../lib/material-icons';
 import { Icon } from '../lib/nav-icons';
 import { monetLike } from '../lib/theme';
-import { curInstance, useStore } from '../store';
+import { effectiveStyle, curInstance, useStore } from '../store';
 import { LanShare } from './LanShare';
 
 /** Вкладка «Co-op»: игра с друзьями по коду (P2P) или через роутер. */
 export function CoopTab() {
   const t = useT();
   const s = useStore();
-  const monet = monetLike(s.config.style);
+  const monet = monetLike(effectiveStyle(s));
   const inst = curInstance(s);
 
   return (

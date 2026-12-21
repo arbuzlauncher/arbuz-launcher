@@ -278,8 +278,8 @@ arbuz.on("tick", (data) => { ... }); // events from Python
 | `arbuz.config.set(key, value)` | Writes a launcher setting (needs `config`). |
 | `arbuz.toast(message)` | Shows a launcher toast. |
 | `arbuz.resize(height)` | Changes the panel height (200–4000 px). |
-| `arbuz.open(panelId)` | Opens another panel by id. |
-| `arbuz.close()` | Closes the panel and returns to settings. |
+| `arbuz.open(panelId)` | Opens a sidebar panel belonging to this plugin by local id; returns false if absent. |
+| `arbuz.close()` | Closes this panel: a full-screen panel returns to Settings; an embedded Settings panel collapses in place. |
 | `arbuz.on(event, fn)` | Subscribes to events sent by `arbuz.ui.emit`. |
 | `arbuz.emit(event, data)` | Sends an event to Python: `panel.event.<event>` hook. |
 | `arbuz.theme` | `{ dark, accent, style, radius }`. |
@@ -342,3 +342,13 @@ Panels are self-contained: inline HTML, CSS and JavaScript are allowed, but the
 launcher CSP blocks external CDN scripts. Bundle library code into the `js`
 field. Images may use `data:` URLs. Use `arbuz.command` for anything that needs
 the launcher or the network; the iframe itself has no Tauri access.
+
+### Восстановление переключателей плагинов
+
+Список выключенных плагинов хранится в `.disabled.json` в папке плагинов.
+Если файл повреждён или недоступен, лаунчер не загружает плагины и не
+перезаписывает список при переключении. Откройте **Папка плагинов**,
+сохраните повреждённый файл отдельно и восстановите проверенную копию
+(после успешной записи создаётся `.disabled.last-good.json`), затем нажмите
+**Перезагрузить**. Если копии нет, создайте корректный JSON-массив строк
+с идентификаторами тех плагинов, которые должны оставаться выключенными.

@@ -45,7 +45,7 @@ class _HTTP:
 class _Storage:
     def get(self, key, default=None):
         v = _loads(_n.storage_get(PLUGIN_ID, str(key)))
-        return default if v is None else v
+        return v["value"] if v["found"] else default
     def set(self, key, value):
         _n.storage_set(PLUGIN_ID, str(key), _dumps(value))
     def all(self):

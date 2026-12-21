@@ -37,6 +37,7 @@ mod skins;
 mod state;
 mod store;
 mod studio;
+mod update_gate;
 mod updates;
 mod winproc;
 
@@ -93,6 +94,34 @@ fn launcher_exit_flush_result(app: tauri::AppHandle, ticket: u64, saved: bool) {
     }
 }
 
+// An explicit relocated data path may be temporarily offline. No startup
+// service is allowed to create a fresh tree there. A successful config retry
+// can start services against the reconnected data without relaunching.
+fn start_storage_services(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.load(Ordering::Acquire) || paths::prepare_data_root().is_err()
+        || STARTED.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err()
+    {
+        return;
+    }
+    let root = paths::root();
+    let _ = app.asset_protocol_scope().allow_directory(&root, true);
+    tauri::async_runtime::spawn_blocking(|| {
+        updates::prune_stale_downloads(&paths::updates_dir());
+        #[cfg(target_os = "linux")]
+        updates::prune_stale_appimage_attempts(&paths::updates_dir());
+        http::prune_stale_game_downloads();
+    });
+    let plugin_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = plugin_app.state::<AppState>();
+        let enabled = state.config.lock().await.plugins_enabled;
+        crate::plugins::manager::start(enabled);
+    });
+    crate::scanner::fractureiser::startup_scan(app.clone());
+}
+
 /// Показывает главное окно (из трея или по клику по иконке).
 fn show_main(app: &tauri::AppHandle) {
     use tauri::Manager;
@@ -144,7 +173,11 @@ fn setup_python_home(allow_external: bool) -> Option<std::path::PathBuf> {
 
 pub fn run() {
     let smoke = std::env::args_os().skip(1).any(|arg| arg == "--packaging-smoke-test");
-    let python_home = setup_python_home(!smoke);
+    let appimage_probe = cfg!(target_os = "linux")
+        && std::env::args_os().skip(1).any(|arg| arg == "--appimage-update-probe");
+    let web_smoke = appimage_probe || (cfg!(windows)
+        && std::env::args_os().skip(1).any(|arg| arg == "--webview-smoke-test"));
+    let python_home = setup_python_home(!(smoke || web_smoke));
     // CI calls the freshly packaged entry point without opening a WebView,
     // creating user data, accessing a network or executing a launcher plugin.
     if smoke {
@@ -154,6 +187,32 @@ pub fn run() {
                 .all(|module| py.import(*module).is_ok())
         });
         std::process::exit(if ok { 0 } else { 1 });
+    }
+    let context = tauri::generate_context!();
+    #[cfg(any(windows, target_os = "linux"))]
+    if web_smoke {
+        // A real local renderer, without game/provider plugins or user data.
+        // On Linux the updater additionally checks the versioned sentinel:
+        // an old binary ignoring the new flag must never count as ready.
+        let mut context = context;
+        context.config_mut().app.windows.clear();
+        let result = tauri::Builder::default()
+            .setup(move |app| {
+                use tauri::Manager;
+                tauri::WebviewWindowBuilder::new(app, "smoke", tauri::WebviewUrl::App("webview-smoke.html".into()))
+                    .visible(false)
+                    .on_document_title_changed(move |window, title| {
+                        if title == "Arbuz runtime ready" {
+                            if appimage_probe { println!("ARBUZ_APPIMAGE_PROBE_READY_1"); }
+                            window.app_handle().exit(0);
+                        }
+                    })
+                    .build()?;
+                Ok(())
+            })
+            .run(context);
+        if result.is_err() { std::process::exit(1); }
+        return;
     }
     tauri::Builder::default()
         // Должен быть первым плагином: второй запуск не создаёт окно,
@@ -165,13 +224,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::new())
         .setup(|app| {
-            // Данные лаунчера лежат в своей папке, а не в AppData, и её путь
-            // заранее неизвестен. Разрешаем asset-протоколу читать из неё,
-            // иначе обои главной и иконки контента не открываются.
             use tauri::Manager;
-            let root = paths::root();
-            let _ = std::fs::create_dir_all(&root);
-            let _ = app.asset_protocol_scope().allow_directory(&root, true);
 
             // Закрытие окна прячет лаунчер в трей (если так включено в настройках).
             if let Some(win) = app.get_webview_window("main") {
@@ -244,34 +297,8 @@ pub fn run() {
             if tray_result.is_ok() {
                 TRAY_OK.store(true, std::sync::atomic::Ordering::Relaxed);
             }
-            // Плагины и темы инициализируем после создания состояния: конфиг
-            // читается асинхронно, а PyO3 не должен блокировать первый кадр.
             crate::plugins::runtime::set_app(app.handle().clone());
-            let plugin_app = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                use tauri::Manager;
-                let state = plugin_app.state::<AppState>();
-                let enabled = state.config.lock().await.plugins_enabled;
-                crate::plugins::manager::cleanup_legacy_artifacts();
-                crate::plugins::manager::reload(enabled);
-                let _ = crate::plugins::call_hook(
-                    "launcher.start",
-                    &serde_json::json!({
-                        "version": env!("CARGO_PKG_VERSION"),
-                        "dataDir": paths::root().to_string_lossy(),
-                    }),
-                );
-                let _ = crate::plugins::call_hook("launcher.ready", &serde_json::json!({}));
-                // Сообщаем интерфейсу, что реестр плагинов готов: первый запрос
-                // из webview мог прийти раньше, чем Python закончил загрузку.
-                crate::plugins::runtime::emit(
-                    "plugins.changed",
-                    serde_json::json!({ "action": "startup" }),
-                );
-            });
-
-            // Fractureiser: фоновая проверка всех профилей при каждом запуске.
-            crate::scanner::fractureiser::startup_scan(app.handle().clone());
+            start_storage_services(app.handle());
 
             Ok(())
         })
@@ -355,6 +382,7 @@ pub fn run() {
             commands::analyze_logs,
             commands::log_journal,
             commands::log_support_report,
+            commands::log_support_snapshot,
             commands::log_save_report,
             commands::log_rules,
             commands::log_update_rules,
@@ -441,8 +469,11 @@ pub fn run() {
             plugins_api::theme_export,
             commands::launcher_update_download,
             commands::launcher_update_install,
+            commands::launcher_update_ui_ready,
+            commands::launcher_update_error,
+            commands::launcher_update_dismiss_error,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building tauri application")
         .run(|_app, event| {
             if let tauri::RunEvent::Exit = event {

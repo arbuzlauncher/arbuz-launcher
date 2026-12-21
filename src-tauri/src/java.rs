@@ -93,7 +93,7 @@ fn parse_major(text: &str) -> Option<u8> {
 }
 
 /// Запуск `java -version` и разбор результата. `None` — кандидат невалиден.
-async fn probe(path: &Path) -> Option<(u8, String)> {
+async fn probe(path: &Path) -> Option<(u8, String, String)> {
     // javaw has no console output; probe its sibling java.exe instead.
     #[cfg(windows)]
     let path = if path
@@ -105,7 +105,8 @@ async fn probe(path: &Path) -> Option<(u8, String)> {
         path.to_path_buf()
     };
     let mut cmd = tokio::process::Command::new(path);
-    cmd.arg("-version").kill_on_drop(true);
+    cmd.args(["-XshowSettings:properties", "-version"])
+        .kill_on_drop(true);
     // GUI-процесс без этого флага показывает на Windows мигающее окно консоли.
     crate::winproc::hide_console(&mut cmd);
     let out = tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output())
@@ -127,11 +128,52 @@ async fn probe(path: &Path) -> Option<(u8, String)> {
         .unwrap_or("")
         .to_string();
     let major = parse_major(&text)?;
-    Some((major, version))
+    let arch = text
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .find(|(key, _)| key.trim() == "os.arch")?
+        .1
+        .trim()
+        .to_ascii_lowercase();
+    Some((major, version, arch))
+}
+
+// Native rules and Java selection share the same target ABI. A successful Java
+// process probe is also required: architecture labels alone do not prove Rosetta works.
+fn compatible_arch(vm: &str, host: &str) -> bool {
+    match host {
+        "x86_64" => matches!(vm, "amd64" | "x86_64" | "x64"),
+        "x86" => matches!(vm, "x86" | "i386" | "i486" | "i586" | "i686"),
+        "aarch64" => matches!(vm, "aarch64" | "arm64"),
+        other => vm == other,
+    }
+}
+
+fn other_mac_abi(target: &str, vm: &str, os: &str, host: &str) -> bool {
+    os == "macos" && host == "aarch64" && match target {
+        "x86_64" => compatible_arch(vm, "aarch64"),
+        "aarch64" => compatible_arch(vm, "x86_64"),
+        _ => false,
+    }
+}
+fn probe_failure(path: &Path, target: &str) -> AppError {
+    let extra = if target == "x86_64" && cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        ". Для Intel-библиотек этой версии Minecraft нужны Rosetta 2 и Java x86_64"
+    } else { "" };
+    AppError::Msg(format!("Не удалось запустить Java по пути {}{extra}", path.display()))
+}
+fn arch_error(actual: &str, target: &str) -> AppError {
+    let extra = if target == "x86_64" && cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        " Установите Rosetta 2 и выберите Intel Java (x86_64)."
+    } else { " Выберите совместимую Java." };
+    AppError::Msg(format!("Архитектура Java ({actual}) не подходит: клиентские библиотеки требуют {target}.{extra}"))
 }
 
 /// Поиск всех доступных установок Java.
 pub async fn detect_javas() -> Res<Vec<JavaInstall>> {
+    discover_javas(None).await
+}
+async fn discover_javas(target: Option<&str>) -> Res<Vec<JavaInstall>> {
     let mut direct: Vec<PathBuf> = Vec::new();
     let mut roots: Vec<PathBuf> = Vec::new();
 
@@ -198,7 +240,13 @@ pub async fn detect_javas() -> Res<Vec<JavaInstall>> {
         if !seen.insert(key) {
             continue;
         }
-        if let Some((major, version)) = probe(&canon).await {
+        if let Some((major, version, arch)) = probe(&canon).await {
+            let matches = match target {
+                Some(required) => compatible_arch(&arch, required),
+                None => compatible_arch(&arch, std::env::consts::ARCH) ||
+                    (cfg!(all(target_os = "macos", target_arch = "aarch64")) && compatible_arch(&arch, "x86_64")),
+            };
+            if !matches { continue; }
             out.push(JavaInstall {
                 major,
                 version,
@@ -212,13 +260,25 @@ pub async fn detect_javas() -> Res<Vec<JavaInstall>> {
 }
 
 /// Validate an explicitly configured executable before downloading game assets.
-pub async fn verify_java(path: &Path, required: u32) -> Res<()> {
-    let Some((major, _)) = probe(path).await else {
-        return err(format!(
-            "Не удалось запустить Java по пути {}",
-            path.display()
-        ));
+pub async fn verify_java(path: &Path, required: u32, target: &str) -> Res<()> {
+    verify_java_for(path, required, target, false).await
+}
+
+/// A loader installer is a separate Java program. It can run with a working
+/// native or Rosetta JVM on Apple Silicon; it does not load the game's natives.
+pub(crate) async fn verify_installer_java(path: &Path, required: u32) -> Res<()> {
+    verify_java_for(path, required, std::env::consts::ARCH, true).await
+}
+
+async fn verify_java_for(path: &Path, required: u32, target: &str, installer: bool) -> Res<()> {
+    let Some((major, _, arch)) = probe(path).await else {
+        return Err(probe_failure(path, target));
     };
+    if !compatible_arch(&arch, target) && !(installer &&
+        other_mac_abi(target, &arch, std::env::consts::OS, std::env::consts::ARCH))
+    {
+        return Err(arch_error(&arch, target));
+    }
     if u32::from(major) < required {
         return err(format!(
             "Выбранный файл Java имеет версию {major}; игре требуется Java {required} или новее"
@@ -235,6 +295,57 @@ pub(crate) fn required_major(configured: u8, required: u32) -> Res<u8> {
         .map_err(|_| AppError::Msg(format!("Лаунчер не поддерживает Java {required}")))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct RuntimePlan<'a> {
+    pub major: u8,
+    pub minimum: u32,
+    pub arch: &'a str,
+}
+
+impl<'a> RuntimePlan<'a> {
+    pub(crate) fn new(configured: u8, minimum: u32, arch: &'a str) -> Res<Self> {
+        Ok(Self { major: required_major(configured, minimum)?, minimum, arch })
+    }
+}
+
+/// A global Java preference picks a binary, not a way to override a game's
+/// required major. Incompatible generations keep their own managed runtime.
+pub async fn for_profile_arch(app: &tauri::AppHandle, state: &crate::state::AppState, id: &str,
+                              major: u8, lo: f32, hi: f32, target: &str) -> Res<PathBuf> {
+    let path = {
+        let c = state.config.lock().await;
+        (c.default_java == major)
+            .then(|| c.default_java_path.clone())
+            .flatten()
+    };
+    if let Some(path) = path.filter(|s| !s.trim().is_empty()) {
+        let p = PathBuf::from(path);
+        if !p.is_absolute()
+            || !p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| JAVA_EXES.iter().any(|e| n.eq_ignore_ascii_case(e)))
+            || !is_java_home(&p)
+        {
+            return err("Путь к выбранной Java больше не указывает на установленную среду");
+        }
+        let info = probe(&p).await;
+        match info {
+            Some((v, _, arch)) if v == major && compatible_arch(&arch, target) => return Ok(p),
+            // A working global runtime for the other macOS ABI is not an explicit
+            // override. Find the right binary rather than mixing native libraries.
+            Some((v, _, arch)) if v == major && other_mac_abi(target, &arch,
+                std::env::consts::OS, std::env::consts::ARCH) => {},
+            _ => return err(format!("Выбранная по умолчанию Java {major} недоступна или несовместима: {}. Обновите выбор в настройках.", p.display())),
+        }
+    }
+    ensure_for_arch(app, &state.http, id, major, lo, hi, target).await.map_err(|e| {
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) && target == "x86_64" {
+            AppError::Msg(format!("Для этой версии Minecraft на Apple Silicon нужны Rosetta 2 и Intel Java {major} (x86_64). Не удалось подобрать среду: {e}"))
+        } else { e }
+    })
+}
+
 /// Скачивание и распаковка JRE Adoptium, если нужной версии нет локально.
 pub async fn ensure_java(
     app: &tauri::AppHandle,
@@ -244,12 +355,21 @@ pub async fn ensure_java(
     lo: f32,
     hi: f32,
 ) -> Res<PathBuf> {
+    ensure_for_arch(app,http,progress_id,major,lo,hi,std::env::consts::ARCH).await
+}
+
+fn runtime_destination(major: u8, arch: &str, host: &str) -> PathBuf {
+    if arch == host { paths::java_dir(major) }
+    else { paths::runtimes_dir().join(format!("java{major}-{arch}")) }
+}
+async fn ensure_for_arch(app: &tauri::AppHandle, http: &reqwest::Client, progress_id: &str,
+                         major: u8, lo: f32, hi: f32, target: &str) -> Res<PathBuf> {
     let lock = {
         let mut locks = INSTALL_LOCKS.lock().await;
         Arc::clone(locks.entry(major).or_default())
     };
     let _operation = lock.lock().await;
-    if let Some(j) = detect_javas().await?.into_iter().find(|j| j.major == major) {
+    if let Some(j) = discover_javas(Some(target)).await?.into_iter().find(|j| j.major == major) {
         return Ok(PathBuf::from(j.path));
     }
 
@@ -260,10 +380,11 @@ pub async fn ensure_java(
     } else {
         "linux"
     };
-    let arch = if cfg!(target_arch = "aarch64") {
-        "aarch64"
-    } else {
-        "x64"
+    let arch = match target {
+        "aarch64" => "aarch64",
+        "x86_64" => "x64",
+        "x86" => "x32",
+        _ => return err("Автоустановка Java для этой архитектуры не поддерживается"),
     };
 
     // Сборку берём через assets API: он отдаёт ссылку вместе с sha256 и размером.
@@ -305,6 +426,7 @@ pub async fn ensure_java(
     };
 
     let stage = Arc::new(paths::TempDir::new_in(&paths::runtimes_dir(), "jre")?);
+    crate::http::mark_jre_stage(stage.path())?;
     let tmp = stage.path().join(format!("java{major}.{ext}"));
     crate::http::download_all(
         app,
@@ -337,16 +459,19 @@ pub async fn ensure_java(
 
     let candidate =
         found.ok_or_else(|| AppError::Msg("Не удалось найти java после распаковки".into()))?;
-    let Some((actual, _)) = probe(&candidate).await else {
-        return err("Скачанная Java не запускается");
+    let Some((actual, _, arch)) = probe(&candidate).await else {
+        return Err(probe_failure(&candidate, target));
     };
+    if !compatible_arch(&arch, target) {
+        return Err(arch_error(&arch, target));
+    }
     if actual != major {
         return err(format!("Нужна Java {major}, но найдена {actual}"));
     }
     let rel = candidate
         .strip_prefix(&unpacked)
         .map_err(|_| AppError::Msg("Некорректный путь установленной Java".into()))?;
-    let dest = paths::java_dir(major);
+    let dest = runtime_destination(major, target, std::env::consts::ARCH);
     let previous = stage.path().join("previous");
     // No await inside this commit step: cancellation never strands the old
     // runtime between the backup and publish renames.
@@ -460,13 +585,34 @@ mod probe_tests {
         let p = std::env::temp_dir().join(format!("arbuz-probe-test-{}", std::process::id()));
         std::fs::write(
             &p,
-            "#!/bin/sh\necho warning >&2\necho 'openjdk version \"21.0.6\"'\nexit 0\n",
+            "#!/bin/sh\necho '    os.arch = amd64' >&2\necho 'openjdk version \"21.0.6\"'\nexit 0\n",
         )
         .unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(probe(&p).await.unwrap().0, 21);
+        assert!(verify_java(&p,17,"x86_64").await.is_ok());
+        assert!(verify_java(&p,17,"aarch64").await.is_err());
+        assert!(verify_java(&p,25,"x86_64").await.is_err());
         std::fs::write(&p, "#!/bin/sh\necho 'openjdk version \"21.0.6\"'\nexit 1\n").unwrap();
         assert!(probe(&p).await.is_none());
+        assert!(verify_java(&p,17,"x86_64").await.is_err());
         std::fs::remove_file(p).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod arch_tests {
+    #[test]
+    fn jvm_arch_is_not_assumed_from_executable_name() {
+        assert!(super::compatible_arch("amd64", "x86_64"));
+        assert!(!super::compatible_arch("x86_64", "aarch64"));
+        assert!(super::compatible_arch("arm64", "aarch64"));
+        assert!(!super::compatible_arch("x86", "x86_64"));
+        assert!(super::other_mac_abi("aarch64","amd64","macos","aarch64"));
+        assert!(super::other_mac_abi("x86_64","arm64","macos","aarch64"));
+        assert!(!super::other_mac_abi("x86_64","arm64","linux","aarch64"));
+        assert!(!super::other_mac_abi("aarch64","i686","macos","aarch64"));
+        assert_ne!(super::runtime_destination(17,"x86_64","aarch64"),
+                   super::runtime_destination(17,"aarch64","aarch64"));
     }
 }

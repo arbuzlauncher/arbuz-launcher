@@ -24,16 +24,11 @@ fn validate(name: &str) -> Res<()> {
     Ok(())
 }
 
-/// Добавляет офлайн-аккаунт и делает его активным.
+/// Добавляет офлайн-аккаунт; явный выбор делает интерфейс после успешного входа.
 pub async fn add(name: &str) -> Res<Account> {
     let name = name.trim();
     validate(name)?;
     let uuid = offline_uuid(name);
-
-    if let Some(existing) = super::list().await?.into_iter().find(|a| a.id == uuid) {
-        super::set_active(&existing.id).await?;
-        return Ok(existing);
-    }
 
     let acc = Account {
         id: uuid,
@@ -41,8 +36,8 @@ pub async fn add(name: &str) -> Res<Account> {
         name: name.to_string(),
         note: "без интернета".to_string(),
         plugin_provider: None,
+        game_uuid: None,
+        plugin_owner: None,
     };
-    super::add(acc.clone()).await?;
-    super::set_active(&acc.id).await?;
-    Ok(acc)
+    super::save_login(acc, None).await
 }

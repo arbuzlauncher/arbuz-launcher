@@ -5,7 +5,8 @@
 
 use super::classfile::{self, ClassData};
 use super::config::Limits;
-use std::collections::BTreeMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 
 /// Всё, что правила сканера могут посмотреть в одном jar.
@@ -23,12 +24,16 @@ pub(crate) struct JarEvidence {
     pub mod_json: Option<serde_json::Value>,
     /// `META-INF/mods.toml` | `META-INF/neoforge.mods.toml`.
     pub mods_toml: Option<toml::Value>,
+    /// Recognized metadata in a pre-1.13 Forge mod (mcmod.info).
+    pub legacy_forge_metadata: bool,
     /// Суммарный распакованный размер по центральному каталогу.
     pub total_uncompressed: u64,
     /// Превышен лимит записей или суммарного размера (zip-бомба).
     pub over_limits: bool,
     /// Архив не открылся или битый.
     pub zip_error: bool,
+    /// A bundled JAR exactly matches the local SHA-256 denylist.
+    pub known_nested_archive: bool,
 }
 
 /// Читает запись целиком, если её заявленный размер в лимите.
@@ -70,14 +75,35 @@ fn parse_manifest(raw: &[u8]) -> BTreeMap<String, String> {
     out
 }
 
+fn has_legacy_forge_metadata(bytes: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else { return false; };
+    let has_mod_id = |entry: &serde_json::Value| {
+        entry.get("modid").and_then(serde_json::Value::as_str)
+            .is_some_and(|id| !id.trim().is_empty())
+    };
+    has_mod_id(&value)
+        || value.as_array().or_else(|| value.get("modList")?.as_array())
+            .is_some_and(|entries| entries.iter().any(has_mod_id))
+}
+
 /// Собирает улики из байтов jar.
+#[cfg(test)]
 pub(crate) fn evidence_from_bytes(bytes: &[u8], limits: &Limits) -> JarEvidence {
+    evidence_with_denylist(bytes, limits, &HashSet::new())
+}
+
+pub(crate) fn evidence_with_denylist(
+    bytes: &[u8], limits: &Limits, denied_hashes: &HashSet<[u8; 32]>,
+) -> JarEvidence {
     let mut ev = JarEvidence::default();
-    collect(bytes, limits, &mut ev, 0, &mut 0, &mut 0);
+    collect(bytes, limits, &mut ev, 0, &mut 0, &mut 0, denied_hashes);
     ev
 }
 
-fn collect(bytes: &[u8], limits: &Limits, ev: &mut JarEvidence, depth: usize, entries_seen: &mut usize, parsed_bytes: &mut u64) {
+fn collect(
+    bytes: &[u8], limits: &Limits, ev: &mut JarEvidence, depth: usize,
+    entries_seen: &mut usize, parsed_bytes: &mut u64, denied_hashes: &HashSet<[u8; 32]>,
+) {
     if bytes.len() as u64 > limits.max_jar_bytes || depth > 4 {
         ev.over_limits = true;
         return;
@@ -122,7 +148,13 @@ fn collect(bytes: &[u8], limits: &Limits, ev: &mut JarEvidence, depth: usize, en
         }
         if lower.ends_with(".jar") {
             match read_entry(&mut entry, limits.max_jar_bytes.min(128 * 1024 * 1024)) {
-                Some(data) => collect(&data, limits, ev, depth + 1, entries_seen, parsed_bytes),
+                Some(data) => {
+                    if !ev.known_nested_archive && !denied_hashes.is_empty() {
+                        let hash: [u8; 32] = Sha256::digest(&data).into();
+                        ev.known_nested_archive = denied_hashes.contains(&hash);
+                    }
+                    collect(&data, limits, ev, depth + 1, entries_seen, parsed_bytes, denied_hashes);
+                }
                 None => ev.over_limits = true,
             }
             if ev.over_limits { return; }
@@ -152,6 +184,11 @@ fn collect(bytes: &[u8], limits: &Limits, ev: &mut JarEvidence, depth: usize, en
             "fabric.mod.json" | "quilt.mod.json" => {
                 if let Some(data) = read_entry(&mut entry, 1024 * 1024) {
                     ev.mod_json = serde_json::from_slice(&data).ok();
+                }
+            }
+            "mcmod.info" => {
+                if let Some(data) = read_entry(&mut entry, 1024 * 1024) {
+                    ev.legacy_forge_metadata |= has_legacy_forge_metadata(&data);
                 }
             }
             "META-INF/mods.toml" | "META-INF/neoforge.mods.toml" => {

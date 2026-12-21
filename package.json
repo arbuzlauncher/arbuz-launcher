@@ -1,14 +1,14 @@
 {
   "name": "arbuz-launcher",
   "private": true,
-  "version": "1.0.10-dev.rc2",
+  "version": "1.0.11-dev.rc.3",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "icon": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/make-icon.ps1",
     "installer": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/make-installer.ps1",
     "dist": "tauri build --no-bundle && pnpm installer",
-    "build": "tsc && vite build",
+    "build": "node scripts/check-i18n-tokens.mjs && tsc && vite build",
     "check": "tsc --noEmit",
     "test": "node scripts/test-rust.mjs",
     "version:set": "node scripts/set-version.mjs",

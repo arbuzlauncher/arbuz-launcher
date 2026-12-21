@@ -387,14 +387,11 @@ async fn authenticate(
 
 async fn persist_login(app: &AppHandle, attempt: Uuid, login: McLogin, ms_refresh: String) -> Res<Account> {
     step(app, attempt, "Сохранение аккаунта");
-    super::secret_set(
-        &login.uuid,
-        &json!({
-            "msRefresh": ms_refresh,
-            "mcToken": login.mc_token,
-            "expiresAt": login.expires_at
-        }),
-    )?;
+    let secret = json!({
+        "msRefresh": ms_refresh,
+        "mcToken": login.mc_token,
+        "expiresAt": login.expires_at
+    });
 
     let acc = Account {
         id: login.uuid,
@@ -402,17 +399,16 @@ async fn persist_login(app: &AppHandle, attempt: Uuid, login: McLogin, ms_refres
         name: login.name,
         note: "Microsoft".to_string(),
         plugin_provider: None,
+        game_uuid: None,
+        plugin_owner: None,
     };
-    if super::list().await?.iter().all(|a| a.id != acc.id) {
-        super::add(acc.clone()).await?;
-    }
-    super::set_active(&acc.id).await?;
-    Ok(acc)
+    super::save_login(acc, Some(&secret)).await
 }
 
 /// Актуальный Minecraft-токен: при истечении обновляем MS-токен и проходим
 /// цепочку заново (ТЗ §7.5, шаг 6).
 pub async fn token(http: &reqwest::Client, acc: &Account) -> Res<String> {
+    let _identity = super::lock_live(acc).await?;
     let secret = super::secret_get_checked(&acc.id)?
         .ok_or_else(|| AppError::AuthExpired("Нет данных входа Microsoft — войдите заново".into()))?;
 

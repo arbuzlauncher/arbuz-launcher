@@ -8,6 +8,7 @@ import {
   useState,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
+import { useDialogFocus } from '../lib/dialog-focus';
 import { createPortal } from 'react-dom';
 import { hexToHsv, hsvToHex, ramp } from '../lib/color';
 
@@ -55,6 +56,7 @@ export function ColorPicker({
   const [text, setText] = useState(value.toLowerCase());
   const btn = useRef<HTMLButtonElement>(null);
   const pop = useRef<HTMLDivElement>(null);
+  useDialogFocus(pop, open, () => setOpen(false));
   const sv = useRef<HTMLDivElement>(null);
   const grab = useRef(false);
 
@@ -89,17 +91,10 @@ export function ColorPicker({
       if (pop.current?.contains(t) || btn.current?.contains(t)) return;
       setOpen(false);
     };
-    const key = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      e.stopPropagation();
-      setOpen(false);
-    };
     window.addEventListener('mousedown', down, true);
-    window.addEventListener('keydown', key, true);
     window.addEventListener('resize', place);
     return () => {
       window.removeEventListener('mousedown', down, true);
-      window.removeEventListener('keydown', key, true);
       window.removeEventListener('resize', place);
     };
   }, [open, place]);
@@ -161,7 +156,7 @@ export function ColorPicker({
 
       {open &&
         createPortal(
-          <div className="cp-pop" ref={pop} style={{ left: pos.left, top: pos.top }} role="dialog">
+          <div className="cp-pop" ref={pop} style={{ left: pos.left, top: pos.top }} role="dialog" aria-modal="true" aria-label={title ?? 'HEX'} tabIndex={-1}>
             <div
               className="cp-sv"
               ref={sv}
@@ -229,7 +224,7 @@ export function ColorPicker({
 
             <div className="cp-ramp">
               {ramp(current).map((col) => (
-                <i key={col} style={{ background: col }} title={col} onClick={() => pick(col)} />
+                <button key={col} type="button" style={{ background: col }} aria-label={col} title={col} onClick={() => pick(col)} />
               ))}
             </div>
           </div>,

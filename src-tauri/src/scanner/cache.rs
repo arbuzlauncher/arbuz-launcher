@@ -86,7 +86,7 @@ pub(crate) fn now_secs() -> u64 {
 
 pub(crate) fn analysis_key(cfg: &super::config::ScannerConfig, db: &super::malware_db::MalwareDb) -> String {
     let mut h = Sha256::new();
-    h.update(b"arbuz-scanner-v8");
+    h.update(b"arbuz-scanner-v10");
     h.update(serde_json::to_vec(cfg).unwrap_or_default());
     h.update(serde_json::to_vec(db).unwrap_or_default());
     hex::encode(h.finalize())

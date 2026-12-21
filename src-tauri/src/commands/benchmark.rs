@@ -8,6 +8,12 @@ use super::*;
 #[tauri::command]
 pub async fn benchmark_start(id: String, world: Option<String>) -> Res<()> {
     paths::validate_instance_id(&id)?;
+    // The world may have disappeared or become recovery-only since the picker
+    // loaded. Check the real save before creating a benchmark reservation.
+    if let Some(selected) = world.clone() {
+        let game = paths::instance_minecraft_dir(&id);
+        tokio::task::spawn_blocking(move || crate::content::require_playable_world(&game, &selected)).await??;
+    }
     crate::plugins::hook(
         "benchmark.start.before",
         serde_json::json!({ "id": id, "world": world }),

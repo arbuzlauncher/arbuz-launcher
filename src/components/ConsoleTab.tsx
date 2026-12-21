@@ -3,6 +3,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, type Instance } from '../lib/api';
 import { useT } from '../lib/i18n';
+import { gameLogLevel } from '../lib/game-log';
+import { LaunchStatus } from './LaunchStatus';
 import { isRunning, playInstance } from '../lib/launch';
 import { useStore } from '../store';
 
@@ -13,52 +15,54 @@ const MAX_SHOWN = 1200;
 
 /** Подсветка: ошибки — красным, предупреждения — жёлтым. */
 function lineClass(line: string): string {
-  const s = line.toLowerCase();
-  if (
-    s.includes('error') ||
-    s.includes('severe') ||
-    s.includes('fatal') ||
-    s.includes('exception') ||
-    s.includes('caused by:')
-  ) {
-    return 'con-line err';
-  }
-  if (s.includes('warn')) return 'con-line warn';
-  return 'con-line';
+  const level = gameLogLevel(line);
+  return 'con-line' + (level === 'info' ? '' : level === 'warn' ? ' warn' : ' err');
 }
 
 export function ConsoleTab({ inst }: { inst: Instance }) {
   const t = useT();
   const s = useStore();
   const liveLines = useStore((st) => st.logs[inst.id] ?? EMPTY_LINES);
+  const previousLines = useStore(st => st.previousLogs[inst.id] ?? EMPTY_LINES);
+  const session = s.launchSessions[inst.id];
+  const stopping = s.stopping[inst.id];
   const live = s.live[inst.id] === true;
   const running = isRunning(s, inst.id);
 
   const [q, setQ] = useState('');
   const [follow, setFollow] = useState(true);
-  const [fileLines, setFileLines] = useState<string[]>([]);
+  const [fileLog, setFileLog] = useState<{ id: string; session?: number; lines: string[] } | null>(null);
   const [loading, setLoading] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
 
+  const revision = useRef(0);
   const loadFile = () => {
+    const request = ++revision.current;
     setLoading(true);
     void api
       .readGameLog(inst.id)
-      .then(setFileLines)
-      .catch((e) => useStore.getState().toastMsg(String(e)))
-      .finally(() => setLoading(false));
+      .then((list) => {
+        if (request === revision.current) setFileLog({ id: inst.id, session, lines: list });
+      })
+      .catch((e) => { if (request === revision.current) useStore.getState().toastMsg(String(e)); })
+      .finally(() => { if (request === revision.current) setLoading(false); });
   };
 
+  useEffect(() => { setQ(''); }, [inst.id]);
   useEffect(() => {
-    setFileLines([]);
-    setQ('');
-    if ((useStore.getState().logs[inst.id]?.length ?? 0) === 0) loadFile();
+    setFileLog(null);
+    setLoading(false);
+    const st = useStore.getState();
+    if (!isRunning(st, inst.id) && !st.logs[inst.id]?.length) loadFile();
+    return () => { ++revision.current; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [inst.id]);
+  }, [inst.id, session, running]);
 
-  // Живой поток важнее файла: он и свежее, и обновляется сам.
-  const lines = liveLines.length > 0 ? liveLines : fileLines;
-  const fromFile = liveLines.length === 0 && fileLines.length > 0;
+  // A successful explicit refresh selects the file even when the previous
+  // stdout buffer has data. A new run or profile never inherits that file view.
+  const currentFile = !running && fileLog?.id === inst.id && fileLog.session === session ? fileLog : null;
+  const fromFile = currentFile !== null;
+  const lines = currentFile?.lines ?? liveLines;
 
   const shown = useMemo(() => {
     const needle = q.trim().toLowerCase();
@@ -80,8 +84,8 @@ export function ConsoleTab({ inst }: { inst: Instance }) {
     if (bottom !== follow) setFollow(bottom);
   };
 
-  const copy = () => {
-    const text = lines.join('\n');
+  const copy = (source = lines) => {
+    const text = source.join('\n');
     void navigator.clipboard
       .writeText(text)
       .then(() => useStore.getState().toastMsg(t('Лог скопирован')))
@@ -89,9 +93,11 @@ export function ConsoleTab({ inst }: { inst: Instance }) {
   };
 
   const clear = () => {
+    ++revision.current;
+    setLoading(false);
     const st = useStore.getState();
-    if (liveLines.length > 0) st.set({ logs: { ...st.logs, [inst.id]: [] } });
-    setFileLines([]);
+    if (currentFile) setFileLog({ ...currentFile, lines: [] });
+    else if (liveLines.length > 0) st.set({ logs: { ...st.logs, [inst.id]: [] } });
     st.toastMsg(t('Консоль очищена'));
   };
 
@@ -108,11 +114,10 @@ export function ConsoleTab({ inst }: { inst: Instance }) {
         <div className="con-bar">
           <span className={'con-dot' + (live ? ' on' : '')} />
           <span className="con-state">
-            {live
-              ? t('Игра запущена')
-              : fromFile
-                ? t('Лог прошлого запуска')
-                : t('Игра не запущена')}
+            {running && (stopping || !live)
+              ? <LaunchStatus pct={s.running[inst.id]} stopping={stopping} live={live} />
+              : live ? t('Игра запущена') : fromFile ? t('из latest.log')
+                : liveLines.length > 0 ? t('Лог прошлого запуска') : t('Игра не запущена')}
           </span>
           <input
             className="con-q"
@@ -125,10 +130,24 @@ export function ConsoleTab({ inst }: { inst: Instance }) {
             {shown.length}
             {q.trim() ? ` / ${lines.length}` : ''} {t('строк')}
           </span>
-          <button className="btn sm" onClick={copy} disabled={lines.length === 0}>
+          <button className="btn sm" onClick={() => copy()} disabled={lines.length === 0}>
             {t('Копировать')}
           </button>
-          <button className="btn sm" onClick={loadFile} disabled={loading}>
+          {previousLines.length > 0 && (
+            <button className="btn sm" onClick={() => copy(previousLines)}>
+              {t('Копировать лог прошлого запуска')}
+            </button>
+          )}
+          {fromFile && liveLines.length > 0 && (
+            <button type="button" className="btn sm" onClick={() => {
+              ++revision.current;
+              setLoading(false);
+              setFileLog(null);
+            }}>
+              {t('Показать вывод процесса')}
+            </button>
+          )}
+          <button className="btn sm" onClick={loadFile} disabled={loading || running}>
             {loading ? '…' : t('Обновить')}
           </button>
           <button
@@ -154,7 +173,7 @@ export function ConsoleTab({ inst }: { inst: Instance }) {
               {t('Вниз')}
             </button>
           )}
-          <button className="btn sm pr" onClick={() => void playInstance(inst.id)}>
+          <button className="btn sm pr" disabled={stopping} onClick={() => void playInstance(inst.id)}>
             {running ? t('Остановить') : t('Играть')}
           </button>
         </div>

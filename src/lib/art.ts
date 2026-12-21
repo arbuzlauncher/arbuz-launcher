@@ -2,7 +2,7 @@
 import { createElement, type ReactElement } from 'react';
 import { pal, hue, shade, mix } from './color';
 import { builtinIcon } from './builtin';
-import { catTokens, draculaTokens, type CustomTheme, type Style } from './theme';
+import { catTokens, draculaTokens, getRoles, isSignatureStyle, type CustomTheme, type Style } from './theme';
 
 export type ArtTheme = { style: Style; dark: boolean; accent: string; custom?: CustomTheme };
 
@@ -42,6 +42,11 @@ export const R = (sd: number): (() => number) => {
 };
 
 export function icCols(bm: string, k: number, t: ArtTheme): [string, string, string] {
+  if (isSignatureStyle(t.style)) {
+    const r = getRoles(t.style, true, t.accent);
+    const base = k % 3 === 1 ? r.ter : r.pri;
+    return [base, shade(base, 0.78), shade(base, 0.6)];
+  }
   if (t.style === 'custom' && t.custom) {
     const c = t.custom;
     const base = [c.pri, c.ter, c.sec][k % 3];

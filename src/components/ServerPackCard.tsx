@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { save } from '@tauri-apps/plugin-dialog';
 import { api, type Instance } from '../lib/api';
 import { useT } from '../lib/i18n';
+import { withPackFiles } from '../lib/packExport';
 import { useStore } from '../store';
 
 const KINDS: [string, string][] = [
@@ -15,11 +16,13 @@ const KINDS: [string, string][] = [
   ['neoforge', 'NeoForge'],
 ];
 
-export function ServerPackCard({ inst }: { inst: Instance }) {
+export function ServerPackCard({ inst, configsPending }: { inst: Instance; configsPending: boolean }) {
   const t = useT();
   const [kind, setKind] = useState('vanilla');
   const [mc, setMc] = useState(inst.mcVersion);
-  const [loader, setLoader] = useState(inst.loaderVersion ?? '');
+  const [pins, setPins] = useState<Record<string, string>>({});
+  const pinKey = JSON.stringify([kind, mc.trim()]);
+  const loader = pins[pinKey] ?? (kind === inst.loader && mc.trim() === inst.mcVersion ? inst.loaderVersion ?? '' : '');
   const [ram, setRam] = useState(String(inst.ramMaxMb || 4096));
   const [busy, setBusy] = useState(false);
 
@@ -27,27 +30,30 @@ export function ServerPackCard({ inst }: { inst: Instance }) {
   const needsLoader = ['fabric', 'quilt', 'forge', 'neoforge'].includes(kind);
 
   const build = async () => {
+    if (busy || configsPending) return;
+    setBusy(true);
     try {
-      const dest = await save({
-        defaultPath: `server-${inst.name.replace(/[^\w.-]+/g, '-')}.zip`,
-        filters: [{ name: 'Zip', extensions: ['zip'] }],
+      await withPackFiles(inst.id, async () => {
+        const dest = await save({
+          defaultPath: `server-${inst.name.replace(/[^\w.-]+/g, '-')}.zip`,
+          filters: [{ name: 'Zip', extensions: ['zip'] }],
+        });
+        if (!dest) return;
+        const res = await api.buildServerPack({
+          instanceId: inst.id,
+          kind,
+          mcVersion: mc.trim(),
+          loaderVersion: needsLoader && loader.trim() ? loader.trim() : null,
+          dest,
+          ramMb: Math.max(1024, parseInt(ram, 10) || 4096),
+        });
+        toast(
+          t('Серверный пак собран: {n} файлов, {b}', {
+            n: res.files,
+            b: `${(res.bytes / 1024 / 1024).toFixed(1)} МБ`,
+          }),
+        );
       });
-      if (!dest) return;
-      setBusy(true);
-      const res = await api.buildServerPack({
-        instanceId: inst.id,
-        kind,
-        mcVersion: mc.trim(),
-        loaderVersion: needsLoader && loader.trim() ? loader.trim() : null,
-        dest,
-        ramMb: Math.max(1024, parseInt(ram, 10) || 4096),
-      });
-      toast(
-        t('Серверный пак собран: {n} файлов, {b}', {
-          n: res.files,
-          b: `${(res.bytes / 1024 / 1024).toFixed(1)} МБ`,
-        }),
-      );
     } catch (e) {
       toast(String(e));
     } finally {
@@ -86,7 +92,7 @@ export function ServerPackCard({ inst }: { inst: Instance }) {
             type="text"
             value={loader}
             placeholder={t('например, 0.15.11')}
-            onChange={(e) => setLoader(e.target.value)}
+            onChange={(e) => { const value = e.target.value; setPins(p => ({ ...p, [pinKey]: value })); }}
           />
         </div>
       )}
@@ -95,7 +101,7 @@ export function ServerPackCard({ inst }: { inst: Instance }) {
         <input type="text" value={ram} onChange={(e) => setRam(e.target.value)} />
       </div>
       <div className="row g8" style={{ marginTop: 12 }}>
-        <button className="btn pr" disabled={busy || !mc.trim()} onClick={() => void build()}>
+        <button className="btn pr" disabled={busy || configsPending || !mc.trim()} onClick={() => void build()}>
           {busy ? t('Собираю…') : t('Собрать серверный пак')}
         </button>
       </div>

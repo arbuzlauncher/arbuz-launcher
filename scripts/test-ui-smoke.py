@@ -36,6 +36,7 @@ window.__TAURI_INTERNALS__ = {
       case 'plugin_ui_slot': return {html: '', items: [], patch: {}};
       case 'plugin_ui_element': return {};
       case 'plugin:event|listen': return 1;
+      case 'launcher_update_error': return null;
       case 'search_catalog':
         if (window.catalogFailure) throw new Error('Mock catalog offline');
         return {total: 24, hits: ['Sample package', 'Same name'].map((title, i) => ({

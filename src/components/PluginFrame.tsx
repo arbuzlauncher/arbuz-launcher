@@ -2,7 +2,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, type PluginPanelContent } from '../lib/api';
 import { PANEL_SDK } from '../lib/panel-sdk';
-import { useStore } from '../store';
+import { useStore, effectiveCustom, effectiveDark } from '../store';
 
 export function PluginFrame({
   plugin,
@@ -11,6 +11,7 @@ export function PluginFrame({
   title,
   className,
   defaultHeight = 520,
+  onClose,
 }: {
   plugin: string;
   panel: string;
@@ -18,9 +19,12 @@ export function PluginFrame({
   title?: string;
   className?: string;
   defaultHeight?: number;
+  onClose: () => void;
 }) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
-  const config = useStore((s) => s.config);
+  const dark = useStore(effectiveDark);
+  const accent = useStore((s) => s.config.accent);
+  const radius = useStore(effectiveCustom)?.radius ?? 8;
   const [height, setHeight] = useState(() =>
     Math.max(240, content?.height ?? defaultHeight),
   );
@@ -31,12 +35,12 @@ export function PluginFrame({
 
   const theme = useMemo(
     () => ({
-      dark: config.dark,
-      accent: config.accent,
+      dark,
+      accent,
       style: 'custom',
-      radius: config.custom?.radius ?? 8,
+      radius,
     }),
-    [config.dark, config.accent, config.custom?.radius],
+    [dark, accent, radius],
   );
 
   const srcDoc = useMemo(() => {
@@ -93,13 +97,13 @@ export function PluginFrame({
           break;
         }
         case 'close':
-          useStore.getState().set({ view: 'app' });
           reply(true);
+          onClose();
           break;
         case 'open': {
           const st = useStore.getState();
           const target = st.pluginSidebar.find(
-            (p) => p.panel === args.panel || p.id === args.panel,
+            (p) => p.plugin === plugin && (p.panel === args.panel || p.id === args.panel),
           );
           if (target) st.set({ view: 'plugin', pluginView: target, menu: false });
           reply(!!target);
@@ -147,7 +151,7 @@ export function PluginFrame({
     };
     window.addEventListener('message', onMsg);
     return () => window.removeEventListener('message', onMsg);
-  }, [plugin, theme]);
+  }, [plugin, theme, onClose]);
 
   // События из Python (`arbuz.ui.emit`) -> панель (`arbuz.on`).
   useEffect(() => {

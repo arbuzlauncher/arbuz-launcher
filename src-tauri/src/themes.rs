@@ -220,7 +220,7 @@ pub fn list() -> Vec<ThemePack> {
     if let Ok(rd) = std::fs::read_dir(&dir) {
         for e in rd.flatten() {
             let p = e.path();
-            if p.is_dir() {
+            if e.file_type().is_ok_and(|f| f.is_dir()) {
                 if let Some(t) = read_theme_file(&p.join("theme.json")) {
                     out.push(t);
                 }
@@ -241,9 +241,105 @@ pub fn list() -> Vec<ThemePack> {
     out
 }
 
+fn theme_id_ok(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 80
+        && !id.starts_with('.')
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+pub(crate) fn installed_dir(id: &str) -> Option<PathBuf> {
+    if !theme_id_ok(id) {
+        return None;
+    }
+    installed_dir_at(&paths::themes_dir(), id)
+}
+fn installed_dir_at(root: &std::path::Path, id: &str) -> Option<PathBuf> {
+    let mut dirs: Vec<_> = std::fs::read_dir(&root).ok()?.flatten().collect();
+    dirs.sort_by_key(|e| e.file_name());
+    dirs.into_iter().find_map(|e| {
+        if !e.file_type().ok()?.is_dir() {
+            return None;
+        }
+        let file = e.path().join("theme.json");
+        if !std::fs::symlink_metadata(&file).ok()?.is_file() {
+            return None;
+        }
+        let theme = read_theme_file(&file)?;
+        theme.id.eq_ignore_ascii_case(id).then(|| e.path())
+    })
+}
+
+fn limit_css(css: &mut String) {
+    if css.len() > MAX_CSS_BYTES {
+        let mut end = MAX_CSS_BYTES;
+        while !css.is_char_boundary(end) {
+            end -= 1;
+        }
+        css.truncate(end);
+    }
+}
+
+const MAX_CSS_BYTES: usize = 100_000;
+
+fn css_file(theme: &ThemePack, dir: &Path) -> Res<Option<PathBuf>> {
+    if !theme.css.ends_with(".css")
+        || theme.css.contains(['{', '}', ':', '\n', '\r'])
+        || !Path::new(&theme.css)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return Ok(None);
+    }
+    let base = dir.canonicalize()?;
+    let path = dir.join(&theme.css).canonicalize()?;
+    if !path.starts_with(&base) {
+        return err("CSS вне каталога темы");
+    }
+    if !std::fs::metadata(&path)?.is_file() {
+        return err("CSS темы должен быть файлом");
+    }
+    Ok(Some(path))
+}
+
+fn read_css_file(path: &Path, staged: bool) -> Res<String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take((MAX_CSS_BYTES + 4) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_CSS_BYTES {
+        if staged {
+            return err("CSS темы превышает лимит 100 КБ");
+        }
+        bytes.truncate(MAX_CSS_BYTES);
+        if let Err(e) = std::str::from_utf8(&bytes) {
+            if e.error_len().is_none() {
+                bytes.truncate(e.valid_up_to());
+            }
+        }
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| crate::error::AppError::Msg("Некорректный UTF-8 в CSS".into()))
+}
+
+/// Validate the same referenced stylesheet that the loader will read, but
+/// before publishing. Inline CSS and palette-only themes have no file to find.
+pub(crate) fn validate_staged_css(theme: &ThemePack, dir: &Path) -> Res<()> {
+    let check = || -> Res<()> {
+        if let Some(path) = css_file(theme, dir)? {
+            read_css_file(&path, true)?;
+        }
+        Ok(())
+    };
+    check().map_err(|e| crate::error::AppError::Msg(format!("CSS темы не прошёл проверку: {e}")))
+}
+
 /// Тема + её CSS. CSS из файла рядом с `theme.json` имеет приоритет над полем.
 pub fn load(id: &str) -> Res<(ThemePack, String)> {
-    let id = id.trim();
+    let id = id.trim().to_ascii_lowercase();
     if id.is_empty() {
         return err("Не указан id темы");
     }
@@ -251,34 +347,36 @@ pub fn load(id: &str) -> Res<(ThemePack, String)> {
         .into_iter()
         .find(|t| t.id == id)
         .ok_or_else(|| crate::error::AppError::Msg("Тема не найдена".into()))?;
-    let mut css = theme.css.clone();
-    let dir = paths::themes_dir().join(&theme.id);
-    if !theme.css.is_empty() {
-        let file = dir.join(&theme.css);
-        if let Ok(text) = std::fs::read_to_string(&file) {
-            css = text;
-        }
-    }
-    if css.len() > 100_000 {
-        css.truncate(100_000);
-    }
+    let mut css = match installed_dir(&theme.id) {
+        Some(dir) => match css_file(&theme, &dir)? {
+            Some(path) => read_css_file(&path, false)?,
+            None => theme.css.clone(),
+        },
+        None => theme.css.clone(),
+    };
+    limit_css(&mut css);
     theme.css.clear();
     Ok((theme, css))
 }
 
-/// Удаляет пользовательскую тему. Плагинные не трогаем.
-pub fn remove(id: &str) -> Res<()> {
-    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+/// Move a standalone theme out of discovery as a recoverable directory.
+pub fn remove(id: &str) -> Res<PathBuf> {
+    if !theme_id_ok(id) {
         return err("Некорректный id темы");
     }
-    if list().into_iter().any(|t| t.id == id && t.plugin.is_some()) {
-        return err("Плагинную тему удалить нельзя");
-    }
-    let dir = paths::themes_dir().join(id);
-    if dir.is_dir() {
-        std::fs::remove_dir_all(&dir)?;
-    }
-    Ok(())
+    let _guard = crate::plugins::install::PACKAGE_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(dir) = installed_dir(id) else {
+        return err("Установленная тема не найдена");
+    };
+    let backups = paths::root().join("theme-backups");
+    std::fs::create_dir_all(&backups)?;
+    // Theme directories may contain user drafts or linked assets. Move them
+    // intact, without following or guessing ownership of these additions.
+    let slot = tempfile::Builder::new().prefix(&format!("{id}-")).tempdir_in(backups)?;
+    let saved = slot.path().join(dir.file_name().unwrap_or_default());
+    std::fs::rename(&dir, &saved)?;
+    let _ = slot.keep();
+    Ok(saved)
 }
 
 pub fn dir() -> PathBuf {
@@ -332,5 +430,31 @@ mod tests {
         t.colors.insert("bg".into(), "javascript:alert(1)".into());
         t.sanitize("x");
         assert_ne!(t.colors.get("bg").unwrap(), "javascript:alert(1)");
+    }
+}
+
+#[cfg(test)]
+mod disk_regressions {
+    use super::*;
+    #[test]
+    fn mixed_case_theme_is_resolved_on_case_sensitive_filesystems() {
+        let root = std::env::temp_dir().join(format!("arb-theme-{}", uuid::Uuid::new_v4()));
+        let folder = root.join("IceMint");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("theme.json"),
+            r#"{"id":"IceMint","name":"Ice Mint"}"#,
+        )
+        .unwrap();
+        assert_eq!(installed_dir_at(&root, "icemint"), Some(folder));
+        assert!(!theme_id_ok(".."));
+        assert!(!theme_id_ok("."));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn byte_limit_does_not_cut_unicode() {
+        let mut css = "a".repeat(99_999) + "🍉";
+        limit_css(&mut css);
+        assert_eq!(css.len(), 99_999);
     }
 }

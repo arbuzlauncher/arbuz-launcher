@@ -10,7 +10,7 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 static RE_DESC: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?m)^\s*Description:\s*(.+?)\s*$").unwrap());
@@ -94,7 +94,7 @@ pub async fn diagnose(id: &str) -> Res<Diagnosis> {
     paths::validate_instance_id(id)?;
     let game = paths::instance_minecraft_dir(id);
 
-    let Some((path, source)) = find_report(&game) else {
+    let Some((path, source)) = crate::logs::newest_log_in(&game)? else {
         let mut d = Diagnosis {
             found: false,
             kind: "unknown".into(),
@@ -121,52 +121,76 @@ pub async fn diagnose(id: &str) -> Res<Diagnosis> {
     Ok(d)
 }
 
-/// Ближайший к игре отчёт или лог. Возвращает путь и метку источника.
-fn find_report(game: &Path) -> Option<(PathBuf, &'static str)> {
-    let crash = newest(&game.join("crash-reports"), |p| p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("txt")))
-        .map(|p| (p, "crash-report"));
-    let native = newest(game, is_hs_err).map(|p| (p, "hs-err"));
-    let report = [crash, native].into_iter().flatten().max_by_key(|(p, _)| modified(p));
-    let latest = ["latest.log", "debug.log"].into_iter()
-        .map(|name| (game.join("logs").join(name), if name == "latest.log" { "latest-log" } else { "debug-log" }))
-        .find(|(p, _)| p.is_file());
-    match (report, latest) {
-        (Some(r), Some(l)) if modified(&l.0).duration_since(modified(&r.0)).is_ok_and(|d| d.as_secs() > 30) => Some(l),
-        (Some(r), _) => Some(r),
-        (None, l) => l,
-    }
-}
-
-fn modified(path: &Path) -> std::time::SystemTime {
-    path.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH)
-}
-
-fn is_hs_err(p: &Path) -> bool {
+pub(crate) fn is_hs_err(p: &Path) -> bool {
     p.file_name()
         .and_then(|s| s.to_str())
         .map(|s| RE_PID.is_match(s))
         .unwrap_or(false)
 }
 
-/// Самый свежий файл каталога (при желании — только с заданным расширением).
-fn newest(dir: &Path, matches: impl Fn(&Path) -> bool) -> Option<PathBuf> {
-    let rd = std::fs::read_dir(dir).ok()?;
-    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
-    for e in rd.flatten() {
-        let p = e.path();
-        if !p.is_file() {
-            continue;
-        }
-        if !matches(&p) { continue; }
-        let mt = e
-            .metadata()
-            .and_then(|m| m.modified())
-            .unwrap_or(std::time::UNIX_EPOCH);
-        if best.as_ref().map(|(b, _)| mt > *b).unwrap_or(true) {
-            best = Some((mt, p));
-        }
-    }
-    best.map(|(_, p)| p)
+#[cfg(test)]
+#[tokio::test]
+async fn crash_and_log_views_use_the_same_debug_and_vm_files() {
+    use std::{fs::{self, File, FileTimes}, time::{Duration, SystemTime}};
+
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let game = paths::instance_minecraft_dir(&id);
+    fs::create_dir_all(game.join("logs")).unwrap();
+    let now = SystemTime::now();
+    let fixture = |relative: &str, data: &str, age: u64| {
+        let file = game.join(relative);
+        fs::write(&file, data).unwrap();
+        File::options().write(true).open(file).unwrap()
+            .set_times(FileTimes::new().set_modified(now - Duration::from_secs(age))).unwrap();
+    };
+    fixture("logs/latest.log", "[main/INFO]: normal startup", 60);
+    fixture("logs/debug.log", "java.lang.OutOfMemoryError: Java heap space", 20);
+    let diagnostic = diagnose(&id).await.unwrap();
+    let logs = crate::logs::analyze(&id).await.unwrap();
+    assert_eq!(diagnostic.source, "debug-log");
+    assert_eq!(diagnostic.file.as_deref(), Some("debug.log"));
+    assert_eq!(logs.file, diagnostic.file);
+    assert!(logs.findings.iter().any(|finding| finding.id == "oom"));
+
+    fixture("hs_err_pid123.log", "# Java VM: fixture\n# fatal error", 0);
+    let diagnostic = diagnose(&id).await.unwrap();
+    let logs = crate::logs::analyze(&id).await.unwrap();
+    assert_eq!(diagnostic.source, "hs-err");
+    assert_eq!(diagnostic.file.as_deref(), Some("hs_err_pid123.log"));
+    assert_eq!(logs.file, diagnostic.file);
+    fs::remove_dir_all(paths::instance_dir(&id)).unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn crash_epilogue_uses_the_linked_report_without_masking_a_new_launch() {
+    use std::{fs::{self, File, FileTimes}, time::{Duration, SystemTime}};
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let game = paths::instance_minecraft_dir(&id);
+    let reports = game.join("crash-reports");
+    let logs_dir = game.join("logs");
+    fs::create_dir_all(&reports).unwrap();
+    fs::create_dir_all(&logs_dir).unwrap();
+    let now = SystemTime::now();
+    let fixture = |file: &Path, text: &str, age: u64| {
+        fs::write(file, text).unwrap();
+        File::options().write(true).open(file).unwrap()
+            .set_times(FileTimes::new().set_modified(now - Duration::from_secs(age))).unwrap();
+    };
+    let report = reports.join("crash-fixture.txt");
+    let latest = logs_dir.join("latest.log");
+    fixture(&report, "---- Minecraft Crash Report ----\nDescription: fixture\njava.lang.OutOfMemoryError: Java heap space", 65);
+    fixture(&latest, "[Render thread/INFO]: Crash report saved to: C:\\game\\crash-reports\\crash-fixture.txt", 63);
+    let logs = crate::logs::analyze(&id).await.unwrap();
+    let diagnostic = diagnose(&id).await.unwrap();
+    assert_eq!(diagnostic.source, "crash-report");
+    assert_eq!(logs.file, diagnostic.file);
+    assert!(logs.findings.iter().any(|finding| finding.id == "oom"));
+    fixture(&latest, "[Render thread/INFO]: Crash report saved to: /game/crash-reports/unrelated-crash-fixture.txt", 63);
+    assert_eq!(diagnose(&id).await.unwrap().source, "latest-log");
+    fixture(&latest, "[Render thread/INFO]: Stopping!", 0);
+    assert_eq!(diagnose(&id).await.unwrap().source, "latest-log");
+    fs::remove_dir_all(paths::instance_dir(&id)).unwrap();
 }
 
 /// Читает файл, обрезая по размеру и корректной границе UTF-8.
@@ -872,7 +896,7 @@ Details:\n\
         let f = std::fs::File::create(crash).unwrap();
         f.set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120))).unwrap();
         std::fs::write(&log, b"startup\n\xff\nlast error").unwrap();
-        assert_eq!(find_report(&dir).unwrap().0, log);
+        assert_eq!(crate::logs::newest_log_in(&dir).unwrap().unwrap().0, log);
         assert_eq!(read_capped(&log, 10, true).unwrap(), "last error");
         assert!(read_capped(&log, 100, false).unwrap().contains("last error"));
         std::fs::remove_dir_all(dir).unwrap();

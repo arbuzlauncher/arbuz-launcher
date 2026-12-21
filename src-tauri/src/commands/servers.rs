@@ -45,7 +45,13 @@ pub async fn servers_dat_list(id: String) -> Res<Vec<crate::servers::ServerEntry
 
 /// Добавляет сервер в servers.dat профиля.
 #[tauri::command]
-pub async fn servers_dat_add(id: String, name: String, ip: String) -> Res<()> {
+pub async fn servers_dat_add(state: State<'_, AppState>, id: String, name: String, ip: String) -> Res<()> {
+    paths::validate_instance_id(&id)?;
+    let _operation = state.lock_profile_operation(&id).await;
+    if state.running.lock().await.contains_key(&id) {
+        return err("Закройте игру перед изменением списка серверов");
+    }
+    store::read_instance(&id).await?;
     if let Some(msg) = crate::plugins::hook_cancel(
         "servers.dat.add.before",
         serde_json::json!({ "id": id, "name": name, "ip": ip }),

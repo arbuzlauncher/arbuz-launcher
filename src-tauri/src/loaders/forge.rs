@@ -1,6 +1,7 @@
 //! Forge — ТЗ §7.6.
 
 use crate::error::*;
+use crate::java::RuntimePlan;
 use crate::loaders::{install_with_installer, LoaderVersion};
 use crate::models::Instance;
 use crate::state::AppState;
@@ -60,7 +61,7 @@ pub async fn install(
     id: &str,
     inst: &Instance,
     version: &str,
-    java_major: u8,
+    runtime: RuntimePlan<'_>,
     lo: f32,
     hi: f32,
     kill: &mut tokio::sync::oneshot::Receiver<()>,
@@ -87,7 +88,7 @@ pub async fn install(
         format!("forge-{version}-installer.jar"),
         tag,
         "Forge",
-        java_major,
+        runtime,
         lo,
         hi,
         kill,

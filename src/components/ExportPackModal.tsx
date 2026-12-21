@@ -1,6 +1,7 @@
 // Экспорт профиля в CurseForge, Modrinth или MultiMC/Prism.
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import type { Instance } from '../lib/api';
+import { useDialogFocus } from '../lib/dialog-focus';
 import { fmtBytes } from '../lib/format';
 import { useT } from '../lib/i18n';
 import { exportPackAs, type PackFormat } from '../lib/packExport';
@@ -9,6 +10,9 @@ import { useStore } from '../store';
 export function ExportPackModal({ inst, onClose }: { inst: Instance; onClose: () => void }) {
   const t = useT();
   const [busy, setBusy] = useState<PackFormat | null>(null);
+
+  const dialog = useRef<HTMLDivElement>(null);
+  useDialogFocus(dialog, true, () => { if (!busy) onClose(); }, '#inst-more-' + CSS.escape(inst.id));
 
   const run = async (fmt: PackFormat) => {
     setBusy(fmt);
@@ -33,9 +37,9 @@ export function ExportPackModal({ inst, onClose }: { inst: Instance; onClose: ()
         if (e.target === e.currentTarget && !busy) onClose();
       }}
     >
-      <div className="mod">
+      <div className="mod" ref={dialog} role="dialog" aria-modal="true" tabIndex={-1} aria-labelledby="pack-export-title">
         <div className="r">
-          <h2>{t('Экспорт профиля')}</h2>
+          <h2 id="pack-export-title">{t('Экспорт профиля')}</h2>
           <p className="hint" style={{ marginBottom: 14 }}>
             {t('«{name}» можно перенести в другой лаунчер: выберите формат.', { name: inst.name })}
           </p>

@@ -1,0 +1,89 @@
+{
+  "spec": 1,
+  "version": "1.20.1-forge-47.2.0",
+  "minecraft": "1.20.1",
+  "profile": "forge",
+  "data": {
+    "PATCHED": {
+      "client": "[net.minecraftforge:forge:1.20.1-47.2.0:client]",
+      "server": "[net.minecraftforge:forge:1.20.1-47.2.0:server]"
+    },
+    "MC_EXTRA": {
+      "client": "[net.minecraft:client:1.20.1-20230612.114412:extra]",
+      "server": "[net.minecraft:server:1.20.1-20230612.114412:extra]"
+    },
+    "MC_SRG": {
+      "client": "[net.minecraft:client:1.20.1-20230612.114412:srg]",
+      "server": "[net.minecraft:server:1.20.1-20230612.114412:srg]"
+    }
+  },
+  "processors": [
+    {
+      "sides": [
+        "client"
+      ],
+      "args": [
+        "--input",
+        "{MINECRAFT_JAR}",
+        "--slim",
+        "{MC_SLIM}",
+        "--extra",
+        "{MC_EXTRA}",
+        "--srg",
+        "{MERGED_MAPPINGS}"
+      ]
+    },
+    {
+      "sides": [
+        "server"
+      ],
+      "args": [
+        "--input",
+        "{MC_UNPACKED}",
+        "--slim",
+        "{MC_SLIM}",
+        "--extra",
+        "{MC_EXTRA}",
+        "--srg",
+        "{MERGED_MAPPINGS}"
+      ]
+    },
+    {
+      "args": [
+        "--input",
+        "{MC_SLIM}",
+        "--output",
+        "{MC_SRG}",
+        "--names",
+        "{MERGED_MAPPINGS}",
+        "--ann-fix",
+        "--ids-fix",
+        "--src-fix",
+        "--record-fix"
+      ]
+    },
+    {
+      "args": [
+        "--clean",
+        "{MC_SRG}",
+        "--output",
+        "{PATCHED}",
+        "--apply",
+        "{BINPATCH}"
+      ]
+    }
+  ],
+  "libraries": [
+    {
+      "name": "net.minecraftforge:forge:1.20.1-47.2.0:universal",
+      "downloads": {
+        "artifact": {
+          "path": "net/minecraftforge/forge/1.20.1-47.2.0/forge-1.20.1-47.2.0-universal.jar",
+          "url": "https://maven.minecraftforge.net/net/minecraftforge/forge/1.20.1-47.2.0/forge-1.20.1-47.2.0-universal.jar",
+          "sha1": "ac078f159add92ef9dce7a8259508c9d78470d3a",
+          "size": 2672123
+        }
+      }
+    }
+  ]
+}

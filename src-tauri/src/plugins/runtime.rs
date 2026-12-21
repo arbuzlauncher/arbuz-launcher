@@ -5,7 +5,8 @@
 //! `network` не сможет сделать HTTP-запрос, без `fs` — читать файлы и т.д.
 
 use crate::paths;
-use once_cell::sync::Lazy;use pyo3::exceptions::PyRuntimeError;
+use once_cell::sync::Lazy;
+use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyList, PyModule, PyString};
 use serde_json::{json, Map, Value};
@@ -36,7 +37,41 @@ static REG: Lazy<RwLock<Registry>> = Lazy::new(|| RwLock::new(Registry::default(
 
 /// Последние сообщения плагинов: их показывает вкладка «Логи плагинов».
 const MAX_LOGS: usize = 500;
-static LOGS: Lazy<RwLock<VecDeque<Value>>> = Lazy::new(|| RwLock::new(VecDeque::new()));
+#[derive(Default)]
+struct LogBuffer {
+    entries: VecDeque<Value>,
+    last_seq: u64,
+}
+impl LogBuffer {
+    fn push(&mut self, mut entry: Value) -> Value {
+        self.last_seq += 1;
+        entry["seq"] = json!(self.last_seq);
+        self.entries.push_back(entry.clone());
+        while self.entries.len() > MAX_LOGS { self.entries.pop_front(); }
+        entry
+    }
+
+    fn clear(&mut self) -> u64 {
+        self.entries.clear();
+        self.last_seq
+    }
+}
+static LOGS: Lazy<RwLock<LogBuffer>> = Lazy::new(|| RwLock::new(LogBuffer::default()));
+
+#[cfg(test)]
+#[test]
+fn log_clear_returns_a_boundary_and_never_reuses_ids() {
+    let mut buffer = LogBuffer::default();
+    let line = json!({"message":"same", "ts":1});
+    let first = buffer.push(line.clone());
+    let second = buffer.push(line.clone());
+    assert_eq!(first["seq"], 1);
+    assert_eq!(second["seq"], 2);
+    assert_eq!(buffer.clear(), 2);
+    assert!(buffer.entries.is_empty());
+    assert_eq!(buffer.push(line)["seq"], 3);
+}
+
 
 thread_local! {
     static CURRENT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -78,36 +113,56 @@ pub fn register_plugin(id: &str, dir: &Path, perms: &[String]) {
     }
 }
 
-/// Добавляет в `sys.path` общую папку библиотек и `lib/` конкретного плагина.
-///
-/// Общая папка `<data>/libs` доступна всем плагинам: там можно держать
-/// собственные модули и импортировать их обычным `import`. Папка `lib/`
-/// рядом с `.aplug` доступна только этому плагину (на практике — пока плагин
-/// загружен; имена модулей должны быть уникальными).
-pub fn prepare_library_paths(py: Python<'_>, plugin_dir: &Path) -> PyResult<()> {
-    let sys = py.import("sys")?;
-    let path = sys.getattr("path")?.downcast::<PyList>()?;
+/// Keep local Python imports separate between packages and discard the cache on reload.
+pub fn import_scope(py: Python<'_>, id: &str, dir: &Path) -> PyResult<PyObject> {
+    // Importing the stdlib can release the GIL. Do not expose a half-built
+    // helper via sys.modules when two callers request their first scope.
+    static SCOPE: pyo3::sync::GILOnceCell<PyObject> = pyo3::sync::GILOnceCell::new();
+    let scope_class = SCOPE.get_or_try_init(py, || -> PyResult<PyObject> {
+        let helper = PyModule::new(py, "_arbuz_import_scope")?;
+        py.run(include_str!("import_scope.py"), Some(helper.dict()), None)?;
+        Ok(helper.getattr("Scope")?.into_py(py))
+    })?;
     let global = paths::libs_dir();
-    let _ = std::fs::create_dir_all(&global);
-    let local = plugin_dir.join("lib");
-    let _ = std::fs::create_dir_all(&local);
-    for dir in [&global, &local] {
-        let value = dir.to_string_lossy().to_string();
-        let exists = path
-            .iter()
-            .any(|item| item.extract::<String>().ok().as_deref() == Some(value.as_str()));
-        if !exists {
-            path.insert(0, value)?;
-        }
+    let local = dir.join("lib");
+    // The shared optional library directory need not exist or be writable.
+    let scope = scope_class.as_ref(py).call1((
+        local.to_string_lossy().as_ref(), global.to_string_lossy().as_ref(),
+        format!("arbuz_plugin_{}", hex::encode(id.as_bytes())), format!("arbuz_{id}"),
+    ))?;
+    Ok(scope.into_py(py))
+}
+
+pub struct ImportGuard<'py>(&'py PyAny, Python<'py>);
+impl Drop for ImportGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.call_method1("__exit__", (self.1.None(), self.1.None(), self.1.None()));
     }
-    Ok(())
+}
+pub fn enter_scope<'py>(py: Python<'py>, scope: &'py PyAny) -> PyResult<ImportGuard<'py>> {
+    let guard = scope.call_method0("enter")?;
+    guard.call_method0("__enter__")?;
+    Ok(ImportGuard(guard, py))
+}
+
+impl Registry {
+    fn unregister(&mut self, id: &str) {
+        self.perms.remove(id);
+        self.dirs.remove(id);
+        self.visuals.remove(id);
+        let other = |entry: &Value| entry["plugin"].as_str() != Some(id);
+        self.sources.retain(other);
+        self.themes.retain(other);
+        self.panels.retain(other);
+        self.commands.retain(other);
+        self.sidebar.retain(other);
+        self.providers.retain(other);
+    }
 }
 
 pub fn unregister_plugin(id: &str) {
     if let Ok(mut r) = REG.write() {
-        r.perms.remove(id);
-        r.dirs.remove(id);
-        r.visuals.remove(id);
+        r.unregister(id);
     }
 }
 
@@ -144,14 +199,12 @@ pub fn has_permission(id: &str, perm: &str) -> bool {
 /// Последние строки логов плагинов (старые сверху).
 pub fn logs() -> Vec<Value> {
     LOGS.read()
-        .map(|l| l.iter().cloned().collect())
+        .map(|l| l.entries.iter().cloned().collect())
         .unwrap_or_default()
 }
 
-pub fn clear_logs() {
-    if let Ok(mut l) = LOGS.write() {
-        l.clear();
-    }
+pub fn clear_logs() -> u64 {
+    LOGS.write().map(|mut l| l.clear()).unwrap_or_default()
 }
 
 pub fn auth_providers() -> Vec<Value> {
@@ -218,19 +271,13 @@ fn read_config_value() -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
-fn write_config_value(v: &Value) -> PyResult<()> {
-    let mut cfg: crate::models::Config = serde_json::from_value(v.clone())
-        .map_err(|e| PyRuntimeError::new_err(format!("Некорректный конфиг: {e}")))?;
-    cfg.sanitize();
-    let text = serde_json::to_string_pretty(&cfg)
-        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-    std::fs::write(paths::config_file(), text)
-        .map_err(|e| PyRuntimeError::new_err(format!("Не удалось сохранить конфиг: {e}")))?;
-    Ok(())
-}
-
 fn config_get_inner(key: &str) -> Value {
     let mut cur = read_config_value();
+    if let Some(object) = cur.as_object_mut() {
+        for name in ["proxyPass", "curseforgeApiKey", "aiApiKey"] {
+            object.remove(name);
+        }
+    }
     for part in key.split('.').filter(|p| !p.is_empty()) {
         match cur.get(part) {
             Some(v) => cur = v.clone(),
@@ -241,8 +288,38 @@ fn config_get_inner(key: &str) -> Value {
 }
 
 fn config_set_inner(key: &str, value: Value) -> PyResult<()> {
-    let mut root = read_config_value();
+    let _guard = crate::store::CONFIG_WRITE_LOCK
+        .try_lock()
+        .map_err(|_| PyRuntimeError::new_err("Настройки сохраняются, повторите позже"))?;
+    let path = paths::config_file();
+    let mut root = match std::fs::read(&path) {
+        Ok(v) => serde_json::from_slice(&v)
+            .map_err(|e| PyRuntimeError::new_err(format!("Некорректный конфиг: {e}")))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            serde_json::to_value(crate::models::Config::default())
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
+        }
+        Err(e) => return Err(PyRuntimeError::new_err(e.to_string())),
+    };
     let parts: Vec<&str> = key.split('.').filter(|p| !p.is_empty()).collect();
+    if parts.first().is_some_and(|k| {
+        matches!(
+            *k,
+            "proxyPass"
+                | "proxyHost"
+                | "proxyPort"
+                | "proxyUser"
+                | "proxyKind"
+                | "curseforgeApiKey"
+                | "aiApiKey"
+                | "aiProvider"
+                | "aiBaseUrl"
+        )
+    }) {
+        return Err(PyRuntimeError::new_err(
+            "Настройка учётных данных недоступна плагинам",
+        ));
+    }
     if parts.is_empty() {
         return Err(PyRuntimeError::new_err("Пустой ключ настройки"));
     }
@@ -263,22 +340,91 @@ fn config_set_inner(key: &str, value: Value) -> PyResult<()> {
     cur.as_object_mut()
         .unwrap()
         .insert(parts[parts.len() - 1].to_string(), value);
-    write_config_value(&root)
+    let mut cfg: crate::models::Config =
+        serde_json::from_value(root).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    cfg.sanitize();
+    // The SDK entry is synchronous; schedule file I/O on the established runtime
+    // without re-entering the current caller's Tokio worker or skipping Windows ACLs.
+    std::thread::spawn(move || {
+        tauri::async_runtime::block_on(crate::store::write_json_atomic(&path, &cfg))
+    })
+    .join()
+    .map_err(|_| PyRuntimeError::new_err("Ошибка записи настроек"))?
+    .map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
-fn read_storage(dir: &Path) -> Map<String, Value> {
-    std::fs::read_to_string(dir.join("storage.json"))
+// SDK state belongs to an installed ID and survives code replacement or removal.
+static STORAGE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn read_storage_file(file: &Path) -> crate::error::Res<Map<String, Value>> {
+    match std::fs::read(file) {
+        Ok(v) => Ok(serde_json::from_slice(&v)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+fn store_atomically(dir: &Path, data: &Map<String, Value>) -> crate::error::Res<()> {
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".storage-{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| -> crate::error::Res<()> {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(&serde_json::to_vec_pretty(data)?)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, dir.join("storage.json"))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
+}
+fn owned_storage(root: &Path, plugin: &str, legacy: &Path) -> crate::error::Res<PathBuf> {
+    if !super::install::safe_id(plugin) {
+        return crate::error::err("Некорректный id плагина");
+    }
+    let dir = root.join("plugin-state").join(plugin);
+    let primary = dir.join("storage.json");
+    match std::fs::symlink_metadata(&primary) {
+        Ok(m) if m.is_file() => return Ok(dir),
+        Ok(_) => return crate::error::err("Недопустимый путь хранилища плагина"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let old = legacy.join("storage.json");
+    // Root-level loose scripts historically shared one directory; copying its data
+    // into an arbitrary newly installed plugin would cross an ownership boundary.
+    let unambiguous = legacy != root.join("plugins")
+        && (legacy.join("plugin.json").is_file()
+            || std::fs::read_dir(legacy)?
+                .filter_map(Result::ok)
+                .filter(|e| e.path().extension().is_some_and(|x| x == "aplug"))
+                .count()
+                == 1);
+    let value = if unambiguous && std::fs::symlink_metadata(&old).is_ok_and(|m| m.is_file()) {
+        read_storage_file(&old)?
+    } else {
+        Map::new()
+    };
+    store_atomically(&dir, &value)?;
+    Ok(dir)
+}
+fn with_storage<T>(
+    plugin: &str,
+    op: impl FnOnce(&Path, Map<String, Value>) -> crate::error::Res<T>,
+) -> Result<T, String> {
+    let _guard = STORAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let code = REG
+        .read()
         .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default()
-}
-
-fn write_storage(dir: &Path, map: &Map<String, Value>) -> PyResult<()> {
-    let text = serde_json::to_string_pretty(&Value::Object(map.clone()))
-        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-    std::fs::write(dir.join("storage.json"), text)
-        .map_err(|e| PyRuntimeError::new_err(format!("Не удалось сохранить storage.json: {e}")))
+        .and_then(|r| r.dirs.get(plugin).cloned())
+        .ok_or_else(|| "Плагин не загружен".to_string())?;
+    let dir = owned_storage(&paths::root(), plugin, &code).map_err(|e| e.to_string())?;
+    let map = read_storage_file(&dir.join("storage.json")).map_err(|e| e.to_string())?;
+    op(&dir, map).map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -349,29 +495,20 @@ pub fn py_to_json(v: &PyAny) -> Value {
 
 /// Чтение значения из storage.json плагина (для SDK панелей).
 pub fn storage_get(plugin: &str, key: &str) -> Option<Value> {
-    let dir = REG.read().ok().and_then(|r| r.dirs.get(plugin).cloned())?;
-    read_storage(&dir).get(key).cloned()
+    with_storage(plugin, |_, map| Ok(map.get(key).cloned()))
+        .ok()
+        .flatten()
 }
 
-/// Запись значения в storage.json плагина (для SDK панелей).
 pub fn storage_set(plugin: &str, key: &str, value: Value) -> Result<(), String> {
-    let dir = REG
-        .read()
-        .ok()
-        .and_then(|r| r.dirs.get(plugin).cloned())
-        .ok_or_else(|| "Плагин не загружен".to_string())?;
-    let mut map = read_storage(&dir);
-    map.insert(key.chars().take(120).collect(), value);
-    write_storage(&dir, &map).map_err(|e| e.to_string())
+    with_storage(plugin, |dir, mut map| {
+        map.insert(key.chars().take(120).collect(), value);
+        store_atomically(dir, &map)
+    })
 }
 
-/// Весь storage.json плагина (для SDK панелей).
 pub fn storage_all(plugin: &str) -> Value {
-    REG.read()
-        .ok()
-        .and_then(|r| r.dirs.get(plugin).cloned())
-        .map(|dir| Value::Object(read_storage(&dir)))
-        .unwrap_or_else(|| json!({}))
+    with_storage(plugin, |_, map| Ok(Value::Object(map))).unwrap_or_else(|_| json!({}))
 }
 
 /// Чтение настройки лаунчера из SDK панели (нужно право `config`).
@@ -486,12 +623,10 @@ fn py_log(plugin: &str, level: &str, msg: &str) -> PyResult<()> {
     });
     eprintln!("[plugin:{plugin}][{level}] {msg}");
     if let Ok(mut logs) = LOGS.write() {
-        logs.push_back(entry.clone());
-        while logs.len() > MAX_LOGS {
-            logs.pop_front();
-        }
+        let entry = logs.push(entry);
+        drop(logs);
+        emit("log", entry);
     }
-    emit("log", entry);
     Ok(())
 }
 
@@ -538,26 +673,25 @@ fn py_config_set(plugin: &str, key: &str, value: &str) -> PyResult<()> {
 #[pyfunction]
 #[pyo3(name = "storage_get")]
 fn py_storage_get(plugin: &str, key: &str) -> PyResult<String> {
-    let dir = plugin_dir(plugin)?;
-    let map = read_storage(&dir);
-    Ok(map.get(key).cloned().unwrap_or(Value::Null).to_string())
+    with_storage(plugin, |_, map| {
+        Ok(json!({"found":map.contains_key(key),"value":map.get(key)}).to_string())
+    })
+    .map_err(PyRuntimeError::new_err)
 }
 
 #[pyfunction]
 #[pyo3(name = "storage_set")]
 fn py_storage_set(plugin: &str, key: &str, value: &str) -> PyResult<()> {
-    let dir = plugin_dir(plugin)?;
-    let mut map = read_storage(&dir);
-    let v: Value = serde_json::from_str(value).unwrap_or(Value::Null);
-    map.insert(key.chars().take(120).collect(), v);
-    write_storage(&dir, &map)
+    let v: Value =
+        serde_json::from_str(value).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    storage_set(plugin, key, v).map_err(PyRuntimeError::new_err)
 }
 
 #[pyfunction]
 #[pyo3(name = "storage_all")]
 fn py_storage_all(plugin: &str) -> PyResult<String> {
-    let dir = plugin_dir(plugin)?;
-    Ok(Value::Object(read_storage(&dir)).to_string())
+    with_storage(plugin, |_, map| Ok(Value::Object(map).to_string()))
+        .map_err(PyRuntimeError::new_err)
 }
 
 fn blocking_client(plugin: &str) -> PyResult<reqwest::blocking::Client> {
@@ -842,16 +976,24 @@ fn py_list_dir(plugin: &str, name: &str) -> PyResult<String> {
     Ok(Value::Array(out).to_string())
 }
 
-fn upsert(list: &mut Vec<Value>, item: Value) {
+enum IdScope {
+    Global,
+    Plugin,
+}
+
+fn upsert(list: &mut Vec<Value>, item: Value, scope: IdScope) -> PyResult<()> {
     let id = item.get("id").and_then(|x| x.as_str()).unwrap_or("");
-    if let Some(slot) = list
-        .iter_mut()
-        .find(|x| x.get("id").and_then(|v| v.as_str()) == Some(id))
-    {
+    if let Some(slot) = list.iter_mut().find(|x| {
+        x["id"].as_str() == Some(id) && (matches!(scope, IdScope::Global) || x["plugin"] == item["plugin"])
+    }) {
+        if slot["plugin"] != item["plugin"] {
+            return Err(PyRuntimeError::new_err("Этот id уже зарегистрирован другим плагином"));
+        }
         *slot = item;
     } else {
         list.push(item);
     }
+    Ok(())
 }
 
 #[pyfunction]
@@ -865,7 +1007,7 @@ fn py_register_source(plugin: &str, raw: &str) -> PyResult<()> {
     }
     v["plugin"] = json!(plugin);
     if let Ok(mut r) = REG.write() {
-        upsert(&mut r.sources, v.clone());
+        upsert(&mut r.sources, v.clone(), IdScope::Global)?;
     }
     emit("source.registered", v);
     Ok(())
@@ -882,7 +1024,7 @@ fn py_register_theme(plugin: &str, raw: &str) -> PyResult<()> {
     }
     v["plugin"] = json!(plugin);
     if let Ok(mut r) = REG.write() {
-        upsert(&mut r.themes, v.clone());
+        upsert(&mut r.themes, v.clone(), IdScope::Global)?;
     }
     emit("theme.registered", v);
     Ok(())
@@ -913,7 +1055,7 @@ fn py_register_sidebar(plugin: &str, raw: &str) -> PyResult<()> {
     }
     v["plugin"] = json!(plugin);
     if let Ok(mut r) = REG.write() {
-        upsert(&mut r.sidebar, v.clone());
+        upsert(&mut r.sidebar, v.clone(), IdScope::Plugin)?;
     }
     emit("sidebar.registered", v);
     Ok(())
@@ -944,7 +1086,15 @@ fn py_register_auth(plugin: &str, raw: &str) -> PyResult<()> {
     }
     v["plugin"] = json!(plugin);
     if let Ok(mut r) = REG.write() {
-        upsert(&mut r.providers, v.clone());
+        if r.providers
+            .iter()
+            .any(|existing| existing["id"] == v["id"] && existing["plugin"] != v["plugin"])
+        {
+            return Err(PyRuntimeError::new_err(
+                "Этот id провайдера уже зарегистрирован другим плагином",
+            ));
+        }
+        upsert(&mut r.providers, v.clone(), IdScope::Global)?;
     }
     emit("auth.registered", v);
     Ok(())
@@ -983,6 +1133,33 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_items_are_local_to_each_owner_but_auth_ids_stay_global() {
+        let mut r = Registry::default();
+        let card = |owner: &str, title: &str| json!({"plugin": owner, "id": "home", "title": title});
+        upsert(&mut r.sidebar, card("a", "One"), IdScope::Plugin).unwrap();
+        upsert(&mut r.sidebar, card("b", "Two"), IdScope::Plugin).unwrap();
+        upsert(&mut r.sidebar, card("a", "Updated"), IdScope::Plugin).unwrap();
+        assert_eq!(r.sidebar, vec![card("a", "Updated"), card("b", "Two")]);
+        upsert(&mut r.providers, card("a", "One"), IdScope::Global).unwrap();
+        assert!(upsert(&mut r.providers, card("b", "Two"), IdScope::Global).is_err());
+        r.unregister("a");
+        assert_eq!(r.sidebar, vec![card("b", "Two")]);
+        assert!(r.providers.is_empty());
+    }
+
+    #[test]
+    fn private_imports_shadow_shared_ones_and_restore_nested_packages() {
+        Python::with_gil(|py| {
+            let scope = import_scope(py, "scope_regression", Path::new(".")).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("__name__", "arbuz_import_scope_test").unwrap();
+            py.run(include_str!("import_scope_regression.py"), Some(globals), None).unwrap();
+            globals.get_item("check").unwrap().unwrap()
+                .call1((scope.as_ref(py).get_type(),)).unwrap();
+        });
+    }
+
+    #[test]
     fn plugin_can_import_local_library() {
         pyo3::Python::with_gil(|py| {
             let stamp = std::time::SystemTime::now()
@@ -994,7 +1171,8 @@ mod tests {
             std::fs::create_dir_all(&lib).unwrap();
             std::fs::write(lib.join("arbuz_test_library.py"), "VALUE = 42\n").unwrap();
 
-            prepare_library_paths(py, &root).unwrap();
+            let scope = import_scope(py, "local_import", &root).unwrap();
+            let _guard = enter_scope(py, scope.as_ref(py)).unwrap();
             let module = py.import("arbuz_test_library").unwrap();
             assert_eq!(
                 module.getattr("VALUE").unwrap().extract::<i32>().unwrap(),
@@ -1002,5 +1180,34 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&root);
         });
+    }
+}
+
+#[cfg(test)]
+mod sdk_storage_regressions {
+    use super::*;
+    #[test]
+    fn migration_keeps_explicit_null_and_is_not_reapplied_after_reinstall() {
+        let root = std::env::temp_dir().join(format!("arb-sdk-{}", uuid::Uuid::new_v4()));
+        let code = root.join("plugins/demo");
+        std::fs::create_dir_all(&code).unwrap();
+        std::fs::write(code.join("plugin.json"), "{}").unwrap();
+        std::fs::write(code.join("storage.json"), r#"{"key":null}"#).unwrap();
+        let data = owned_storage(&root, "demo", &code).unwrap();
+        assert_eq!(data, root.join("plugin-state/demo"));
+        let m = read_storage_file(&data.join("storage.json")).unwrap();
+        assert_eq!(m.get("key"), Some(&Value::Null));
+        assert_eq!(m.get("absent"), None);
+        std::fs::write(code.join("storage.json"), r#"{"key":false}"#).unwrap();
+        assert_eq!(
+            read_storage_file(
+                &owned_storage(&root, "demo", &code)
+                    .unwrap()
+                    .join("storage.json")
+            )
+            .unwrap(),
+            m
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

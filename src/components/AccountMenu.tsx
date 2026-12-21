@@ -1,9 +1,10 @@
+import { AccountListNotice } from './AccountListNotice';
+import { removeSavedAccount, selectAccount } from '../lib/accountSelection';
 // Выпадающее меню аккаунтов (.pop из макета, строка ovl())
 import { useLayoutEffect, useRef, type CSSProperties } from 'react';
 import { ACCOUNT_LABEL } from '../lib/labels';
-import { api } from '../lib/api';
 import { useT } from '../lib/i18n';
-import { useStore, askConfirm, flushConfig } from '../store';
+import { useStore, askConfirm } from '../store';
 import { Avatar } from './Controls';
 
 export function AccountMenu() {
@@ -37,10 +38,7 @@ export function AccountMenu() {
     try {
       // Отложенные настройки должны лечь на диск до смены аккаунта, иначе
       // старый снимок config.json может вернуть прежний activeAccount.
-      await flushConfig();
-      await api.setActiveAccount(id);
-      const st = useStore.getState();
-      st.set({ menu: false, config: { ...st.config, activeAccount: id } });
+      if (await selectAccount(id)) useStore.getState().set({ menu: false });
     } catch (e) {
       useStore.getState().toastMsg(String(e));
     }
@@ -48,7 +46,7 @@ export function AccountMenu() {
 
   // «Выход»: удаляем активный аккаунт вместе с его токенами в keyring.
   const logout = async () => {
-    const acc = accounts.find((a) => a.id === activeId) ?? accounts[0];
+    const acc = accounts.find((a) => a.id === activeId);
     if (!acc) return;
     const ok = await askConfirm({
       title: t('Выйти из аккаунта?'),
@@ -57,16 +55,9 @@ export function AccountMenu() {
       danger: true,
     });
     if (!ok) return;
+    useStore.getState().set({ menu: false });
     try {
-      await flushConfig();
-      await api.removeAccount(acc.id);
-      const list = await api.listAccounts();
-      const st = useStore.getState();
-      st.set({
-        accounts: list,
-        menu: false,
-        config: { ...st.config, activeAccount: list[0]?.id ?? null },
-      });
+      await removeSavedAccount(acc.id);
     } catch (e) {
       useStore.getState().toastMsg(String(e));
     }
@@ -93,11 +84,7 @@ export function AccountMenu() {
             )}
           </button>
         ))}
-        {accounts.length === 0 && (
-          <div className="hint" style={{ padding: '10px 12px' }}>
-            {t('Аккаунтов пока нет')}
-          </div>
-        )}
+        <AccountListNotice />
         <button
           type="button"
           className="it"
@@ -106,7 +93,7 @@ export function AccountMenu() {
         >
           {'+ '}{t('Добавить аккаунт')}
         </button>
-        {accounts.length > 0 && (
+        {accounts.some((a) => a.id === activeId) && (
           <button type="button" className="it" style={{ color: 'var(--onv)', fontWeight: 500 }} onClick={() => void logout()}>
             {t('Выйти')}
           </button>

@@ -70,20 +70,23 @@ pub(crate) fn move_file(src: &Path, quarantine_dir: &Path, name: &str) -> Res<St
 }
 
 /// Список файлов в карантине.
-pub(crate) fn list(quarantine_dir: &Path) -> Vec<String> {
+pub(crate) fn list(quarantine_dir: &Path) -> Res<Vec<String>> {
     let mut out = Vec::new();
-    let Ok(rd) = std::fs::read_dir(quarantine_dir) else {
-        return out;
+    let rd = match std::fs::read_dir(quarantine_dir) {
+        Ok(rd) => rd,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(error) => return Err(error.into()),
     };
-    for e in rd.flatten() {
-        if e.path().is_file() {
-            if let Some(n) = e.file_name().to_str() {
-                out.push(n.to_string());
+    for entry in rd {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            if let Some(name) = entry.file_name().to_str() {
+                out.push(name.to_string());
             }
         }
     }
     out.sort();
-    out
+    Ok(out)
 }
 
 /// Возвращает файл из карантина в указанную папку.
@@ -133,11 +136,21 @@ mod tests {
         assert_eq!(name, "evil.jar");
         assert!(!mods.join("evil.jar").exists());
         assert!(q.join("evil.jar").is_file());
-        assert_eq!(list(&q), vec!["evil.jar".to_string()]);
+        assert_eq!(list(&q).unwrap(), vec!["evil.jar".to_string()]);
 
         restore(&q, &mods, "evil.jar").expect("restore");
         assert!(mods.join("evil.jar").is_file());
-        assert!(list(&q).is_empty());
+        assert!(list(&q).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_quarantine_is_empty_but_invalid_path_is_an_error() {
+        let dir = tmp("list_error");
+        let path = dir.join("quarantine");
+        assert!(list(&path).unwrap().is_empty());
+        std::fs::write(&path, b"not a directory").unwrap();
+        assert!(list(&path).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

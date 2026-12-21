@@ -5,7 +5,7 @@ import type { Instance, World } from '../lib/api';
 import { fmtRelative } from '../lib/format';
 import { useT } from '../lib/i18n';
 import { isRunning, startProfile } from '../lib/launch';
-import { useArtTheme, useStore } from '../store';
+import { loadProfileContent, useArtTheme, useStore } from '../store';
 
 /** Картинка мира: у level.dat нет биома, поэтому берём биом профиля. */
 const WorldRow = memo(function WorldRow({
@@ -34,10 +34,12 @@ const WorldRow = memo(function WorldRow({
       <div className="d">
         <b style={{ fontSize: 15, fontWeight: 600 }}>{world.name}</b>
         <div className="hint">
-          {world.mode} · {fmtRelative(Math.floor(world.lastPlayedMs / 1000)).toLowerCase()} · saves/{world.dir}
+          {!world.metadataUnreadable && `${world.mode} · ${fmtRelative(Math.floor(world.lastPlayedMs / 1000)).toLowerCase()} · `}saves/{world.dir}
         </div>
       </div>
-      <button className="btn sm" disabled={running} onClick={() => void startProfile(inst.id, world.dir)}>
+      {world.metadataUnreadable && <span className="hint">{t('Не удалось прочитать данные мира. Проверьте копию в папке saves.')}</span>}
+      {world.recoveryRequired && <span className="hint">{t('Доступна резервная копия level.dat_old. Восстановите мир в Minecraft.')}</span>}
+      <button className="btn sm" disabled={running || world.recoveryRequired || world.metadataUnreadable} onClick={() => void startProfile(inst.id, world.dir)}>
         {t('Играть')}
       </button>
     </div>
@@ -46,7 +48,15 @@ const WorldRow = memo(function WorldRow({
 
 export function WorldsTab({ inst }: { inst: Instance }) {
   const worlds = useStore((s) => s.worlds);
+  const loading = useStore((s) => s.worldsLoading);
+  const error = useStore((s) => s.worldsError);
   const t = useT();
+
+  if (error !== null) return <div className="panel" role="alert">
+    {t('Не удалось загрузить миры')}: {error}{' '}
+    <button className="btn sm" onClick={() => void loadProfileContent(inst.id)}>{t('Повторить')}</button>
+  </div>;
+  if (loading) return <div className="hint" role="status">{t('Загружаю миры…')}</div>;
 
   if (worlds.length === 0) {
     return (

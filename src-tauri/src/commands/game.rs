@@ -19,6 +19,7 @@ pub async fn list_mc_versions(
 /// Добавляет пользовательскую версию (свой version.json и/или jar).
 #[tauri::command]
 pub async fn add_custom_version(
+    state: State<'_, AppState>,
     id: String,
     base: String,
     json_path: Option<String>,
@@ -31,6 +32,7 @@ pub async fn add_custom_version(
         return err(&msg);
     }
     let id = crate::mojang::versions::add_custom(
+        &state.http,
         &id,
         &base,
         json_path.as_deref(),
@@ -168,7 +170,7 @@ pub async fn list_accounts() -> Res<Vec<Account>> {
 }
 
 #[tauri::command]
-pub async fn offline_add(state: State<'_, AppState>, name: String) -> Res<Account> {
+pub async fn offline_add(name: String) -> Res<Account> {
     if let Some(msg) = crate::plugins::hook_cancel(
         "auth.account.add.before",
         serde_json::json!({ "name": name, "kind": "offline" }),
@@ -176,10 +178,6 @@ pub async fn offline_add(state: State<'_, AppState>, name: String) -> Res<Accoun
         return err(&msg);
     }
     let acc = crate::accounts::offline::add(&name).await?;
-    {
-        let mut guard = state.config.lock().await;
-        *guard = read_config().await?;
-    }
     crate::plugins::hook(
         "auth.account.add.after",
         serde_json::json!({ "account": &acc }),
@@ -208,23 +206,19 @@ pub async fn set_active_account(state: State<'_, AppState>, id: String) -> Res<(
 }
 
 #[tauri::command]
-pub async fn remove_account(state: State<'_, AppState>, id: String) -> Res<()> {
+pub async fn remove_account(state: State<'_, AppState>, id: String) -> Res<Option<String>> {
     if let Some(msg) = crate::plugins::hook_cancel(
         "auth.account.remove.before",
         serde_json::json!({ "id": id }),
     ) {
         return err(&msg);
     }
-    crate::accounts::remove(&id).await?;
-    {
-        let mut guard = state.config.lock().await;
-        *guard = read_config().await?;
-    }
+    let active = crate::accounts::remove(&id, &state.config).await?;
     crate::plugins::hook(
         "auth.account.remove.after",
         serde_json::json!({ "id": id }),
     );
-    Ok(())
+    Ok(active)
 }
 
 #[tauri::command]
@@ -232,23 +226,29 @@ pub async fn little_login(
     state: State<'_, AppState>,
     login: String,
     password: String,
-) -> Res<Account> {
+    selected: Option<String>,
+) -> Res<crate::accounts::littleskin::LoginResult> {
     if let Some(msg) = crate::plugins::hook_cancel(
         "auth.login.before",
-        serde_json::json!({ "provider": "littleskin", "login": login }),
+        serde_json::json!({ "provider": "littleskin" }),
     ) {
         return err(&msg);
     }
-    let acc = crate::accounts::littleskin::login(&state.http, login.trim(), &password).await?;
-    {
-        let mut guard = state.config.lock().await;
-        *guard = read_config().await?;
-    }
+    let result = crate::accounts::littleskin::login(
+        &state.http,
+        login.trim(),
+        &password,
+        selected.as_deref(),
+    )
+    .await?;
+    let crate::accounts::littleskin::LoginResult::Account(acc) = &result else {
+        return Ok(result);
+    };
     crate::plugins::hook(
         "auth.login.after",
         serde_json::json!({ "provider": "littleskin", "account": &acc }),
     );
-    Ok(acc)
+    Ok(result)
 }
 
 #[tauri::command]
@@ -259,15 +259,11 @@ pub async fn ely_login(
 ) -> Res<Account> {
     if let Some(msg) = crate::plugins::hook_cancel(
         "auth.login.before",
-        serde_json::json!({ "provider": "elyby", "login": login }),
+        serde_json::json!({ "provider": "elyby" }),
     ) {
         return err(&msg);
     }
     let acc = crate::accounts::elyby::login(&state.http, login.trim(), &password).await?;
-    {
-        let mut guard = state.config.lock().await;
-        *guard = read_config().await?;
-    }
     crate::plugins::hook(
         "auth.login.after",
         serde_json::json!({ "provider": "elyby", "account": &acc }),
@@ -293,10 +289,6 @@ pub async fn ms_poll(
     attempt: String,
 ) -> Res<Account> {
     let acc = crate::accounts::microsoft::poll(&app, &state, &attempt).await?;
-    {
-        let mut guard = state.config.lock().await;
-        *guard = read_config().await?;
-    }
     crate::plugins::hook(
         "auth.login.after",
         serde_json::json!({ "provider": "microsoft", "account": &acc }),
@@ -319,13 +311,14 @@ pub async fn launch_instance(
     server: Option<String>,
     // Пользователь подтвердил «запустить всё равно» — пропустить гейт сканера.
     scan_override: Option<bool>,
+    session: Option<u64>,
 ) -> Res<()> {
     paths::validate_instance_id(&id)?;
     crate::plugins::hook(
         "instance.launch.request",
         serde_json::json!({ "id": id, "world": world, "server": server, "scanOverride": scan_override }),
     );
-    crate::mojang::launch::launch(app, state.inner(), id.clone(), world, server, scan_override.unwrap_or(false)).await?;
+    crate::mojang::launch::launch(app, state.inner(), id.clone(), world, server, scan_override.unwrap_or(false), session).await?;
     crate::plugins::hook(
         "instance.launch.after",
         serde_json::json!({ "id": id }),

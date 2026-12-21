@@ -7,7 +7,7 @@ import { useCatalogQuery } from '../lib/catalog-query';
 import { useDialogFocus } from '../lib/dialog-focus';
 import { fmtShortDate } from '../lib/format';
 import { t as tr, tp, useT } from '../lib/i18n';
-import { loadProfileContent, mergePendingInstanceEdits, useStore } from '../store';
+import { applyInstance, loadProfileContent, publishImportedInstance, useStore } from '../store';
 import { LOADER_LABEL } from '../lib/labels';
 import { Markdown, plainText } from '../lib/markdown';
 import { Check, IUp } from './Controls';
@@ -142,13 +142,26 @@ export function Catalog() {
   const [cursor, setCursor] = useState({ query: '', page: 0 });
   const [revision, refresh] = useState(0);
   /** Элемент, для которого выбирается мир при установке датапака. */
-  const [pick, setPick] = useState<CatalogItem | null>(null);
-  const [pickWorlds, setPickWorlds] = useState<{ dir: string; name: string }[]>([]);
+  const [pick, setPick] = useState<{item: CatalogItem; target: string} | null>(null);
+  const worldRequest = useRef(0);
+  const packRequest = useRef(0);
+  const [pickWorlds, setPickWorlds] = useState<{ dir: string; name: string; installed: boolean }[]>([]);
   /** Сборка, для которой выбирается версия. */
   const [pack, setPack] = useState<CatalogItem | null>(null);
   const [packVersions, setPackVersions] = useState<PackVersion[]>([]);
   const [packPick, setPackPick] = useState('');
   const [packLoading, setPackLoading] = useState(false);
+  const [packLoadError, setPackLoadError] = useState('');
+
+  useEffect(() => {
+    const stop = useStore.subscribe((next, old) => {
+      if (next.tgt !== old.tgt) {
+        ++worldRequest.current;
+        setPick(null);
+      }
+    });
+    return () => { stop(); ++worldRequest.current; ++packRequest.current; };
+  }, []);
 
   const pgRef = useRef<HTMLDivElement | null>(null);
   // Цель установки по умолчанию — первый профиль.
@@ -169,8 +182,9 @@ export function Catalog() {
   const setPage = (next: number) => setCursor({ query, page: next });
   const args = useMemo(() => ({
     source: src.toLowerCase(), kind: src === 'FTB' ? 'pk' : bt, query: bq,
-    loaders: bl.filter((l) => l.toLowerCase() !== 'vanilla'), mcVersion: bv || null,
-    categories: bc, offset: page * PAGE, sort: bs, instanceId: tgt,
+    loaders: bt === 'mod' || bt === 'pk' || src === 'FTB'
+      ? bl.filter(l => l.toLowerCase() !== 'vanilla').slice(0, src === 'CurseForge' ? 1 : undefined) : [],
+    mcVersion: bv || null, categories: src === 'Modrinth' ? bc : [], offset: page * PAGE, sort: bs, instanceId: tgt,
   }), [src, bt, bq, bl, bv, bc, page, bs, tgt]);
   const result = useCatalogQuery(args, revision, 250);
   const hits = result.status === 'ready' ? result.data.hits : [];
@@ -184,7 +198,7 @@ export function Catalog() {
 
   const toggleLoader = (v: string) => {
     const cur = useStore.getState().bl;
-    useStore.getState().set({ bl: cur.includes(v) ? cur.filter((x) => x !== v) : [...cur, v] });
+    useStore.getState().set({ bl: src === 'CurseForge' ? (cur[0] === v ? [] : [v]) : cur.includes(v) ? cur.filter((x) => x !== v) : [...cur, v] });
   };
 
   const toggleCat = (v: string) => {
@@ -221,11 +235,14 @@ export function Catalog() {
     setBusy(true);
     try {
       const inst = await api.installModpack(item.source, item.id, versionId);
+      publishImportedInstance(inst, 'tgt');
       if (item.iconUrl) {
-        await api.setInstanceIconUrl(inst.id, item.iconUrl).catch(() => {});
+        void api.setInstanceIconUrl(inst.id, item.iconUrl).then(updated => {
+          // Artwork can return after a later edit or deletion; don't reselect/revive it.
+          const current = useStore.getState().instances.find(i => i.id === inst.id);
+          if (current) applyInstance({ ...current, icon: updated.icon });
+        }).catch(() => {});
       }
-      const list = await api.listInstances();
-      useStore.getState().set({ instances: mergePendingInstanceEdits(list), tgt: inst.id });
       useStore.getState().toastMsg(t('Сборка установлена: {title}', { title: item.title }));
       setPack(null);
     } catch (e) {
@@ -238,18 +255,21 @@ export function Catalog() {
 
   /** Открывает выбор версии сборки (ТЗ §11). */
   const openPack = useCallback(async (item: CatalogItem) => {
+    const generation = ++packRequest.current;
     setPack(item);
     setPackVersions([]);
     setPackPick('');
+    setPackLoadError('');
     setPackLoading(true);
     try {
       const list = await api.listModpackVersions(item.source, item.id);
+      if (generation !== packRequest.current) return;
       setPackVersions(list);
       setPackPick(list[0]?.id ?? '');
     } catch (e) {
-      useStore.getState().toastMsg(String(e));
+      if (generation === packRequest.current) setPackLoadError(String(e) || '—');
     } finally {
-      setPackLoading(false);
+      if (generation === packRequest.current) setPackLoading(false);
     }
   }, []);
 
@@ -263,6 +283,12 @@ export function Catalog() {
   const selectedDetails = details?.item === detail ? details : undefined;
   const det = selectedDetails?.data;
   const detailsDialog = useRef<HTMLDivElement>(null);
+  const targetDialog = useRef<HTMLDivElement>(null);
+  const worldDialog = useRef<HTMLDivElement>(null);
+  const packDialog = useRef<HTMLDivElement>(null);
+  useDialogFocus(targetDialog, !!pickInst, () => setPickInst(null), '#catalog-query');
+  useDialogFocus(worldDialog, !!pick && pick.target === tgt, () => setPick(null), '#catalog-query');
+  useDialogFocus(packDialog, !!pack, () => { if (!busy) { ++packRequest.current; setPack(null); } }, '#catalog-query');
   useDialogFocus(detailsDialog, !!detail, () => setDetail(null), '#catalog-query');
 
   useEffect(() => {
@@ -296,16 +322,20 @@ export function Catalog() {
       if (!item) return;
       useStore.getState().set({ tgt: id });
       if (item.kind === 'dp') {
+        const generation = ++worldRequest.current;
         try {
-          const list = await api.listWorlds(id);
+          const [list, content] = await Promise.all([api.listWorlds(id), api.listContent(id)]);
+          if (worldRequest.current !== generation || useStore.getState().tgt !== id) return;
+          const installed = new Set(content.filter(c=>c.kind==='dp' && c.source===item.source && c.projectId===item.id)
+            .map(c=>c.file.split('/')).filter(p=>p.length===4 && p[0]==='saves' && p[2]==='datapacks').map(p=>p[1]));
           if (list.length === 0) {
             useStore.getState().toastMsg(t('Сначала создайте мир'));
             return;
           }
-          setPickWorlds(list.map((w) => ({ dir: w.dir, name: w.name })));
-          setPick(item);
+          setPickWorlds(list.map((w) => ({ dir: w.dir, name: w.name, installed:installed.has(w.dir) })));
+          setPick({item,target:id});
         } catch (e) {
-          useStore.getState().toastMsg(String(e));
+          if (worldRequest.current === generation) useStore.getState().toastMsg(String(e));
         }
         return;
       }
@@ -316,6 +346,7 @@ export function Catalog() {
 
   const onInstall = useCallback(
     async (item: CatalogItem) => {
+      ++worldRequest.current;
       if (item.kind === 'pk') {
         await openPack(item);
         return;
@@ -348,8 +379,7 @@ export function Catalog() {
     setBusy(true);
     try {
       const inst = await api.importPack(path);
-      const list = await api.listInstances();
-      useStore.getState().set({ instances: mergePendingInstanceEdits(list), tgt: inst.id });
+      publishImportedInstance(inst, 'tgt');
       useStore.getState().toastMsg(t('Сборка импортирована: {name}', { name: inst.name }));
     } catch (e) {
       useStore.getState().toastMsg(String(e));
@@ -364,7 +394,7 @@ export function Catalog() {
   };
 
   const closePack = (e: MouseEvent<HTMLDivElement>) => {
-    if (e.target === e.currentTarget) setPack(null);
+    if (!busy && e.target === e.currentTarget) { ++packRequest.current; setPack(null); }
   };
 
   const releases = versions.filter((v) => v.kind === 'release').slice(0, 60);
@@ -402,6 +432,8 @@ export function Catalog() {
                 onClick={() =>
                   useStore.getState().set({
                     src: x,
+                    ...(x !== 'Modrinth' ? { bc: [] } : {}),
+                    ...(x === 'CurseForge' ? { bl: bl.filter(l => l.toLowerCase() !== 'vanilla').slice(0, 1) } : {}),
                     ...(x === 'FTB' ? { bt: 'pk' } : {}),
                   })
                 }
@@ -450,12 +482,11 @@ export function Catalog() {
               <>
                 <h3>{t('Загрузчик')}</h3>
                 {LOADERS.map((l) => (
-                  <Check key={l} on={bl.includes(l)} label={l} onClick={() => toggleLoader(l)} />
+                  <Check key={l} on={src === 'CurseForge' ? args.loaders.includes(l) : bl.includes(l)} label={l} onClick={() => toggleLoader(l)} />
                 ))}
               </>
             )}
-            {bt !== 'rp' && bt !== 'sh' && (
-              <>
+            <>
                 <h3>{t('Версия игры')}</h3>
                 <select aria-label={t('Версия игры')} value={bv} onChange={(e) => useStore.getState().set({ bv: e.target.value })}>
                   <option value="">{t('Любая')}</option>
@@ -465,8 +496,7 @@ export function Catalog() {
                     </option>
                   ))}
                 </select>
-              </>
-            )}
+            </>
             <h3>{t('Сортировка')}</h3>
             <select aria-label={t('Сортировка')} value={bs} onChange={(e) => useStore.getState().set({ bs: e.target.value })}>
               {SORTS.map(([k, l]) => (
@@ -475,7 +505,7 @@ export function Catalog() {
                 </option>
               ))}
             </select>
-            {src !== 'FTB' && (
+            {src === 'Modrinth' && (
               <>
                 <h3>{t('Категория')}</h3>
                 {CATS.map((c) => (
@@ -649,7 +679,7 @@ export function Catalog() {
             if (e.target === e.currentTarget) setPickInst(null);
           }}
         >
-          <div className="mod">
+          <div className="mod" ref={targetDialog} role="dialog" aria-modal="true" aria-label={t('Куда установить?')} tabIndex={-1}>
             <div className="r">
               <h2>{t('Куда установить?')}</h2>
               <p className="hint" style={{ marginBottom: 14 }}>
@@ -673,9 +703,9 @@ export function Catalog() {
         </div>
       )}
 
-      {pick && (
+      {pick && pick.target===tgt && (
         <div className="ov" onClick={closePick}>
-          <div className="mod">
+          <div className="mod" ref={worldDialog} role="dialog" aria-modal="true" aria-label={t('Выберите мир')} tabIndex={-1}>
             <div className="r">
               <h2>{t('Выберите мир')}</h2>
               <p className="hint" style={{ marginBottom: 14 }}>
@@ -683,20 +713,22 @@ export function Catalog() {
               </p>
               <div style={{ maxHeight: 300, overflow: 'auto' }}>
                 {pickWorlds.map((w) => (
-                  <div
+                  <button type="button"
                     key={w.dir}
-                    className="lr"
+                    className="lr picker-row"
+                    disabled={w.installed}
                     style={{ cursor: 'pointer' }}
                     onClick={() => {
-                      const item = pick;
+                      if(w.installed) return;
+                      const selected = pick;
                       setPick(null);
-                      void installInto(item, w.dir);
+                      if(useStore.getState().tgt === selected.target) void installInto(selected.item, w.dir, selected.target);
                     }}
                   >
-                    <div className="d">
-                      <b style={{ fontWeight: 500 }}>{w.name}</b>
-                    </div>
-                  </div>
+                    <span className="d">
+                      <b style={{ fontWeight: 500 }}>{w.name}</b> {w.installed && <span className="hint">{t('Установлено')}</span>}
+                    </span>
+                  </button>
                 ))}
               </div>
             </div>
@@ -706,7 +738,7 @@ export function Catalog() {
 
       {pack && (
         <div className="ov" onClick={closePack}>
-          <div className="mod">
+          <div className="mod" ref={packDialog} role="dialog" aria-modal="true" aria-label={t('Версия сборки')} tabIndex={-1}>
             <div className="r">
               <h2>{t('Версия сборки')}</h2>
               <p className="hint" style={{ marginBottom: 14 }}>
@@ -716,6 +748,11 @@ export function Catalog() {
                 <div className="hint" style={{ padding: 24, textAlign: 'center' }}>
                   {t('Загрузка версий…')}
                 </div>
+              ) : packLoadError ? (
+                <div className="hint" style={{ padding: 24, textAlign: 'center' }}>
+                  <div role="alert">{t('Не удалось загрузить версии сборки.')} {packLoadError}</div>
+                  <button className="btn sm" type="button" onClick={() => void openPack(pack)}>{t('Повторить')}</button>
+                </div>
               ) : packVersions.length === 0 ? (
                 <div className="hint" style={{ padding: 24, textAlign: 'center' }}>
                   {t('Подходящих версий не нашлось')}
@@ -724,27 +761,27 @@ export function Catalog() {
                 <>
                   <div style={{ maxHeight: 300, overflow: 'auto' }}>
                     {packVersions.map((v) => (
-                      <div
+                      <button type="button" aria-pressed={packPick === v.id}
                         key={v.id}
-                        className="lr"
+                        className="lr picker-row"
                         style={{ cursor: 'pointer', alignItems: 'center' }}
                         onClick={() => setPackPick(v.id)}
                       >
-                        <div
+                        <span
                           className={'ck' + (packPick === v.id ? ' on' : '')}
                           style={{ padding: 0 }}
                         >
                           <i style={{ borderRadius: '50%' }} />
-                        </div>
-                        <div className="d">
+                        </span>
+                        <span className="d">
                           <b style={{ fontWeight: 500 }}>{v.name || v.id}</b>
-                          <div className="hint">
-                            {[v.mcVersion, v.loader, v.date ? fmtShortDate(v.date) : '']
+                          <span className="hint">
+                            {[v.mcVersions?.join(', ') || v.mcVersion, v.loaders?.join(', ') || v.loader, v.channel, v.date ? fmtShortDate(v.date) : '']
                               .filter(Boolean)
                               .join(' · ')}
-                          </div>
-                        </div>
-                      </div>
+                          </span>
+                        </span>
+                      </button>
                     ))}
                   </div>
                   <button

@@ -1,11 +1,26 @@
 // Настройки профиля → «Обновления»: моды и сборка обновляются только по кнопке.
 import { useCallback, useEffect, useState } from 'react';
-import { api, type Instance, type PackUpdate, type UpdateInfo } from '../lib/api';
+import { api, type Instance, type PackUpdate, type PackUpdateBase, type UpdateInfo } from '../lib/api';
 import { useT } from '../lib/i18n';
 import { Markdown } from '../lib/markdown';
 import { applyInstance, loadProfileContent, useStore } from '../store';
 import { Check } from './Controls';
 import { ModIcon } from './ContentTab';
+import { packFilesBusy, usePackFilesBusy, withPackFiles } from '../lib/packExport';
+
+function packBasis(inst: Instance): PackUpdateBase | null {
+  const { pack } = inst;
+  return pack ? {
+    profileId: inst.id, source: pack.source, projectId: pack.projectId,
+    currentVersionId: pack.versionId, mcVersion: inst.mcVersion, loader: inst.loader,
+    loaderVersion: inst.loaderVersion, gameDir: inst.gameDir ?? null,
+  } : null;
+}
+
+function packScope(basis: PackUpdateBase | null) {
+  return basis && JSON.stringify([basis.profileId, basis.source, basis.projectId,
+    basis.currentVersionId, basis.mcVersion, basis.loader, basis.loaderVersion, basis.gameDir]);
+}
 
 export function UpdatesTab({ inst }: { inst: Instance }) {
   const t = useT();
@@ -16,9 +31,13 @@ export function UpdatesTab({ inst }: { inst: Instance }) {
   const [loadError, setLoadError] = useState('');
   const [found, setFound] = useState<UpdateInfo[]>([]);
   const [pick, setPick] = useState<Record<string, boolean>>({});
-  const [packUpd, setPackUpd] = useState<PackUpdate | null>(null);
-  const [packChecked, setPackChecked] = useState(false);
-  const [packError, setPackError] = useState('');
+  const scope = packScope(packBasis(inst));
+  const [packCheck, setPackCheck] = useState<{ scope: string; update: PackUpdate | null; error?: string } | null>(null);
+  const matchesCheck = packCheck !== null && packCheck.scope === scope;
+  const packUpd = matchesCheck ? packCheck.update : null;
+  const packChecked = matchesCheck && !packCheck.error;
+  const packError = matchesCheck ? packCheck.error : '';
+  const filesBusy = usePackFilesBusy(inst.id);
 
   // Имена и иконки модов берём из уже просканированного контента профиля.
   useEffect(() => {
@@ -32,7 +51,8 @@ export function UpdatesTab({ inst }: { inst: Instance }) {
     setFound([]);
     setPick({});
     try {
-      const list = await api.checkUpdates(inst.id);
+      const { updates: list, errors } = await api.checkUpdates(inst.id);
+      if (errors.length) setLoadError(errors.join('; '));
       setFound(list);
       setPick(Object.fromEntries(list.map((u) => [u.file, true])));
       setChecked(true);
@@ -43,7 +63,7 @@ export function UpdatesTab({ inst }: { inst: Instance }) {
     }
   }, [inst.id]);
 
-  const chosen = found.filter((u) => pick[u.file]).map((u) => u.file);
+  const chosen = found.filter((u) => pick[u.file]);
 
   const apply = async () => {
     if (!chosen.length) return;
@@ -63,36 +83,37 @@ export function UpdatesTab({ inst }: { inst: Instance }) {
   };
 
   const checkPack = useCallback(async () => {
-    if (!inst.pack) return;
+    if (!scope || packFilesBusy(inst.id)) return;
     setBusy(true);
-    setPackChecked(false);
-    setPackError('');
-    setPackUpd(null);
+    setPackCheck(null);
     try {
-      setPackUpd(await api.packUpdate(inst.id));
-      setPackChecked(true);
+      const candidate = await api.packUpdate(inst.id);
+      if (candidate && (packScope(candidate.basis) !== scope
+          || candidate.basis.currentVersionId === candidate.versionId)) {
+        return;
+      }
+      setPackCheck({ scope, update: candidate });
     } catch (e) {
-      setPackError(String(e));
+      setPackCheck({ scope, update: null, error: String(e) });
     } finally {
       setBusy(false);
     }
-  }, [inst.id, inst.pack]);
+  }, [inst.id, scope]);
 
   const updatePack = useCallback(async () => {
-    if (!packUpd) return;
-    setBusy(true);
+    if (!packUpd || packFilesBusy(inst.id)) return;
+    const latest = useStore.getState().instances.find(i => i.id === inst.id);
+    if (!latest || packScope(packBasis(latest)) !== packScope(packUpd.basis)) return;
     try {
-      const next = await api.applyPackUpdate(inst.id, packUpd.versionId);
-      applyInstance(next);
-      setPackUpd(null);
-      await loadProfileContent(inst.id);
-      useStore
-        .getState()
-        .toastMsg(t('Сборка обновлена до {v}', { v: next.pack?.versionName || packUpd.versionName }));
+      await withPackFiles(inst.id, async () => {
+        const next = await api.applyPackUpdate(inst.id, packUpd);
+        applyInstance(next);
+        setPackCheck(null);
+        await loadProfileContent(inst.id);
+        useStore.getState().toastMsg(t('Сборка обновлена до {v}', { v: next.pack?.versionName || packUpd.versionName }));
+      });
     } catch (e) {
       useStore.getState().toastMsg(String(e));
-    } finally {
-      setBusy(false);
     }
   }, [inst.id, packUpd, t]);
 
@@ -118,11 +139,11 @@ export function UpdatesTab({ inst }: { inst: Instance }) {
             </div>
           </div>
           <div className="row g8">
-            <button className="btn sm" disabled={busy} onClick={() => void check()}>
+            <button className="btn sm" disabled={busy || filesBusy} onClick={() => void check()}>
               {busy && !found.length ? t('Проверяю…') : t('Обновить моды')}
             </button>
             {found.length > 0 && (
-              <button className="btn pr" disabled={busy || !chosen.length} onClick={() => void apply()}>
+              <button className="btn pr" disabled={busy || filesBusy || !chosen.length} onClick={() => void apply()}>
                 {t('Обновить выбранные ({n})', { n: chosen.length })}
               </button>
             )}
@@ -185,11 +206,11 @@ export function UpdatesTab({ inst }: { inst: Instance }) {
               )}
             </div>
             <div className="row g8">
-              <button className="btn sm" disabled={busy} onClick={() => void checkPack()}>
+              <button className="btn sm" disabled={busy || filesBusy} onClick={() => void checkPack()}>
                 {t('Проверить обновления сборки')}
               </button>
               {packUpd && (
-                <button className="btn pr" disabled={busy} onClick={() => void updatePack()}>
+                <button className="btn pr" disabled={busy || filesBusy} onClick={() => void updatePack()}>
                   {t('Обновить сборку до {v}', { v: packUpd.versionName })}
                 </button>
               )}

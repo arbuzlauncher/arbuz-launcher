@@ -186,6 +186,17 @@ fn trunc(s: &str, n: usize) -> String {
     }
 }
 
+// Policy and coverage evidence must survive the display cap, even when
+// the matching check itself is not evidence that the file is malicious.
+fn finding_priority(code: &str, hard: bool) -> u8 {
+    match code {
+        "r11_hash" | "r6_unreadable" | "r6_limits" | "r6_traversal" => 3,
+        _ if hard => 2,
+        "r6_broken" | "r6_partial" => 1,
+        _ => 0,
+    }
+}
+
 /// Взвешенная находка.
 struct Sink {
     findings: Vec<Finding>,
@@ -212,21 +223,31 @@ impl Sink {
         what: String,
     ) {
         // Keep representative evidence, not hundreds of identical hits.
-        if self.findings.iter().any(|f| f.code == code && f.place == place && f.what == what) {
+        if let Some(existing) = self.findings.iter_mut()
+            .find(|f| f.code == code && f.place == place && f.what == what)
+        {
+            if hard && !existing.hard {
+                existing.hard = true;
+                existing.weight = weight;
+            } else if hard == existing.hard {
+                existing.weight = existing.weight.max(weight);
+            }
             return;
         }
         let n = self.findings.iter().filter(|f| f.code == code).count();
         if n >= MAX_PER_RULE || self.findings.len() >= MAX_FINDINGS {
-            // A later high-confidence hit must not disappear behind soft noise.
-            if hard {
-                if let Some(i) = self.findings.iter().position(|f| !f.hard && (n < MAX_PER_RULE || f.code == code)) {
-                    self.findings.remove(i);
-                } else {
-                    return;
-                }
-            } else {
-                return;
-            }
+            // A later high-confidence hit or scan error must not disappear
+            // behind unrelated lower-priority findings.
+            let priority = finding_priority(code, hard);
+            let replace = self.findings.iter().enumerate()
+                .filter(|(_, f)| n < MAX_PER_RULE || f.code == code)
+                .filter_map(|(i, f)| {
+                    let p = finding_priority(f.code, f.hard);
+                    (p < priority).then_some((i, p))
+                })
+                .min_by_key(|(_, p)| *p);
+            let Some((i, _)) = replace else { return; };
+            self.findings.remove(i);
         }
         self.findings.push(Finding {
             rule,
@@ -243,6 +264,26 @@ impl Sink {
 // Метаданные мода
 // ---------------------------------------------------------------------------
 
+fn json_mod_metadata(value: &serde_json::Value) -> &serde_json::Value {
+    if let Some(loader) = value.get("quilt_loader") {
+        // Quilt keeps descriptive fields in quilt_loader.metadata.
+        loader.get("metadata").unwrap_or(loader)
+    } else {
+        value
+    }
+}
+
+fn json_mod_id(value: &serde_json::Value) -> Option<&str> {
+    value.get("quilt_loader").unwrap_or(value)
+        .get("id").and_then(serde_json::Value::as_str)
+}
+
+fn forge_mod_ids(value: &toml::Value) -> impl Iterator<Item = &str> {
+    value.get("mods").and_then(toml::Value::as_array).into_iter().flatten()
+        .filter_map(|entry| entry.get("modId").and_then(toml::Value::as_str))
+        .filter(|id| !id.trim().is_empty())
+}
+
 /// Все URL из контактных полей метаданных — их домены считаются допустимыми.
 fn metadata_hosts(ev: &JarEvidence) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
@@ -250,6 +291,7 @@ fn metadata_hosts(ev: &JarEvidence) -> BTreeSet<String> {
         collect_json_urls(v, &mut out);
     };
     if let Some(j) = &ev.mod_json {
+        let j = json_mod_metadata(j);
         if let Some(c) = j.get("contact") {
             visit(c);
         }
@@ -411,6 +453,10 @@ pub(crate) fn analyze(ev: &JarEvidence, ctx: &ScanContext, cfg: &ScannerConfig) 
     if ctx.known_malware {
         s.push("R11", "r11_hash", w.known_malware_hash, true, "база малвари", "SHA-256 совпадает с известной малварью".into());
     }
+    if ev.known_nested_archive {
+        s.push("R11", "r11_hash", w.known_malware_hash, true, "вложенный JAR",
+            "SHA-256 вложенного JAR совпадает с записью в базе малвари".into());
+    }
     if !ctx.malware_indicators.is_empty() {
         for c in &ev.classes {
             for ind in &ctx.malware_indicators {
@@ -486,33 +532,42 @@ pub(crate) fn analyze(ev: &JarEvidence, ctx: &ScanContext, cfg: &ScannerConfig) 
         }
     }
 
-    // URL из строковых констант — нужны правилам 3 (эскалация) и 5.
-    let mut urls: Vec<(String, String)> = Vec::new(); // (класс, url)
-    for c in &ev.classes {
-        for str_ in &c.strings {
-            for m in RE_URL.find_iter(str_) {
-                urls.push((c.name.clone(), m.as_str().to_string()));
-            }
-        }
-    }
     let exec_ext = |u: &str| -> Option<&'static str> {
         let path = u.split(['?', '#']).next().unwrap_or(u).to_ascii_lowercase();
         [".exe", ".dll", ".bat", ".cmd", ".ps1", ".scr", ".msi", ".jar"]
             .into_iter()
             .find(|e| path.ends_with(e))
     };
+    // Index evidence by the particular class file, not its JVM name: nested
+    // and multi-release JARs legitimately contain different copies of a class.
+    // Joining by name can turn unrelated evidence in two copies into a block.
+    let mut executable_urls = vec![(false, false); ev.classes.len()]; // (JAR, other)
+    let mut native_url_evidence = Vec::new();
+    for (i, c) in ev.classes.iter().enumerate() {
+        for url in c.strings.iter().flat_map(|text| RE_URL.find_iter(text)) {
+            let url = url.as_str();
+            match exec_ext(url) {
+                Some(".jar") => executable_urls[i].0 = true,
+                Some(_) => {
+                    executable_urls[i].1 = true;
+                    native_url_evidence.push((c.name.as_str(), url));
+                }
+                None => {}
+            }
+        }
+    }
 
     // --- R3: запуск процессов (вызовы) ---
     // Сам по себе exec — приём легитимных модов (проба GPU, открытие ссылки
     // в браузере, xdg-open): мягкий вес. Жёстким делаем только комбинацию с
     // записью файлов, скачиванием или подозрительными командами.
-    for c in ev.classes.iter().filter(|c| runs_processes(c)) {
-        let hard = writes_files(c) && urls.iter().any(|(owner, u)| owner == &c.name && exec_ext(u).is_some());
+    for (c, &(has_jar, has_native)) in ev.classes.iter().zip(&executable_urls).filter(|(c, _)| runs_processes(c)) {
+        let hard = writes_files(c) && (has_jar || has_native);
         s.push("R3", "r3_exec", w.process_exec, hard, &c.name, "запуск процессов через ProcessBuilder/Runtime.exec".into());
     }
 
     // --- R4: динамическая загрузка кода ---
-    for c in &ev.classes {
+    for (c, &(has_jar, _)) in ev.classes.iter().zip(&executable_urls) {
         // Полноценная загрузка кода: URLClassLoader/defineClass.
         let loader = c.method_calls.iter().any(|m| {
             (m.class == "java/net/URLClassLoader" && matches!(m.name.as_str(), "<init>" | "newInstance" | "addURL"))
@@ -522,7 +577,7 @@ pub(crate) fn analyze(ev: &JarEvidence, ctx: &ScanContext, cfg: &ScannerConfig) 
         });
         if loader {
             let remote = c.method_calls.iter().any(|m| m.class == "java/net/URLClassLoader")
-                && urls.iter().any(|(owner, u)| owner == &c.name && exec_ext(u) == Some(".jar"));
+                && has_jar;
             s.push("R4", if remote { "r4_dynamic" } else { "r4_local" },
                 if remote { w.dynamic_code_load } else { w.unsafe_use }, remote, &c.name,
                 if remote { "загрузка внешнего JAR через ClassLoader" } else { "локальная генерация/загрузка классов" }.into());
@@ -547,24 +602,16 @@ pub(crate) fn analyze(ev: &JarEvidence, ctx: &ScanContext, cfg: &ScannerConfig) 
         }
     }
 
-    // --- R5: загрузка исполняемых файлов (URL собраны выше, для R3) ---
-    let mut has_exec_url = false;
-    let mut has_jar_url = false;
-    for (class, u) in &urls {
-        match exec_ext(u) {
-            Some(".jar") => has_jar_url = true,
-            Some(_) => {
-                has_exec_url = true;
-                s.push("R5", "r5_url", w.executable_download_url_only, false, class, format!("URL исполняемого файла: {}", trunc(u, 80)));
-            }
-            None => {}
-        }
+    // --- R5: загрузка исполняемых файлов ---
+    for (class, url) in native_url_evidence {
+        s.push("R5", "r5_url", w.executable_download_url_only, false, class, format!("URL исполняемого файла: {}", trunc(url, 80)));
     }
-    let writes = ev.classes.iter().any(|c| writes_files(c));
-    let runs = ev.classes.iter().any(|c| runs_processes(c));
-    if (has_exec_url || has_jar_url) && writes && runs {
-        let same_class = ev.classes.iter().any(|c| writes_files(c) && runs_processes(c)
-            && urls.iter().any(|(owner, u)| owner == &c.name && exec_ext(u).is_some()));
+    let has_exec_url = executable_urls.iter().any(|&(has_jar, has_native)| has_jar || has_native);
+    let writes = ev.classes.iter().any(writes_files);
+    let runs = ev.classes.iter().any(runs_processes);
+    if has_exec_url && writes && runs {
+        let same_class = ev.classes.iter().zip(&executable_urls)
+            .any(|(c, &(has_jar, has_native))| (has_jar || has_native) && writes_files(c) && runs_processes(c));
         s.push("R5", "r5_download", w.executable_download, same_class, "jar",
             if same_class { "URL исполняемого файла, запись и запуск процесса в одном классе" }
             else { "URL исполняемого файла, запись и запуск процесса в разных классах (связь не доказана)" }.into());
@@ -575,7 +622,7 @@ pub(crate) fn analyze(ev: &JarEvidence, ctx: &ScanContext, cfg: &ScannerConfig) 
         s.push("R6", "r6_unreadable", 100, true, "архив", "архив повреждён или не открывается".into());
     }
     if ev.over_limits {
-        s.push("R6", "r6_limits", w.archive_limits, false, "архив", "превышены лимиты архива (подозрение на zip-бомбу)".into());
+        s.push("R6", "r6_limits", w.archive_limits, false, "архив", "проверка архива прервана: превышен лимит сканера".into());
     }
     if ev.entries.iter().any(|e| e.split('/').any(|part| part == "..") || e.starts_with('/') || e.as_bytes().get(1) == Some(&b':')) {
         s.push("R6", "r6_traversal", w.path_traversal, true, "архив", "записи с выходом за пределы каталога (../)".into());
@@ -919,11 +966,12 @@ pub(crate) fn analyze(ev: &JarEvidence, ctx: &ScanContext, cfg: &ScannerConfig) 
     }
 
     // --- R22: метаданные ---
-    if !ev.classes.is_empty() && ev.mod_json.is_none() && ev.mods_toml.is_none() {
-        s.push("R22", "r22_no_meta", w.no_metadata, false, "jar", "нет метаданных мода (fabric.mod.json/mods.toml)".into());
+    if !ev.classes.is_empty() && ev.mod_json.is_none() && ev.mods_toml.is_none() && !ev.legacy_forge_metadata {
+        s.push("R22", "r22_no_meta", w.no_metadata, false, "jar", "не найдены распознаваемые метаданные мода".into());
     } else {
         let mut bare = false;
         if let Some(j) = &ev.mod_json {
+            let j = json_mod_metadata(j);
             let no_desc = j.get("description").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty();
             let no_contact = j.get("contact").map(|c| c.as_object().map(|m| m.is_empty()).unwrap_or(true)).unwrap_or(true);
             if no_desc && no_contact {
@@ -935,16 +983,12 @@ pub(crate) fn analyze(ev: &JarEvidence, ctx: &ScanContext, cfg: &ScannerConfig) 
         }
         // modid из fabric и forge метаданных не совпадают.
         if let (Some(j), Some(t)) = (&ev.mod_json, &ev.mods_toml) {
-            let fid = j.get("id").and_then(|v| v.as_str());
-            let tid = t
-                .get("mods")
-                .and_then(|m| m.as_array())
-                .and_then(|a| a.first())
-                .and_then(|m| m.get("modId"))
-                .and_then(|v| v.as_str());
-            if let (Some(a), Some(b)) = (fid, tid) {
-                if !a.eq_ignore_ascii_case(b) {
-                    s.push("R22", "r22_bare", w.bare_metadata, false, "jar", format!("разные modid в метаданных: {a} и {b}"));
+            if let Some(id) = json_mod_id(j) {
+                let mut forge_ids = forge_mod_ids(t);
+                if let Some(first) = forge_ids.next() {
+                    if !first.eq_ignore_ascii_case(id) && !forge_ids.any(|other| other.eq_ignore_ascii_case(id)) {
+                        s.push("R22", "r22_bare", w.bare_metadata, false, "jar", format!("modid {id} отсутствует в метаданных Forge"));
+                    }
                 }
             }
         }
@@ -1150,6 +1194,56 @@ mod tests {
         let combo = f2.iter().find(|x| x.code == "r5_download");
         assert!(combo.is_some(), "комбо: {f2:?}");
         assert_eq!(combo.unwrap().weight, 60);
+    }
+
+    #[test]
+    fn multirelease_class_copies_do_not_share_url_evidence() {
+        let local = ClassBuilder::new("fixture/tool/Helper")
+            .method_ref("java/io/FileOutputStream", "<init>", "(Ljava/lang/String;)V")
+            .method_ref("java/lang/ProcessBuilder", "start", "()Ljava/lang/Process;")
+            .method_ref("java/net/URLClassLoader", "<init>", "([Ljava/net/URL;)V")
+            .build();
+        let other_version = ClassBuilder::new("fixture/tool/Helper")
+            .string("https://example.com/fixture-docs.jar")
+            .build();
+        let f = scan(&[
+            meta("fixture"),
+            ("META-INF/MANIFEST.MF".into(), b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n\r\n".to_vec()),
+            ("fixture/tool/Helper.class".into(), local),
+            ("META-INF/versions/17/fixture/tool/Helper.class".into(), other_version),
+        ]);
+        assert!(f.iter().any(|hit| hit.code == "r4_local"));
+        assert!(f.iter().any(|hit| hit.code == "r5_download" && !hit.hard));
+        assert!(!f.iter().any(|hit| hit.hard), "{f:?}");
+    }
+
+    #[test]
+    fn coverage_error_is_not_dropped_when_the_report_is_full() {
+        let mut sink = Sink::new();
+        for i in 0..MAX_FINDINGS {
+            sink.findings.push(Finding {
+                rule: "fixture",
+                code: "fixture_context",
+                weight: 1,
+                hard: false,
+                place: format!("context-{i}"),
+                what: "ordinary context".into(),
+            });
+        }
+        sink.push("R6", "r6_limits", 40, false, "archive", "scan limit".into());
+        assert_eq!(sink.findings.len(), MAX_FINDINGS);
+        assert!(sink.findings.iter().any(|hit| hit.code == "r6_limits" && !hit.hard));
+    }
+
+    #[test]
+    fn duplicate_display_evidence_keeps_strongest_confidence() {
+        let mut sink = Sink::new();
+        sink.push("fixture", "fixture_context", 30, false, "class", "context".into());
+        sink.push("fixture", "fixture_context", 25, true, "class", "context".into());
+        sink.push("fixture", "fixture_context", 45, false, "class", "context".into());
+        assert_eq!(sink.findings.len(), 1);
+        assert!(sink.findings[0].hard);
+        assert_eq!(sink.findings[0].weight, 25);
     }
 
     #[test]
@@ -1367,6 +1461,45 @@ mod tests {
         let f = analyze(&ev, &ctx, &ScannerConfig::with_default_whitelist());
         assert!(has(&f, "R21"));
         assert!(f.iter().any(|x| x.what.contains("перекрытие")));
+    }
+
+    #[test]
+    fn quilt_metadata_uses_loader_fields() {
+        let quilt = br#"{"quilt_loader":{"id":"fixture","metadata":{
+            "description":"Fixture mod","contact":{"homepage":"https://docs.arbuz-fixture.test/"}
+        }}}"#;
+        let f = scan(&[
+            ("quilt.mod.json".into(), quilt.to_vec()),
+            ("fixture/Main.class".into(), ClassBuilder::new("fixture/Main")
+                .string("https://docs.arbuz-fixture.test/help").build()),
+        ]);
+        assert!(!has(&f, "R22"), "{f:?}");
+        assert!(!f.iter().any(|hit| hit.code == "r9_domain"), "{f:?}");
+    }
+
+    #[test]
+    fn legacy_forge_mod_metadata_is_recognized() {
+        for metadata in [
+            r#"[{"modid":"fixture","name":"Fixture"}]"#,
+            r#"{"modList":[{"modid":"fixture","name":"Fixture"}]}"#,
+        ] {
+            let f = scan(&[
+                ("mcmod.info".into(), metadata.as_bytes().to_vec()),
+                ("fixture/Main.class".into(), ClassBuilder::new("fixture/Main").build()),
+            ]);
+            assert!(!f.iter().any(|hit| hit.code == "r22_no_meta"), "{f:?}");
+        }
+    }
+
+    #[test]
+    fn multimod_forge_metadata_accepts_any_matching_mod_id() {
+        let forge = b"[[mods]]\nmodId = \"other\"\n[[mods]]\nmodId = \"fixture\"\n";
+        let f = scan(&[
+            meta("fixture"),
+            ("META-INF/mods.toml".into(), forge.to_vec()),
+            ("fixture/Main.class".into(), ClassBuilder::new("fixture/Main").build()),
+        ]);
+        assert!(!f.iter().any(|hit| hit.code == "r22_bare"), "{f:?}");
     }
 
     #[test]

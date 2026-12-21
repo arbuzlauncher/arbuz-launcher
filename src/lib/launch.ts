@@ -1,9 +1,11 @@
 // Запуск и остановка профилей игры.
 import { api } from "./api";
+import { flushAccountWrites, hasPendingAccountWrites } from "./accountWrites";
 import { t } from "./i18n";
-import { askConfirm, flushConfig, flushInstance, useStore } from "../store";
+import { askConfirm, flushInstance, flushLaunchConfig, hasPendingInstanceWrites, hasPendingLaunchConfig, useStore } from "../store";
 
 interface LaunchAttempt {
+  session: number;
   dispatched: boolean;
   ready: boolean;
   cancelled: boolean;
@@ -11,6 +13,20 @@ interface LaunchAttempt {
 }
 
 const attempts = new Map<string, LaunchAttempt>();
+let nextSession = 0;
+
+/** Number sent back with lifecycle events; ignore stale delivery from an old run. */
+export function currentLaunchEvent(id: string, session?: number | null): boolean {
+  return session == null || useStore.getState().launchSessions[id] === session;
+}
+
+function setStopping(id: string, value: boolean) {
+  const st = useStore.getState();
+  const stopping = { ...st.stopping };
+  if (value) stopping[id] = true;
+  else delete stopping[id];
+  st.set({ stopping });
+}
 
 /** Идёт ли процесс игры для профиля (запускается или уже запущен). */
 export function isRunning(
@@ -35,24 +51,27 @@ async function stopProfile(id: string) {
   const attempt = attempts.get(id);
   if (attempt) {
     attempt.cancelled = true;
+    if (!useStore.getState().stopping[id]) setStopping(id, true);
     if (!attempt.dispatched || !attempt.ready || attempt.stopSent) return;
     attempt.stopSent = true;
   }
   try {
     await api.stopInstance(id);
   } catch (e) {
+    if (attempts.get(id) !== attempt) return;
     if (attempt) {
       attempt.stopSent = false;
       attempt.cancelled = false;
+      setStopping(id, false);
     }
     useStore.getState().toastMsg(String(e));
   }
 }
 
 /** Backend has reserved the kill channel, so a queued Stop cannot be lost. */
-export function markLaunchReady(id: string) {
+export function markLaunchReady(id: string, session?: number | null) {
   const attempt = attempts.get(id);
-  if (!attempt || !attempt.dispatched) return;
+  if (!attempt || !attempt.dispatched || (session != null && attempt.session !== session)) return;
   attempt.ready = true;
   if (attempt.cancelled) void stopProfile(id);
 }
@@ -86,20 +105,35 @@ async function launch(
 ): Promise<void> {
   const st = useStore.getState();
   if (isRunning(st, id)) return;
-  const attempt = { dispatched: false, ready: false, cancelled: false, stopSent: false };
+  const attempt = { session: ++nextSession, dispatched: false, ready: false, cancelled: false, stopSent: false };
   attempts.set(id, attempt);
-  st.set({ running: { ...st.running, [id]: 0 } });
+  const completed = st.logs[id];
+  st.set({
+    running: { ...st.running, [id]: 0 },
+    launchSessions: { ...st.launchSessions, [id]: attempt.session },
+    logs: { ...st.logs, [id]: [] },
+    previousLogs: completed?.length ? { ...st.previousLogs, [id]: completed } : st.previousLogs,
+  });
   let reserved = false;
   let error: unknown;
+  const flushInputs = () => Promise.all([flushLaunchConfig(), flushInstance(id), flushAccountWrites()]);
+  const inputsPending = () => hasPendingLaunchConfig() || hasPendingInstanceWrites(id) || hasPendingAccountWrites();
   try {
-    await Promise.all([flushConfig(), flushInstance(id)]);
+    // Include account writes that were already requested when the user clicked.
+    // If they fail, this attempt must not silently use the previous identity.
+    do { await flushInputs(); } while (!attempt.cancelled && inputsPending());
     if (!attempt.cancelled && benchmark) {
       await api.benchmarkStart(id, world);
       reserved = true;
     }
     if (!attempt.cancelled) {
+      // All three inputs can change while reserving a benchmark or waiting
+      // for another queue. Recheck them together in the dispatch turn.
+      do { await flushInputs(); } while (!attempt.cancelled && inputsPending());
+    }
+    if (!attempt.cancelled) {
       attempt.dispatched = true;
-      await api.launchInstance(id, world, server, scannerConfirmed);
+      await api.launchInstance(id, world, server, scannerConfirmed, attempt.session);
     }
   } catch (e) {
     error = e;
@@ -112,9 +146,11 @@ async function launch(
     const s = useStore.getState();
     const running = { ...s.running };
     const live = { ...s.live };
+    const stopping = { ...s.stopping };
     delete running[id];
     delete live[id];
-    s.set({ running, live });
+    delete stopping[id];
+    s.set({ running, live, stopping });
   }
 
   if (error === undefined || attempt.cancelled) return;

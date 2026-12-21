@@ -10,6 +10,7 @@ import {
   type CustomColor,
   type CustomTheme,
 } from '../lib/theme';
+import { useDialogFocus } from '../lib/dialog-focus';
 import { setConfigLive, useStore } from '../store';
 import { useT } from '../lib/i18n';
 import { ColorPicker } from './ColorPicker';
@@ -147,17 +148,8 @@ export function ThemeEditor({ open, onClose }: { open: boolean; onClose: () => v
     [],
   );
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        close();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  const dialog = useRef<HTMLDivElement>(null);
+  useDialogFocus(dialog, open, close);
 
   if (!open) return null;
 
@@ -192,7 +184,7 @@ export function ThemeEditor({ open, onClose }: { open: boolean; onClose: () => v
         if (e.target === e.currentTarget) close();
       }}
     >
-      <div className="te-mod" role="dialog" aria-modal="true" aria-label={t('Своя тема')}>
+      <div className="te-mod" ref={dialog} tabIndex={-1} role="dialog" aria-modal="true" aria-label={t('Своя тема')}>
         <div className="te-ctl">
           <div className="te-head">
             <b>{t('Своя тема')}</b>

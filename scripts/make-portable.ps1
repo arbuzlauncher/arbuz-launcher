@@ -18,7 +18,8 @@ try {
     Copy-Item -Recurse -LiteralPath $runtime -Destination (Join-Path $stage 'python-runtime')
     Set-Content -Encoding ascii -LiteralPath (Join-Path $stage 'README.txt') -Value @(
       'Extract the entire ZIP into its own folder, then open arbuz-launcher.exe.',
-      'Do not move the EXE away from the adjacent DLLs and python-runtime folder.'
+      'Do not move the EXE away from the adjacent DLLs and python-runtime folder.',
+      'Requires Microsoft Edge WebView2 Evergreen Runtime: https://developer.microsoft.com/microsoft-edge/webview2/'
     )
     Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $Destination -Force
 } finally {

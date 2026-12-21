@@ -139,7 +139,7 @@ pub async fn has_file(
 ) -> Res<bool> {
     let (api, key) = endpoint(state).await;
     let mut url = format!("{api}/mods/{project_id}/files?pageSize=1");
-    if !super::any_version(kind) && !mc.is_empty() {
+    if !mc.is_empty() {
         url.push_str(&format!("&gameVersion={}", urlencoding::encode(mc)));
     }
     if let Some(t) = slug_loader_type(kind, loader) {
@@ -192,8 +192,14 @@ pub(crate) fn is_cdn_url(url: &str) -> bool {
     CDN_HOSTS.iter().any(|h| host.eq_ignore_ascii_case(h))
 }
 
-pub async fn search(state: &AppState, a: &SearchArgs) -> Res<SearchResult> {
-    let (api, key) = endpoint(state).await;
+/// CurseForge exposes a single loader facet; the categories in the frontend
+/// belong to Modrinth. Never silently broaden a filtered request.
+fn search_url(api: &str, a: &SearchArgs) -> Res<String> {
+    let loader = search_loader_type(a);
+    if !a.categories.is_empty() || a.loaders.len() > 1 ||
+        (loader.is_none() && a.loaders.iter().any(|l| !l.eq_ignore_ascii_case("vanilla"))) {
+        return err("CurseForge не поддерживает эту комбинацию фильтров");
+    }
     let mut url = format!(
         "{api}/mods/search?gameId=432&classId={}&searchFilter={}&sortField={}&sortOrder=desc&pageSize=20&index={}",
         class_id(&a.kind),
@@ -202,14 +208,20 @@ pub async fn search(state: &AppState, a: &SearchArgs) -> Res<SearchResult> {
         a.offset
     );
     if let Some(v) = &a.mc_version {
-        if !v.is_empty() && !super::any_version(&a.kind) {
+        if !v.is_empty() {
             url.push_str(&format!("&gameVersion={}", urlencoding::encode(v)));
         }
     }
-    if let Some(t) = search_loader_type(a) {
+    if let Some(t) = loader {
         url.push_str(&format!("&modLoaderType={t}"));
     }
 
+    Ok(url)
+}
+
+pub async fn search(state: &AppState, a: &SearchArgs) -> Res<SearchResult> {
+    let (api, key) = endpoint(state).await;
+    let url = search_url(&api, a)?;
     let v: Value = get(state, &url, &key)
         .send()
         .await?
@@ -254,18 +266,64 @@ pub async fn search(state: &AppState, a: &SearchArgs) -> Res<SearchResult> {
     Ok(SearchResult { hits, total })
 }
 
+#[cfg(test)]
+mod search_filter_tests {
+    use super::*;
+    #[test]
+    fn curseforge_never_broadens_supported_filters_or_returns_unfiltered_totals() {
+        let mut a = SearchArgs { source:"curseforge".into(), kind:"mod".into(), query:"foo".into(),
+            mc_version:Some("1.21".into()), sort:"updated".into(), loaders:vec!["Fabric".into()],
+            categories:vec![], offset:40, instance_id:None };
+        let url = search_url("https://fixture.invalid", &a).unwrap();
+        for part in ["&modLoaderType=4", "&gameVersion=1.21", "&index=40"] { assert!(url.contains(part)); }
+        a.loaders.push("Forge".into()); assert!(search_url("", &a).is_err());
+        a.loaders = vec!["unknown".into()]; assert!(search_url("", &a).is_err());
+        a.loaders = vec!["vanilla".into()]; assert!(!search_url("", &a).unwrap().contains("&modLoaderType"));
+        a.loaders.clear(); a.categories.push("one".into()); assert!(search_url("", &a).is_err());
+    }
+}
+
 /// Resolves only metadata, without touching the profile.
+pub(super) async fn dependency_identity(state: &AppState, dep: &Dependency) -> Res<(String,String)> {
+    let Some(id) = dep.project.parse::<u64>().ok().filter(|id| *id != 0) else {
+        return err("Некорректный ID зависимости CurseForge");
+    };
+    let (api,key)=endpoint(state).await;
+    let v:Value=get(state,&format!("{api}/mods/{id}"),&key).send().await?.error_for_status()?.json().await?;
+    dependency_project(id, &v["data"])
+}
+
+fn dependency_project(id: u64, item: &Value) -> Res<(String, String)> {
+    if item["id"].as_u64() != Some(id) {
+        return err("CurseForge вернул другой проект зависимости");
+    }
+    let kind = match item["classId"].as_u64() {
+        Some(6) => "mod", Some(12) => "rp", Some(6552) => "sh", Some(6945) => "dp",
+        _ => return err(format!("Неподдерживаемый тип зависимости CurseForge: {id}")),
+    };
+    Ok((id.to_string(), kind.to_owned()))
+}
+
 pub(super) async fn resolve_install(
     state: &AppState,
     inst: &Instance,
     project: &str,
     kind: &str,
     version: Option<&str>,
+    existing: bool, // metadata only for an exact release that is already on disk
 ) -> Res<ProviderFile> {
+    let (api, key) = endpoint(state).await;
+    candidate_at(state, inst, project, kind, version, existing, &api, &key).await?
+        .ok_or_else(|| crate::error::AppError::Msg(format!("У проекта CurseForge {project} нет файла для этого профиля")))
+}
+
+// An empty, well-formed file list is normal during update discovery.
+// Malformed responses, API errors and invalid pinned versions are not.
+pub(super) async fn candidate_at(state: &AppState, inst: &Instance, project: &str,
+    kind: &str, version: Option<&str>, existing: bool, api: &str, key: &Option<String>) -> Res<Option<ProviderFile>> {
     let Some(project_id) = project.parse::<i64>().ok().filter(|id| *id > 0) else {
         return err("Некорректный ID проекта CurseForge");
     };
-    let (api, key) = endpoint(state).await;
     let url = if let Some(version) = version {
         let Some(id) = version.parse::<i64>().ok().filter(|id| *id > 0) else {
             return err("Некорректный ID файла CurseForge");
@@ -273,7 +331,7 @@ pub(super) async fn resolve_install(
         format!("{api}/mods/{project_id}/files/{id}")
     } else {
         let mut url = format!("{api}/mods/{project_id}/files?pageSize=50");
-        if !inst.mc_version.is_empty() && !super::any_version(kind) {
+        if !inst.mc_version.is_empty() {
             url.push_str(&format!("&gameVersion={}", urlencoding::encode(&inst.mc_version)));
         }
         if let Some(t) = install_loader_type(kind, inst.loader) {
@@ -281,16 +339,16 @@ pub(super) async fn resolve_install(
         }
         url
     };
-    let response: Value = get(state, &url, &key).send().await?.error_for_status()?.json().await?;
+    let response: Value = get(state, &url, key).send().await?.error_for_status()?.json().await?;
     let data = response.get("data").unwrap_or(&Value::Null);
     let loadable = |f: &Value| {
         let games = str_arr(f, "gameVersions");
-        (super::any_version(kind) || inst.mc_version.is_empty() || games.contains(&inst.mc_version))
+        (inst.mc_version.is_empty() || games.contains(&inst.mc_version))
             && (!matches!(kind, "mod" | "pk")
                 || loader_name(inst.loader).is_none_or(|name| games.iter().any(|g| g.eq_ignore_ascii_case(name))))
     };
     let file = if let Some(version) = version {
-        if !loadable(data)
+        if (!existing && !loadable(data))
             || data.get("id").and_then(Value::as_i64) != version.parse::<i64>().ok()
             || data.get("modId").and_then(Value::as_i64).is_some_and(|id| id != project_id)
         {
@@ -298,9 +356,14 @@ pub(super) async fn resolve_install(
         }
         data
     } else {
-        let Some(file) = data.as_array().and_then(|a| a.iter().find(|f| loadable(f))) else {
-            return err(format!("У проекта CurseForge {project_id} нет файла для этого профиля"));
-        };
+        let files = data.as_array().ok_or_else(|| crate::error::AppError::Msg("Неполный список файлов CurseForge".into()))?;
+        for file in files {
+            if !file.is_object() || !file["gameVersions"].is_array() || file["id"].as_i64().is_none()
+                || file["modId"].as_i64().is_some_and(|id| id != project_id) {
+                return err("Некорректная запись в списке файлов CurseForge");
+            }
+        }
+        let Some(file) = files.iter().find(|f| loadable(f)) else { return Ok(None); };
         file
     };
 
@@ -324,7 +387,7 @@ pub(super) async fn resolve_install(
         sha1,
         size: file.get("fileLength").and_then(Value::as_u64).unwrap_or(0),
     };
-    Ok(ProviderFile { project: project_id.to_string(), file: new, deps: read_dependencies(file)? })
+    Ok(Some(ProviderFile { project: project_id.to_string(), file: new, deps: read_dependencies(file)? }))
 }
 
 fn read_dependencies(file: &Value) -> Res<Vec<Dependency>> {
@@ -344,7 +407,7 @@ fn read_dependencies(file: &Value) -> Res<Vec<Dependency>> {
             };
             let version = dep.get("fileId").and_then(Value::as_i64).filter(|id| *id > 0)
                 .map(|id| id.to_string());
-            out.push(Dependency { project: project.to_string(), version, required });
+            out.push(Dependency { project: project.to_string(), version, required, kind: String::new() });
         }
     }
     Ok(out)
@@ -438,4 +501,14 @@ pub async fn project(state: &AppState, id: &str) -> Res<ProjectDetails> {
             .map(str::to_string),
         links,
     })
+}
+#[cfg(test)]
+mod dependency_class_tests {
+    use super::*;
+    #[test]
+    fn only_known_project_class_and_own_id_can_choose_destination() {
+        assert_eq!(dependency_project(42,&serde_json::json!({"id":42,"classId":12})).unwrap().1,"rp");
+        assert!(dependency_project(42,&serde_json::json!({"id":19,"classId":6})).is_err());
+        assert!(dependency_project(42,&serde_json::json!({"id":42,"classId":9837})).is_err());
+    }
 }

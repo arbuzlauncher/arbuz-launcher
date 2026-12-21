@@ -49,12 +49,24 @@ export interface PackRef {
   versionName: string;
 }
 
+export interface PackUpdateBase {
+  profileId: string;
+  source: string;
+  projectId: string;
+  currentVersionId: string;
+  mcVersion: string;
+  loader: Instance['loader'];
+  loaderVersion: string | null;
+  gameDir: string | null;
+}
+
 /** Доступное обновление сборки. */
 export interface PackUpdate {
   versionId: string;
   versionName: string;
   changelog: string;
   date: string;
+  basis: PackUpdateBase;
 }
 
 export type InstancePatch = Partial<Pick<Instance,
@@ -71,6 +83,8 @@ export interface Account {
   name: string;
   note: string;
   pluginProvider?: string;
+  pluginOwner?: string;
+  gameUuid?: string;
 }
 
 /** Игрок в P2P-комнате. `slot` 0 — хозяин комнаты. */
@@ -98,7 +112,7 @@ export interface LauncherUpdate {
   download: string;
   notes: string;
   autoInstall: boolean;
-  manualInstallReason?: 'elevated' | 'portable' | 'verified';
+  manualInstallReason?: 'elevated' | 'portable' | 'verified' | 'readOnly' | 'imagePath' | 'noAsset';
 }
 
 export interface AnimConfig {
@@ -119,6 +133,13 @@ export interface AnimConfig {
   launch: boolean;
 }
 
+export interface HomeAppearance {
+  /** A bundled artwork ID, never a path or URL. */
+  cover?: string;
+  /** A six-digit RGB color. */
+  accent?: string;
+}
+
 export interface Config {
   accent: string;
   dark: boolean;
@@ -129,10 +150,12 @@ export interface Config {
   experimentalThemes: boolean;
   /** Свои обои главной: имя файла в папке wallpapers. */
   homeWallpaper: string | null;
+  homeProfiles: Record<string, HomeAppearance>;
   /** Визард первого запуска пройден. */
   onboarded: boolean;
   activeAccount: string | null;
   defaultJava: number;
+  defaultJavaPath?: string | null;
   closeOnLaunch: boolean;
   showConsole: boolean;
   /** Проверять обновления лаунчера на GitHub при запуске. */
@@ -234,6 +257,8 @@ export interface ContentItem {
 }
 
 export interface World {
+  recoveryRequired?: boolean;
+  metadataUnreadable?: boolean;
   dir: string;
   name: string;
   mode: string;
@@ -357,6 +382,7 @@ export interface LogAnalysis {
   file: string | null;
   findings: LogFinding[];
   journal: RunRecord[];
+  journalWarnings?: string[];
 }
 
 /** Ответ ИИ-разбора падения (free-модель OpenCode Zen). */
@@ -403,6 +429,7 @@ export interface PackPlan {
 
 /** Доступ к игре по сети: проброшенный порт и внешний адрес. */
 export interface LanShare {
+  profileId: string;
   port: number;
   /** Внешний адрес; пусто, если роутер его не сообщил. */
   host: string;
@@ -412,6 +439,7 @@ export interface LanShare {
 
 /** P2P-канал: код для друга и адрес для Minecraft у подключающегося. */
 export interface P2pShare {
+  profileId?: string | null;
   /** Код, который передаём другу. */
   code: string;
   /** Адрес для Minecraft: `127.0.0.1:25565`. */
@@ -425,6 +453,7 @@ export interface P2pShare {
 
 /** Профиль Modrinth App, доступный для импорта. */
 export interface ModrinthProfile {
+  needsRuntime: boolean;
   name: string;
   path: string;
   mcVersion: string;
@@ -469,7 +498,13 @@ export interface ConfigEntry {
 }
 
 /** Открытый конфиг для редактора. */
+export interface ConfigBinding {
+  gameDir: string | null;
+  gameDirBinding: string | null;
+}
+
 export interface ConfigDoc {
+  binding: ConfigBinding;
   path: string;
   content: string;
   size: number;
@@ -509,7 +544,7 @@ export interface ConflictAction {
 /** Найденный конфликт модов. */
 export interface ModConflict {
   id: string;
-  /** duplicate | loader | missing_dep | disabled_dep | known */
+  /** duplicate | loader | missing_dep | disabled_dep | dependency_version | breaks | conflicts | known | metadata */
   kind: string;
   severity: 'error' | 'warn' | 'info' | string;
   title: string;
@@ -538,6 +573,11 @@ export interface SavedModList {
   mods: SavedMod[];
 }
 
+export interface SavedModListsReport {
+  lists: SavedModList[];
+  errors: string[];
+}
+
 /** Результат сборки серверного пака. */
 export interface ServerPackResult {
   path: string;
@@ -555,10 +595,20 @@ export interface PackExport {
 }
 
 /** Доступное обновление установленного контента. */
+export interface UpdateChoice {
+  file: string;
+  source: string;
+  projectId: string;
+  currentVersionId: string;
+  currentSha1: string;
+  versionId: string;
+}
+
 export interface UpdateInfo {
   file: string;
   name: string;
   newVersion: string;
+  choice: UpdateChoice;
 }
 
 /** План исправления зависимостей от ИИ/плагинов. */
@@ -613,6 +663,8 @@ export interface PingInfo {
 
 /** Прогон бенчмарка сборки. */
 export interface BenchRun {
+  preparationMs?: number;
+  measurementVersion?: number;
   date: number;
   mcVersion: string;
   loader: string;
@@ -671,6 +723,7 @@ export interface ModReport {
   offlineLookup: boolean;
   incomplete: boolean;
   unverified: boolean;
+  originReviewOnly?: boolean;
   /** Файл в ручных исключениях профиля. */
   allowed: boolean;
 }
@@ -698,6 +751,9 @@ export interface PackVersion {
   name: string;
   mcVersion: string;
   loader: string;
+  mcVersions?: string[];
+  loaders?: string[];
+  channel?: string;
   /** ISO-8601. */
   date: string;
 }
@@ -753,6 +809,7 @@ export interface PluginSidebarItem {
 
 /** Строка лога плагина. */
 export interface PluginLogEntry {
+  seq?: number;
   plugin: string;
   level: string;
   message: string;
@@ -878,7 +935,7 @@ export const api = {
   getConfig: () => invoke<Config>('get_config'),
   exitFlushReady: () => invoke<void>('launcher_exit_flush_ready'),
   exitFlushResult: (ticket: number, saved: boolean) => invoke<void>('launcher_exit_flush_result', { ticket, saved }),
-  setConfig: (cfg: Config) => invoke<void>('set_config', { cfg }),
+  setConfig: (cfg: Config, fields?: (keyof Config)[]) => invoke<void>('set_config', { cfg, fields }),
   exportSettings: (path: string) => invoke<void>('export_settings', { path }),
   importSettings: (path: string) => invoke<Config>('import_settings', { path }),
 
@@ -886,7 +943,7 @@ export const api = {
   createInstance: (name: string, mcVersion: string | null, loader: Loader) =>
     invoke<Instance>('create_instance', { name, mcVersion, loader }),
   updateInstance: (id: string, patch: InstancePatch) => invoke<void>('update_instance', { id, patch }),
-  deleteInstance: (id: string) => invoke<void>('delete_instance', { id }),
+  deleteInstance: (id: string) => invoke<string | null>('delete_instance', { id }),
 
   setInstanceIcon: (id: string, sourcePath: string) =>
     invoke<Instance>('set_instance_icon', { id, sourcePath }),
@@ -894,8 +951,8 @@ export const api = {
     invoke<Instance>('set_instance_icon_url', { id, url }),
   clearInstanceIcon: (id: string) => invoke<Instance>('clear_instance_icon', { id }),
   /** Своя папка игры: null — вернуть папку профиля. */
-  setGameDir: (id: string, path: string | null) =>
-    invoke<Instance>('set_instance_game_dir', { id, path }),
+  setGameDir: (id: string, path: string | null, freshLocal = false) =>
+    invoke<Instance>('set_instance_game_dir', { id, path, freshLocal }),
 
   openInstanceFolder: (id: string) => invoke<void>('open_instance_folder', { id }),
 
@@ -918,21 +975,21 @@ export const api = {
   offlineAdd: (name: string) => invoke<Account>('offline_add', { name }),
   elybyLogin: (login: string, password: string) =>
     invoke<Account>('ely_login', { login, password }),
-  littleLogin: (login: string, password: string) =>
-    invoke<Account>('little_login', { login, password }),
+  littleLogin: (login: string, password: string, selected: string | null = null) =>
+    invoke<Account | { profiles: { id: string; name: string }[] }>('little_login', { login, password, selected }),
   msBegin: (attempt: string) => invoke<DeviceCode>('ms_begin', { attempt }),
   msPoll: (attempt: string) => invoke<Account>('ms_poll', { attempt }),
   msCancel: (attempt: string) => invoke<void>('ms_cancel', { attempt }),
   setActiveAccount: (id: string) => invoke<void>('set_active_account', { id }),
-  removeAccount: (id: string) => invoke<void>('remove_account', { id }),
-  launchInstance: (id: string, world: string | null, server: string | null = null, scanOverride?: boolean) =>
-    invoke<void>('launch_instance', { id, world, server, scanOverride: scanOverride ?? false }),
+  removeAccount: (id: string) => invoke<string | null>('remove_account', { id }),
+  launchInstance: (id: string, world: string | null, server: string | null = null, scanOverride?: boolean, session?: number) =>
+    invoke<void>('launch_instance', { id, world, server, scanOverride: scanOverride ?? false, session }),
   stopInstance: (id: string) => invoke<void>('stop_instance', { id }),
 
   listContent: (id: string) => invoke<ContentItem[]>('list_content', { id }),
   toggleContent: (id: string, file: string, enabled: boolean) =>
     invoke<void>('toggle_content', { id, file, enabled }),
-  removeContent: (id: string, file: string) => invoke<void>('remove_content', { id, file }),
+  removeContent: (id: string, file: string, enabled?: boolean) => invoke<void>('remove_content', { id, file, enabled }),
   toggleIsolation: (id: string, file: string, isolated: boolean) =>
     invoke<void>('toggle_isolation', { id, file, isolated }),
   listWorlds: (id: string) => invoke<World[]>('list_worlds', { id }),
@@ -945,12 +1002,16 @@ export const api = {
     invoke<ProjectDetails>('catalog_project', { source, id }),
   installCatalogItem: (instanceId: string, source: string, projectId: string, kind: string, world: string | null) =>
     invoke<void>('install_catalog_item', { instanceId, source, projectId, kind, world }),
-  checkUpdates: (id: string) => invoke<UpdateInfo[]>('check_updates', { id }),
+  checkUpdates: async (id: string) => {
+    const report = await invoke<UpdateInfo[] | { updates: UpdateInfo[]; errors: string[] }>('check_updates', { id, detailed: true });
+    return Array.isArray(report) ? { updates: report, errors: [] } : report;
+  },
   aiDependencyPlan: (id: string) => invoke<DependencyPlan>('ai_dependency_plan', { id }),
-  applyUpdates: (id: string, files: string[]) => invoke<number>('apply_updates', { id, files }),
+  applyUpdates: (id: string, selected: UpdateInfo[]) =>
+    invoke<number>('apply_updates', { id, files: selected.map(u => u.file), selected: selected.map(u => u.choice) }),
   packUpdate: (id: string) => invoke<PackUpdate | null>('pack_update', { id }),
-  applyPackUpdate: (id: string, versionId: string) =>
-    invoke<Instance>('apply_pack_update', { id, versionId }),
+  applyPackUpdate: (id: string, update: PackUpdate) =>
+    invoke<Instance>('apply_pack_update', { id, versionId: update.versionId, basis: update.basis }),
 
   installModpack: (source: string, projectId: string, versionId: string | null) =>
     invoke<Instance>('install_modpack', { source, projectId, versionId }),
@@ -959,11 +1020,11 @@ export const api = {
   importPack: (path: string) => invoke<Instance>('import_pack', { path }),
   importPrismInstance: (path: string) => invoke<Instance>('import_prism_instance', { path }),
   listModrinthProfiles: () => invoke<ModrinthProfile[]>('list_modrinth_profiles'),
-  importModrinthProfile: (path: string) => invoke<Instance>('import_modrinth_profile', { path }),
+  importModrinthProfile: (path: string, runtime?: { mcVersion: string; loader: string; loaderVersion?: string }) => invoke<Instance>('import_modrinth_profile', { path, ...runtime }),
 
   diagnoseCrash: (id: string) => invoke<CrashDiagnosis>('diagnose_crash', { id }),
-  aiDiagnoseCrash: (id: string, lang: string, console: string) =>
-    invoke<AiDiagnosis>('ai_diagnose_crash', { id, lang, console }),
+  aiDiagnoseCrash: (id: string, lang: string, console: string, provider: string, baseUrl: string) =>
+    invoke<AiDiagnosis>('ai_diagnose_crash', { id, lang, console, provider, baseUrl }),
   aiPackPlan: (
     prompt: string,
     lang: string,
@@ -980,11 +1041,12 @@ export const api = {
   analyzeLogs: (id: string) => invoke<LogAnalysis>('analyze_logs', { id }),
   logJournal: (id: string) => invoke<RunRecord[]>('log_journal', { id }),
   logSupportReport: (id: string) => invoke<string>('log_support_report', { id }),
-  logSaveReport: (id: string, dest: string) => invoke<void>('log_save_report', { id, dest }),
+  logSupportSnapshot: (id: string) => invoke<{ token: string; text: string }>('log_support_snapshot', { id }),
+  logSaveReport: (id: string, dest: string, snapshot?: string) => invoke<void>('log_save_report', { id, dest, snapshot }),
   logRules: () => invoke<unknown[]>('log_rules'),
   logUpdateRules: (url: string) => invoke<number>('log_update_rules', { url }),
   logApplyFix: (id: string, kind: string, value?: string | null) =>
-    invoke<void>('log_apply_fix', { id, kind, value: value ?? null }),
+    invoke<Instance | null>('log_apply_fix', { id, kind, value: value ?? null }),
 
   packInfo: (id: string) => invoke<PackInfo>('pack_info', { id }),
   savePackInfo: (id: string, manifest: PackManifest) =>
@@ -992,10 +1054,10 @@ export const api = {
   packConfigs: (id: string) => invoke<ConfigEntry[]>('pack_configs', { id }),
   readPackConfig: (id: string, path: string) =>
     invoke<ConfigDoc>('read_pack_config', { id, path }),
-  savePackConfig: (id: string, path: string, content: string) =>
-    invoke<ConfigDoc>('save_pack_config', { id, path, content }),
-  restorePackConfig: (id: string, path: string) =>
-    invoke<ConfigDoc>('restore_pack_config', { id, path }),
+  savePackConfig: (id: string, path: string, content: string, expectedContent: string, expectedBinding: ConfigBinding) =>
+    invoke<ConfigDoc>('save_pack_config', { id, path, content, expectedContent, expectedBinding }),
+  restorePackConfig: (id: string, path: string, expectedContent: string, expectedBinding: ConfigBinding) =>
+    invoke<ConfigDoc>('restore_pack_config', { id, path, expectedContent, expectedBinding }),
   packConfigHistory: (id: string, path: string) =>
     invoke<ConfigVersion[]>('pack_config_history', { id, path }),
   packConfigVersion: (id: string, path: string, stamp: number) =>
@@ -1006,7 +1068,7 @@ export const api = {
     invoke<ConfigCheck>('validate_pack_config', { path, content }),
   validatePack: (id: string) => invoke<PackIssue[]>('validate_pack', { id }),
   analyzeConflicts: (id: string) => invoke<ModConflict[]>('analyze_conflicts', { id }),
-  modlistsList: () => invoke<SavedModList[]>('modlists_list'),
+  modlistsList: () => invoke<SavedModListsReport>('modlists_list'),
   modlistSave: (id: string, name: string) =>
     invoke<SavedModList>('modlist_save', { id, name }),
   modlistDelete: (id: string) => invoke<void>('modlist_delete', { id }),
@@ -1020,8 +1082,8 @@ export const api = {
     dest: string;
     ramMb: number;
   }) => invoke<ServerPackResult>('build_server_pack', args),
-  exportPack: (id: string, dest: string, format: string) =>
-    invoke<PackExport>('export_pack', { id, dest, format }),
+  exportPack: (id: string, dest: string, format: string, manifest: PackManifest) =>
+    invoke<PackExport>('export_pack', { id, dest, format, manifest }),
   openPackConfigs: (id: string) => invoke<void>('open_pack_configs', { id }),
 
   accountSkin: (id: string) => invoke<Skin | null>('account_skin', { id }),
@@ -1032,12 +1094,12 @@ export const api = {
   clearHomeWallpaper: () => invoke<void>('clear_home_wallpaper'),
 
   lanPort: (id: string) => invoke<number | null>('lan_port', { id }),
-  netShare: (port: number) => invoke<LanShare>('net_share', { port }),
-  netUnshare: () => invoke<void>('net_unshare'),
+  netShare: (id:string, port: number) => invoke<LanShare>('net_share', { id, port }),
+  netUnshare: (id: string) => invoke<void>('net_unshare', { id }),
   netActive: () => invoke<LanShare | null>('net_active'),
-  p2pHost: (port: number, name: string) => invoke<P2pShare>('p2p_host', { port, name }),
+  p2pHost: (id:string, port: number, name: string) => invoke<P2pShare>('p2p_host', { id, port, name }),
   /** Комната заранее: код можно отдать друзьям до запуска игры. */
-  p2pRoom: (name: string) => invoke<P2pShare>('p2p_room', { name }),
+  p2pRoom: (id:string, name: string) => invoke<P2pShare>('p2p_room', { id, name }),
   p2pJoin: (code: string, name: string) => invoke<P2pShare>('p2p_join', { code, name }),
   /** Кто в комнате и кто владелец. */
   p2pRoomState: () => invoke<Room | null>('p2p_room_state'),
@@ -1062,7 +1124,7 @@ export const api = {
     invoke<void>('scanner_quarantine_delete', { id, name }),
   aiScanNote: (id: string, file: string, lang: string) =>
     invoke<AiNote>('ai_scan_note', { id, file, lang }),
-  syncMasterOptions: () => invoke<Record<string, string>>('sync_master_options'),
+  syncMasterOptions: (master: string) => invoke<Record<string, string>>('sync_master_options', {master}),
   findClassOwner: (id: string, cls: string) =>
     invoke<ClassOwner | null>('find_class_owner', { id, class: cls }),
 
@@ -1094,7 +1156,7 @@ export const api = {
   pluginPanels: () => invoke<PluginPanel[]>('plugin_panels'),
   pluginSidebar: () => invoke<PluginSidebarItem[]>('plugin_sidebar'),
   pluginLogs: () => invoke<PluginLogEntry[]>('plugin_logs'),
-  pluginLogsClear: () => invoke<void>('plugin_logs_clear'),
+  pluginLogsClear: () => invoke<number>('plugin_logs_clear'),
   pluginUiSlot: (slot: string, props?: unknown) =>
     invoke<PluginSlotResult>('plugin_ui_slot', { slot, props: props ?? null }),
   pluginUiElement: (id: string, props?: unknown) =>
@@ -1120,8 +1182,8 @@ export const api = {
   pluginCatalogSearch: (source: string, args: unknown) =>
     invoke<Record<string, unknown>[]>('plugin_catalog_search', { source, args }),
   pluginAuthProviders: () => invoke<Record<string, unknown>[]>('plugin_auth_providers'),
-  pluginAuthLogin: (provider: string, credentials: Record<string, string>) =>
-    invoke<Account>('plugin_auth_login', { provider, credentials }),
+  pluginAuthLogin: (provider: string, credentials: Record<string, string>, expectedOwner: string) =>
+    invoke<Account>('plugin_auth_login', { provider, credentials, expectedOwner }),
   pluginVisual: (instanceId: string) =>
     invoke<McVisual>('plugin_visual', { instanceId }),
 
@@ -1129,11 +1191,15 @@ export const api = {
   themesList: () => invoke<ThemePack[]>('themes_list'),
   themeLoad: (id: string) => invoke<ThemeLoad>('theme_load', { id }),
   themeInstall: (path: string) => invoke<string>('theme_install', { path }),
-  themeRemove: (id: string) => invoke<void>('theme_remove', { id }),
+  themeRemove: (id: string) => invoke<string>('theme_remove', { id }),
   themeOpenFolder: () => invoke<void>('theme_open_folder'),
   themeExport: (id: string) => invoke<{ theme: ThemePack; css: string }>('theme_export', { id }),
 
   // Самообновление
-  launcherUpdateDownload: (expectedVersion: string) => invoke<string>('launcher_update_download', { expectedVersion }),
+  launcherUpdateDownload: (expectedVersion: string, expectedDownload: string) =>
+    invoke<string | null>('launcher_update_download', { expectedVersion, expectedDownload }),
+  launcherUpdateUiReady: () => invoke<void>('launcher_update_ui_ready'),
+  launcherUpdateError: () => invoke<string | null>('launcher_update_error'),
+  launcherUpdateDismissError: () => invoke<void>('launcher_update_dismiss_error'),
   launcherUpdateInstall: (path: string) => invoke<void>('launcher_update_install', { path }),
 };

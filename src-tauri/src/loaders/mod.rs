@@ -10,9 +10,12 @@
 pub mod fabric;
 pub mod forge;
 pub mod neoforge;
+mod installed_files;
+mod publish;
 pub mod quilt;
 
 use crate::error::*;
+use crate::java::RuntimePlan;
 use crate::models::{Instance, Loader};
 use crate::state::AppState;
 use std::path::{Path, PathBuf};
@@ -37,13 +40,43 @@ pub struct Installed {
 /// Список версий загрузчика для пары (mc, loader), от новых к старым.
 /// Для Vanilla — пустой список.
 pub async fn versions(http: &reqwest::Client, loader: Loader, mc: &str) -> Res<Vec<LoaderVersion>> {
-    match loader {
+    type Cache =
+        std::collections::BTreeMap<(String, String), (std::time::Instant, Vec<LoaderVersion>)>;
+    static LISTS: once_cell::sync::Lazy<tokio::sync::Mutex<Cache>> =
+        once_cell::sync::Lazy::new(|| tokio::sync::Mutex::new(Cache::new()));
+    let key = (loader.label().to_owned(), mc.to_owned());
+    if let Some((at, list)) = LISTS.lock().await.get(&key) {
+        if at.elapsed() < std::time::Duration::from_secs(3600) {
+            return Ok(list.clone());
+        }
+    }
+    let list = match loader {
         Loader::Vanilla => Ok(Vec::new()),
         Loader::Fabric => fabric::versions(http, mc).await,
         Loader::Quilt => quilt::versions(http, mc).await,
         Loader::Forge => forge::versions(http, mc).await,
         Loader::Neoforge => neoforge::versions(http, mc).await,
+    }?;
+    let mut saved = LISTS.lock().await;
+    if saved.len() >= 64 && !saved.contains_key(&key) {
+        if let Some(k) = saved
+            .iter()
+            .min_by_key(|(_, (at, _))| *at)
+            .map(|(k, _)| k.clone())
+        {
+            saved.remove(&k);
+        }
     }
+    saved.insert(key, (std::time::Instant::now(), list.clone()));
+    Ok(list)
+}
+
+pub(crate) fn pin_matches(loader: Loader, mc: &str, pin: &str, choices: &[LoaderVersion]) -> bool {
+    choices.iter().any(|v| {
+        v.version == pin
+            || ((loader == Loader::Forge || (loader == Loader::Neoforge && mc == "1.20.1"))
+                && v.version.strip_prefix(&format!("{mc}-")) == Some(pin))
+    })
 }
 
 async fn cancellable<T>(
@@ -73,7 +106,7 @@ pub async fn install(
     state: &AppState,
     id: &str,
     inst: &Instance,
-    java_major: u8,
+    runtime: RuntimePlan<'_>,
     lo: f32,
     hi: f32,
     kill: &mut oneshot::Receiver<()>,
@@ -90,10 +123,12 @@ pub async fn install(
             let list = step!(kill, versions(&state.http, inst.loader, mc));
             list.iter()
                 .find(|v| v.stable)
-                .or_else(|| list.first())
+                .or_else(|| if matches!(inst.loader, Loader::Neoforge) { None } else { list.first() })
                 .map(|v| v.version.clone())
                 .ok_or_else(|| {
-                    AppError::Msg(format!("Для Minecraft {mc} нет {}", inst.loader.label()))
+                    if !list.is_empty() {
+                        AppError::Msg(format!("Для Minecraft {mc} есть только предварительные версии {}; выберите одну в настройках профиля", inst.loader.label()))
+                    } else { AppError::Msg(format!("Для Minecraft {mc} нет {}", inst.loader.label())) }
                 })?
         }
     };
@@ -116,6 +151,7 @@ pub async fn install(
                 &crate::paths::libraries_dir(),
                 &known,
                 mc,
+                runtime.arch,
             ) {
                 Some(known)
             } else if matches!(inst.loader, Loader::Fabric) {
@@ -125,10 +161,10 @@ pub async fn install(
             }
         }
         Loader::Forge => {
-            forge::install(app, state, id, inst, &chosen, java_major, lo, hi, kill).await?
+            forge::install(app, state, id, inst, &chosen, runtime, lo, hi, kill).await?
         }
         Loader::Neoforge => {
-            neoforge::install(app, state, id, inst, &chosen, java_major, lo, hi, kill).await?
+            neoforge::install(app, state, id, inst, &chosen, runtime, lo, hi, kill).await?
         }
         Loader::Vanilla => return err("У ванильного профиля нет загрузчика"),
     };
@@ -161,7 +197,7 @@ async fn ensure_client_jar(http: &reqwest::Client, mc: &str) -> Res<()> {
         http,
         &crate::http::Dl {
             url: c.url.clone(),
-            path: crate::paths::version_jar(mc),
+            path: crate::mojang::versions::location(http, mc).await?.jar(),
             sha1: c.sha1.clone(),
             sha256: None,
             size: c.size,
@@ -170,13 +206,13 @@ async fn ensure_client_jar(http: &reqwest::Client, mc: &str) -> Res<()> {
     .await
 }
 
-/// Java для установки загрузчика. Основной конвейер уже проверил явный путь.
+/// Java для установщика выбирается, только если нужного профиля ещё нет.
 async fn installer_java(
     app: &AppHandle,
     state: &AppState,
     id: &str,
     inst: &Instance,
-    java_major: u8,
+    runtime: RuntimePlan<'_>,
     lo: f32,
     hi: f32,
 ) -> Res<PathBuf> {
@@ -186,9 +222,11 @@ async fn installer_java(
         .map(str::trim)
         .filter(|p| !p.is_empty())
     {
-        return Ok(PathBuf::from(p));
+        let path = PathBuf::from(p);
+        crate::java::verify_installer_java(&path, runtime.minimum).await?;
+        return Ok(path);
     }
-    crate::java::ensure_java(app, &state.http, id, java_major, lo, hi).await
+    crate::java::for_profile_arch(app, state, id, runtime.major, lo, hi, runtime.arch).await
 }
 
 /// Old Forge uses several names. Check both separators to avoid matching a
@@ -214,7 +252,7 @@ fn matches_tag(dir: &str, tag: &str, word: &str) -> bool {
     })
 }
 
-fn valid_cached_profile(versions: &Path, libraries: &Path, id: &str, mc: &str) -> bool {
+fn valid_cached_profile(versions: &Path, libraries: &Path, id: &str, mc: &str, game_arch: &str) -> bool {
     use crate::mojang::{rules, versions as mojang};
     if id == mc || !mojang::valid_metadata_id(id) {
         return false;
@@ -235,7 +273,7 @@ fn valid_cached_profile(versions: &Path, libraries: &Path, id: &str, mc: &str) -
     profile
         .libraries
         .iter()
-        .filter(|lib| rules::allowed(&lib.rules, &Default::default()))
+        .filter(|lib| rules::allowed_for(&lib.rules, &Default::default(), game_arch) && rules::native_classifier_for(&lib.name, game_arch))
         .all(|lib| {
             let Some(art) = lib.downloads.as_ref().and_then(|d| d.artifact.as_ref()) else {
                 return true;
@@ -281,12 +319,20 @@ fn valid_cached_profile(versions: &Path, libraries: &Path, id: &str, mc: &str) -
         })
 }
 
+// The LaunchWrapper-era Forge installations (through 1.12.x) publish the
+// runtime in the version/profile classpath; they have no modern client receipt.
+fn needs_processor_receipt(is_neo: bool, mc: &str) -> bool {
+    is_neo || !matches!(mc.strip_prefix("1.").and_then(|v|v.split('.').next()).and_then(|v|v.parse::<u32>().ok()), Some(0..=12))
+}
+
 fn find_exact(
     versions: &Path,
     libraries: &Path,
     mc: &str,
     tag: &str,
     word: &str,
+    processor_installer: Option<&Path>,
+    game_arch: &str,
 ) -> Res<Option<String>> {
     let entries = match std::fs::read_dir(versions) {
         Ok(entries) => entries,
@@ -297,9 +343,11 @@ fn find_exact(
     for entry in entries {
         let entry = entry?;
         let id = entry.file_name().to_string_lossy().to_string();
-        if matches_tag(&id, tag, word) && valid_cached_profile(versions, libraries, &id, mc) {
-            ids.push(id);
+        if !matches_tag(&id, tag, word) || !valid_cached_profile(versions, libraries, &id, mc, game_arch) { continue; }
+        if let Some(installer) = processor_installer {
+            if !installed_files::cache_ok(&versions.join(&id), libraries, installer) { continue; }
         }
+        ids.push(id);
     }
     match ids.len() {
         0 => Ok(None),
@@ -310,51 +358,19 @@ fn find_exact(
     }
 }
 
-fn publish_install(work: &Path, profile: &str) -> Res<()> {
-    let artifacts = work.join("libraries");
-    if artifacts.is_dir() {
-        for entry in walkdir::WalkDir::new(&artifacts).min_depth(1) {
-            let entry = entry.map_err(|e| AppError::Msg(e.to_string()))?;
-            if entry.file_type().is_dir() {
-                continue;
-            }
-            if !entry.file_type().is_file() {
-                return err("Некорректный файл установленной библиотеки");
-            }
-            let rel = entry
-                .path()
-                .strip_prefix(&artifacts)
-                .map_err(|e| AppError::Msg(e.to_string()))?;
-            let dest = crate::paths::libraries_dir().join(rel);
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::rename(entry.path(), dest)?;
-        }
-    }
-    let dest = crate::paths::version_dir(profile);
-    let next = work.join("versions").join(profile);
-    let previous = crate::paths::versions_dir()
-        .join(format!(".arbuz-previous-{}", uuid::Uuid::new_v4().simple()));
-    // Existing partial profiles must not mask a successful reinstall.
-    let backed_up = match std::fs::rename(&dest, &previous) {
-        Ok(()) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => return Err(e.into()),
-    };
-    if let Err(e) = std::fs::rename(&next, &dest) {
-        if backed_up && std::fs::rename(&previous, &dest).is_err() {
-            return err(format!(
-                "{e}. Прежний профиль загрузчика сохранён в {}",
-                previous.display()
-            ));
-        }
-        return Err(e.into());
-    }
-    if backed_up {
-        let _ = std::fs::remove_dir_all(&previous);
-    }
-    Ok(())
+fn namespace_legacy_neo(versions: &Path, orig: &str, tag: &str) -> Res<String> {
+    let name = format!("neoforge-{tag}");
+    if !crate::mojang::versions::valid_metadata_id(&name) { return err("Некорректная версия NeoForge"); }
+    let old = versions.join(orig);
+    let old_json = old.join(format!("{orig}.json"));
+    let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&old_json)?)?;
+    json["id"] = name.clone().into();
+    std::fs::write(old.join(format!("{name}.json")), serde_json::to_vec(&json)?)?;
+    std::fs::remove_file(old_json)?;
+    let old_jar = old.join(format!("{orig}.jar"));
+    if old_jar.is_file() { std::fs::rename(old_jar, old.join(format!("{name}.jar")))?; }
+    std::fs::rename(old, versions.join(&name))?;
+    Ok(name)
 }
 
 fn installer_error(log: &Path, fallback: String) -> String {
@@ -409,7 +425,7 @@ pub(crate) async fn install_with_installer(
     jar_name: String,
     tag: String,
     label: &str,
-    java_major: u8,
+    runtime: RuntimePlan<'_>,
     lo: f32,
     hi: f32,
     kill: &mut oneshot::Receiver<()>,
@@ -422,22 +438,27 @@ pub(crate) async fn install_with_installer(
         _ = &mut *kill => return Ok(None),
         operation = FORGE_INSTALL_LOCK.lock() => operation,
     };
+    let jar = crate::paths::installers_dir().join(&jar_name);
+    let is_neo = inst.loader == Loader::Neoforge;
+    let legacy_neo = is_neo && mc == "1.20.1";
+    let want_receipt = needs_processor_receipt(is_neo,mc);
     if let Some(name) = find_exact(
         &crate::paths::versions_dir(),
         &crate::paths::libraries_dir(),
         mc,
         &tag,
         &word,
+        want_receipt.then_some(jar.as_path()),
+        runtime.arch,
     )? {
         return Ok(Some(name));
     }
 
-    step!(kill, ensure_client_jar(&state.http, mc));
     let java = step!(
         kill,
-        installer_java(app, state, id, inst, java_major, lo, hi)
+        installer_java(app, state, id, inst, runtime, lo, hi)
     );
-    let jar = crate::paths::installers_dir().join(&jar_name);
+    step!(kill, ensure_client_jar(&state.http, mc));
     let sha1 = step!(kill, async {
         crate::http::fetch_sha1(&state.http, &url)
             .await
@@ -464,16 +485,9 @@ pub(crate) async fn install_with_installer(
     let base = work.join("versions").join(mc);
     tokio::fs::create_dir_all(&base).await?;
     tokio::fs::write(work.join("launcher_profiles.json"), b"{\"profiles\":{}}").await?;
-    tokio::fs::copy(
-        crate::paths::version_json(mc),
-        base.join(format!("{mc}.json")),
-    )
-    .await?;
-    tokio::fs::copy(
-        crate::paths::version_jar(mc),
-        base.join(format!("{mc}.jar")),
-    )
-    .await?;
+    let base_loc = step!(kill, crate::mojang::versions::location(&state.http, mc));
+    tokio::fs::copy(base_loc.json(), base.join(format!("{mc}.json"))).await?;
+    tokio::fs::copy(base_loc.jar(), base.join(format!("{mc}.jar"))).await?;
 
     if !matches!(kill.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
         return Ok(None);
@@ -505,25 +519,35 @@ pub(crate) async fn install_with_installer(
         &work.join("versions"),
         &work.join("libraries"),
         mc,
-        &tag,
-        &word,
+        if legacy_neo { tag.strip_prefix("1.20.1-").unwrap_or(&tag) } else { &tag },
+        if legacy_neo { "forge" } else { &word },
+        None, // newly completed installer in an initially empty staging directory
+        runtime.arch,
     )?
     else {
         return err(format!(
             "Установщик {label} не создал проверенный профиль {tag} для Minecraft {mc}"
         ));
     };
+    // The 1.20.1 fork writes a Forge-branded profile. Use a distinct local ID so
+    // vanilla Forge and NeoForge with the same loader number can coexist.
+    let profile = if legacy_neo {
+        namespace_legacy_neo(&work.join("versions"), &profile, &tag)?
+    } else { profile };
+    if want_receipt {
+        installed_files::write_receipt(&work.join("versions").join(&profile), &work.join("libraries"), &jar)?;
+    }
     if crate::mojang::versions::custom_ids()
         .await
         .iter()
-        .any(|id| id == &profile)
+        .any(|id| id.strip_prefix("local~").unwrap_or(id) == profile)
     {
         return err("Профиль загрузчика совпадает по имени с пользовательской версией Minecraft");
     }
     if !matches!(kill.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
         return Ok(None);
     }
-    publish_install(work, &profile)?;
+    publish::install(work, &profile, &crate::paths::versions_dir(), &crate::paths::libraries_dir())?;
     let _ = app.emit(
         "progress",
         crate::http::Progress {
@@ -559,6 +583,35 @@ mod tests {
         assert!(child.try_wait().unwrap().is_some());
     }
 
+    #[test]
+    fn foreign_pin_rejected_but_legacy_forge_spelling_accepted() {
+        let available = [LoaderVersion {
+            version: "1.21.1-52.0.8".into(),
+            stable: true,
+        }];
+        assert!(pin_matches(Loader::Forge, "1.21.1", "52.0.8", &available));
+        assert!(pin_matches(
+            Loader::Forge,
+            "1.21.1",
+            "1.21.1-52.0.8",
+            &available
+        ));
+        assert!(!pin_matches(Loader::Forge, "1.21.1", "0.16.14", &available));
+        assert!(!pin_matches(Loader::Fabric, "1.21.1", "52.0.8", &available));
+    }
+    #[test]
+    fn old_neoforge_profile_stays_separate_from_forge() {
+        let temp = crate::paths::TempDir::new_in(&std::env::temp_dir(), "neo-namespace").unwrap();
+        let versions = temp.path(); let orig = "1.20.1-forge-47.1.106"; let full = "1.20.1-47.1.106";
+        let v = versions.join(orig); std::fs::create_dir_all(&v).unwrap();
+        std::fs::write(v.join(format!("{orig}.json")), format!(r#"{{"id":"{orig}","inheritsFrom":"1.20.1"}}"#)).unwrap();
+        assert!(matches_tag(orig, "47.1.106", "forge"));
+        let new_id=namespace_legacy_neo(versions,orig,full).unwrap();
+        assert!(matches_tag(&new_id,full,"neoforge"));
+        assert!(!matches_tag(&new_id,"47.1.106","forge"));
+        let new_json:serde_json::Value=serde_json::from_slice(&std::fs::read(versions.join(&new_id).join(format!("{new_id}.json"))).unwrap()).unwrap();
+        assert_eq!(new_json["id"],new_id); assert_eq!(new_json["inheritsFrom"],"1.20.1");
+    }
     #[test]
     fn installer_id_matches_exact_loader_and_numeric_token() {
         assert!(matches_tag(

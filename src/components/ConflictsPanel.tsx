@@ -9,6 +9,9 @@ const KIND_LABEL: Record<string, string> = {
   loader: 'Загрузчик',
   missing_dep: 'Нет зависимости',
   disabled_dep: 'Зависимость выключена',
+  dependency_version: 'Версия зависимости',
+  breaks: 'Несовместимость',
+  conflicts: 'Предупреждение мода',
   known: 'Несовместимость',
   metadata: 'Не проверено',
 };

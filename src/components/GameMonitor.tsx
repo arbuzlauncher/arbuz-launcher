@@ -1,6 +1,6 @@
 // Живой мониторинг процесса игры (Б4): RAM и CPU по PID, график за сессию.
 // FPS не показываем — из процесса игры его достать нельзя.
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { api, type MonitorSample } from '../lib/api';
 import { useT } from '../lib/i18n';
 import { useStore } from '../store';
@@ -17,37 +17,42 @@ const POLL_MS = 2000;
  * Дальше — прореживание: выкидываем каждую вторую точку. */
 const MAX_POINTS = 300;
 
-/** Опрос процесса игры. Возвращает последнюю точку и массив истории. */
-export function useGameMonitor(id: string | null, live: boolean) {
-  const [sample, setSample] = useState<MonitorSample | null>(null);
-  const [points, setPoints] = useState<MonitorPoint[]>([]);
-  const startedAt = useRef(0);
+type Reading = {
+  id: string;
+  session: number | undefined;
+  sample: MonitorSample | null;
+  points: MonitorPoint[];
+};
+const EMPTY_POINTS: MonitorPoint[] = [];
 
+/** Samples are telemetry, not a notification that the game has stopped. */
+export function useGameMonitor(id: string | null, live: boolean) {
+  const session = useStore(s => id ? s.launchSessions[id] : undefined);
+  const [reading, setReading] = useState<Reading | null>(null);
   useEffect(() => {
-    if (!id || !live) {
-      setSample(null);
-      return;
-    }
-    startedAt.current = Date.now();
-    setPoints([]);
+    setReading(null);
+    if (!id || !live) return;
+    const startedAt = Date.now();
     let alive = true;
+    let issued = 0;
+    let applied = 0;
     const tick = async () => {
-      try {
-        const s = await api.gameMonitor(id);
-        if (!alive) return;
-        setSample(s);
-        if (s.found) {
-          const t = Math.round((Date.now() - startedAt.current) / 1000);
-          setPoints((prev) => {
-            const next = [...prev, { t, ram: s.ramMb, cpu: s.cpuPct }];
-            if (next.length <= MAX_POINTS) return next;
-            // Прореживание вдвое: график остаётся, детализация падает.
-            return next.filter((_, i) => i % 2 === 0 || i === next.length - 1);
-          });
+      const request = ++issued;
+      const sample = await api.gameMonitor(id).catch(() => null);
+      if (!alive || request < applied) return;
+      applied = request;
+      setReading((previous) => {
+        let points = previous?.id === id && previous.session === session ? previous.points : EMPTY_POINTS;
+        if (sample?.found) {
+          points = [...points, {
+            t: Math.round((Date.now() - startedAt) / 1000),
+            ram: sample.ramMb,
+            cpu: sample.cpuPct,
+          }];
+          if (points.length > MAX_POINTS) points = points.filter((_, i) => i % 2 === 0 || i === points.length - 1);
         }
-      } catch {
-        /* игра могла завершиться между опросами */
-      }
+        return { id, session, sample, points };
+      });
     };
     void tick();
     const timer = window.setInterval(() => void tick(), POLL_MS);
@@ -55,9 +60,9 @@ export function useGameMonitor(id: string | null, live: boolean) {
       alive = false;
       window.clearInterval(timer);
     };
-  }, [id, live]);
-
-  return { sample, points };
+  }, [id, live, session]);
+  const current = live && reading?.id === id && reading.session === session ? reading : null;
+  return { sample: current?.sample, points: current?.points ?? EMPTY_POINTS };
 }
 
 /** Компактная строка «RAM · CPU» для нижней панели. */
@@ -96,27 +101,29 @@ export function MonitorPanel({ id }: { id: string }) {
       })
       .join(' ');
   };
-  const ramMax = Math.max(1024, ...points.map((p) => p.ram));
+  const ramMax = Math.max(0, ...points.map((p) => p.ram));
   const cpuMax = 100;
 
   return (
     <div className="row" style={{ alignItems: 'center', gap: 14, padding: '8px 14px', flexWrap: 'wrap' }}>
       <b style={{ fontWeight: 600, fontSize: 13 }}>
-        {live && sample?.found
-          ? `${gbShort(sample.ramMb)} · CPU ${Math.round(sample.cpuPct)}%`
-          : t('Процесс завершён')}
+        {!live ? t('Процесс завершён') : sample === undefined ? t('Получаю данные процесса…')
+          : sample?.found ? `${gbShort(sample.ramMb)} · CPU ${Math.round(sample.cpuPct)}%`
+            : t('Данные процесса недоступны')}
       </b>
       <svg width={w} height={h} style={{ background: 'var(--s1, #212225)', borderRadius: 6, flex: 1, minWidth: 220 }} viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none">
-        <path d={path((p) => p.ram, ramMax)} fill="none" stroke="var(--pri)" strokeWidth="2" />
+        <path d={path((p) => p.ram, Math.max(ramMax, 1024))} fill="none" stroke="var(--pri)" strokeWidth="2" />
         <path d={path((p) => p.cpu, cpuMax)} fill="none" stroke="var(--warn, #d9a63a)" strokeWidth="1.5" opacity="0.8" />
       </svg>
-      <span className="hint" style={{ whiteSpace: 'nowrap' }}>
-        {t('RAM до {r} · CPU до {c}% · точек: {n}', {
-          r: gbShort(Math.round(ramMax)),
-          c: Math.round(Math.max(0, ...points.map((p) => p.cpu))),
-          n: points.length,
-        })}
-      </span>
+      {points.length > 0 && (
+        <span className="hint" style={{ whiteSpace: 'nowrap' }}>
+          {t('RAM до {r} · CPU до {c}% · точек: {n}', {
+            r: gbShort(Math.round(ramMax)),
+            c: Math.round(Math.max(0, ...points.map((p) => p.cpu))),
+            n: points.length,
+          })}
+        </span>
+      )}
     </div>
   );
 }

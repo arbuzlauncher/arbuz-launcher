@@ -1,76 +1,56 @@
 // Экспериментальные: движок тем (внешние theme.json + CSS и темы плагинов).
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { api, type ThemePack } from '../lib/api';
 import { useT } from '../lib/i18n';
-import { DEFAULT_CUSTOM, type CustomTheme } from '../lib/theme';
-import { useStore } from '../store';
+import { activeThemeOverlay, askConfirm, useStore } from '../store';
 import { Toggle } from './Controls';
-
-function customFromTheme(t: ThemePack): CustomTheme {
-  const c: CustomTheme = { ...DEFAULT_CUSTOM };
-  const roles = ['bg', 'sbg', 's1', 's2', 's3', 'on', 'onv', 'ln', 'pri', 'sec', 'ter'] as const;
-  for (const r of roles) {
-    const v = t.colors[r];
-    if (typeof v === 'string' && /^#[0-9a-f]{6}$/i.test(v)) c[r] = v;
-  }
-  c.font = t.font || '';
-  c.radius = t.radius;
-  c.soft = !!t.soft;
-  return c;
-}
 
 export function ThemeEnginePanel() {
   const t = useT();
   const enabled = useStore((s) => s.config.themeEngine);
-  const active = useStore((s) => s.config.themePack);
+  const requested = useStore((s) => s.config.themePack);
+  const applied = useStore(activeThemeOverlay)?.id;
   const [themes, setThemes] = useState<ThemePack[]>([]);
   const [busy, setBusy] = useState(false);
+  const registryTick = useStore((s) => s.themeCatalogRevision);
+  const listRequest = useRef(0);
 
   const load = useCallback(async () => {
+    const request = ++listRequest.current;
     try {
-      setThemes(await api.themesList());
+      const list = await api.themesList();
+      if (request === listRequest.current) setThemes(list);
     } catch (e) {
-      useStore.getState().toastMsg(String(e));
+      if (request === listRequest.current) useStore.getState().toastMsg(String(e));
     }
   }, []);
 
   useEffect(() => {
     void load();
-  }, [load, enabled]);
+    return () => { ++listRequest.current; };
+  }, [load, enabled, registryTick]);
 
-  const apply = async (id: string) => {
-    try {
-      setBusy(true);
-      const { theme, css } = await api.themeLoad(id);
-      const st = useStore.getState();
-      st.setConfig({
-        ...st.config,
-        experimentalThemes: true,
-        themeEngine: true,
-        themePack: id,
-        style: 'custom',
-        dark: theme.dark,
-        custom: customFromTheme(theme),
-      });
-      st.set({ themeCss: css, themeLayout: theme.layout });
-      st.toastMsg(t('Тема применена: {name}', { name: theme.name }));
-    } catch (e) {
-      useStore.getState().toastMsg(String(e));
-    } finally {
-      setBusy(false);
+  const apply = (id: string) => {
+    const st = useStore.getState();
+    if (st.config.experimentalThemes && st.config.themeEngine && st.config.themePack === id) {
+      st.set({ themeRevision: st.themeRevision + 1 });
+      return;
     }
+    // Persist only the package identity. The app resolves its presentation as
+    // an overlay; personal colours, layout and the selected preset stay intact.
+    st.setConfig({ ...st.config, experimentalThemes: true, themeEngine: true, themePack: id });
+  };
+
+  const refresh = () => {
+    void load();
+    const st = useStore.getState();
+    if (st.config.themePack) st.set({ themeRevision: st.themeRevision + 1 });
   };
 
   const disable = () => {
     const st = useStore.getState();
-    st.setConfig({
-      ...st.config,
-      themeEngine: false,
-      themePack: '',
-      style: 'custom',
-    });
-    st.set({ themeCss: '', themeLayout: '' });
+    st.setConfig({ ...st.config, themeEngine: false, themePack: '' });
   };
 
   const install = async () => {
@@ -83,6 +63,10 @@ export function ThemeEnginePanel() {
       if (typeof p !== 'string') return;
       setBusy(true);
       const id = await api.themeInstall(p);
+      const st = useStore.getState();
+      if (st.config.experimentalThemes && st.config.themeEngine && st.config.themePack === id) {
+        st.set({ themeRevision: st.themeRevision + 1 });
+      }
       await load();
       useStore.getState().toastMsg(t('Тема установлена: {id}', { id }));
     } catch (e) {
@@ -92,11 +76,19 @@ export function ThemeEnginePanel() {
     }
   };
 
-  const remove = async (id: string) => {
+  const remove = async (theme: ThemePack) => {
+    const ok = await askConfirm({
+      title: t('Удалить тему?'),
+      text: t('Тема {name} исчезнет из списка. Все её файлы останутся в папке резервных копий.', { name: theme.name }),
+      yes: t('Удалить'),
+      danger: true,
+    });
+    if (!ok) return;
     try {
-      await api.themeRemove(id);
-      if (active === id) disable();
+      const backup = await api.themeRemove(theme.id);
+      if (useStore.getState().config.themePack === theme.id) disable();
       await load();
+      useStore.getState().toastMsg(t('Копия темы сохранена: {path}', { path: backup }));
     } catch (e) {
       useStore.getState().toastMsg(String(e));
     }
@@ -131,10 +123,10 @@ export function ThemeEnginePanel() {
             <button className="btn sm" onClick={() => void api.themeOpenFolder()}>
               {t('Папка тем')}
             </button>
-            <button className="btn sm" disabled={busy} onClick={() => void load()}>
+            <button className="btn sm" disabled={busy} onClick={refresh}>
               {t('Обновить')}
             </button>
-            {active && (
+            {requested && (
               <button className="btn sm" onClick={disable}>
                 {t('Сбросить тему')}
               </button>
@@ -145,7 +137,7 @@ export function ThemeEnginePanel() {
             {themes.map((theme) => (
               <div
                 key={theme.id}
-                className={'theme-engine-card' + (active === theme.id ? ' on' : '')}
+                className={'theme-engine-card' + (applied === theme.id ? ' on' : '')}
                 onClick={() => void apply(theme.id)}
               >
                 <div
@@ -184,7 +176,7 @@ export function ThemeEnginePanel() {
                     className="btn sm theme-engine-del"
                     onClick={(e) => {
                       e.stopPropagation();
-                      void remove(theme.id);
+                      void remove(theme);
                     }}
                   >
                     {t('Удалить')}

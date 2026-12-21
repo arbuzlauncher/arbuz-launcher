@@ -93,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "arbuz-launcher"
-version = "1.0.10-dev.rc2"
+version = "1.0.11-dev.rc.3"
 dependencies = [
  "base64 0.22.1",
  "cafebabe",
@@ -103,18 +103,22 @@ dependencies = [
  "flate2",
  "futures-util",
  "hex",
+ "idna",
  "iroh",
  "keyring",
  "md-5",
+ "n0-dns-resolver",
  "once_cell",
  "pyo3",
  "regex",
  "reqwest 0.12.28",
+ "same-file",
  "semver",
  "serde",
  "serde_json",
  "sha1",
  "sha2 0.10.9",
+ "simple-dns",
  "sysinfo",
  "tar",
  "tauri",
@@ -122,12 +126,15 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "toml 0.8.2",
  "urlencoding",
  "uuid",
  "walkdir",
+ "windows-version",
+ "xmltree",
  "zip",
 ]
 

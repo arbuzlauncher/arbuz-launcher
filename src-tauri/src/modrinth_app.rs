@@ -44,6 +44,7 @@ pub struct MrProfile {
     pub loader: String,
     /// Версия загрузчика, если известна.
     pub loader_version: Option<String>,
+    pub needs_runtime: bool,
     /// Сколько модов в `mods/`.
     pub mods: usize,
     /// Есть ли своя иконка.
@@ -72,7 +73,9 @@ pub fn list() -> Res<Vec<MrProfile>> {
             continue;
         }
         let name = e.file_name().to_string_lossy().to_string();
-        let (mc, loader, loader_ver) = read_info(&dir, &name);
+        let known = read_profile_json(&dir);
+        let needs_runtime = known.is_none();
+        let (mc, loader, loader_ver) = known.unwrap_or_else(|| read_info(&dir, &name));
         let mods = count_mods(&dir);
         out.push(MrProfile {
             name,
@@ -80,6 +83,7 @@ pub fn list() -> Res<Vec<MrProfile>> {
             mc_version: mc,
             loader: loader_key(loader).to_string(),
             loader_version: loader_ver,
+            needs_runtime,
             mods,
             has_icon: find_icon(&dir).is_some(),
         });
@@ -89,10 +93,14 @@ pub fn list() -> Res<Vec<MrProfile>> {
 }
 
 /// Импортирует профиль Modrinth App и возвращает созданный профиль лаунчера.
-pub async fn import(path: &str) -> Res<Instance> {
+pub async fn import(path: &str, mc_version: Option<String>, chosen_loader: Option<Loader>, loader_version: Option<String>) -> Res<Instance> {
     let root = profiles_root().ok_or_else(|| {
         crate::error::AppError::Msg("Modrinth App не найден на этом компьютере".into())
     })?;
+    import_from(&root, path, mc_version, chosen_loader, loader_version).await
+}
+
+async fn import_from(root:&Path,path:&str,mc_version:Option<String>,chosen_loader:Option<Loader>,loader_version:Option<String>) -> Res<Instance> {
     let dir = PathBuf::from(path);
     if !dir.is_dir() {
         return err("Папка профиля не найдена");
@@ -101,8 +109,8 @@ pub async fn import(path: &str) -> Res<Instance> {
     let dir = dir
         .canonicalize()
         .map_err(|_| crate::error::AppError::Msg("Папка профиля не найдена".into()))?;
-    let root = root.canonicalize().unwrap_or(root);
-    if !dir.starts_with(&root) {
+    let root = root.canonicalize()?;
+    if dir.parent() != Some(root.as_path()) {
         return err("Можно импортировать только профили из Modrinth App");
     }
 
@@ -110,7 +118,16 @@ pub async fn import(path: &str) -> Res<Instance> {
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "Modrinth".into());
-    let (mc, loader, loader_ver) = read_info(&dir, &name);
+    let (mc, loader, loader_ver) = match (mc_version, chosen_loader) {
+        (Some(mc), Some(loader)) => (mc.trim().to_owned(), loader, loader_version.filter(|v| !v.trim().is_empty())),
+        (None, None) => read_profile_json(&dir).ok_or_else(|| crate::error::AppError::Msg(
+            "Метаданные отсутствуют: подтвердите версию Minecraft и загрузчик перед импортом".into()))?,
+        _ => return err("Укажите версию Minecraft и загрузчик вместе"),
+    };
+    let valid_id = |s: &str| !s.is_empty() && s.len() <= 128 && !s.starts_with('.') && s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c,b'.'|b'-'|b'_'|b'+'));
+    if !valid_id(&mc) || loader_ver.as_deref().is_some_and(|s| !valid_id(s)) {
+        return err("Недопустимая версия игры или загрузчика");
+    }
 
     let id = Uuid::new_v4().simple().to_string();
     let biomes = ["plains", "taiga", "desert", "nether", "snow"];
@@ -141,11 +158,13 @@ pub async fn import(path: &str) -> Res<Instance> {
         created: chrono::Utc::now().timestamp(),
         pack: None,
         game_dir: None,
+        game_dir_binding: None,
     };
 
-    let dst = paths::instance_minecraft_dir(&id);
+    let stage = paths::TempDir::new_in(&paths::instances_dir(), "modrinth-import")?;
+    let profile = stage.path().join("profile");
+    let dst = profile.join("minecraft");
     tokio::fs::create_dir_all(&dst).await?;
-    tokio::fs::create_dir_all(paths::instance_dir(&id)).await?;
     for sub in ["mods", "config", "saves", "resourcepacks", "shaderpacks", "logs"] {
         tokio::fs::create_dir_all(dst.join(sub)).await?;
     }
@@ -154,13 +173,14 @@ pub async fn import(path: &str) -> Res<Instance> {
 
     // Иконка профиля, если она есть, становится иконкой инстанса.
     if let Some(icon) = find_icon(&dir) {
-        let target = paths::instance_icon(&id, "icon.png");
+        let target = profile.join("icon.png");
         if tokio::fs::copy(&icon, &target).await.is_ok() {
             instance.icon = Some("icon.png".to_string());
         }
     }
 
-    store::write_json_atomic(&paths::instance_json(&id), &instance).await?;
+    store::write_json_atomic(&profile.join("instance.json"), &instance).await?;
+    tokio::fs::rename(&profile, paths::instance_dir(&id)).await?;
     Ok(instance)
 }
 
@@ -204,7 +224,7 @@ fn read_info(dir: &Path, name: &str) -> (String, Loader, Option<String>) {
         let loader = loader_from(&c[1].to_lowercase());
         return (c[2].to_string(), loader, None);
     }
-    ("1.21.1".to_string(), Loader::Vanilla, None)
+    (String::new(), Loader::Vanilla, None)
 }
 
 /// Старый формат Modrinth App: `profile.json` рядом с игрой.
@@ -212,7 +232,9 @@ fn read_profile_json(dir: &Path) -> Option<(String, Loader, Option<String>)> {
     let text = std::fs::read_to_string(dir.join("profile.json")).ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
     let mc = v.get("game_version").and_then(|x| x.as_str())?.to_string();
-    let loader = loader_from(v.get("loader").and_then(|x| x.as_str()).unwrap_or("vanilla"));
+    let key = v.get("loader")?.as_str()?.to_ascii_lowercase();
+    if !matches!(key.as_str(),"vanilla"|"fabric"|"quilt"|"forge"|"neoforge") || mc.trim().is_empty() { return None; }
+    let loader = loader_from(&key);
     let lv = match v.get("loader_version") {
         Some(serde_json::Value::String(s)) => Some(s.clone()),
         Some(serde_json::Value::Object(o)) => {
@@ -226,8 +248,9 @@ fn read_profile_json(dir: &Path) -> Option<(String, Loader, Option<String>)> {
 /// Новый формат: метаданные достаём из шапки `latest.log`.
 fn read_log(dir: &Path) -> Option<(String, Loader, Option<String>)> {
     let path = dir.join("logs").join("latest.log");
-    let bytes = std::fs::read(&path).ok()?;
-    let slice = &bytes[..bytes.len().min(400_000)];
+    use std::io::Read;
+    let mut bytes=Vec::new(); std::fs::File::open(path).ok()?.take(400_000).read_to_end(&mut bytes).ok()?;
+    let slice = &bytes[..];
     let end = std::str::from_utf8(slice)
         .map(|_| slice.len())
         .unwrap_or_else(|e| e.valid_up_to());
@@ -302,20 +325,28 @@ async fn copy_game(src: &Path, dst: &Path) -> Res<()> {
         tokio::fs::create_dir_all(&d).await?;
         let mut rd = tokio::fs::read_dir(&s).await?;
         while let Some(e) = rd.next_entry().await? {
-            let name = e.file_name().to_string_lossy().to_string();
-            let low = name.to_lowercase();
+            let name=e.file_name();
+            let low=name.to_string_lossy().to_lowercase();
             let sp = e.path();
             let dp = d.join(&name);
             let ft = e.file_type().await?;
+            let meta=tokio::fs::symlink_metadata(&sp).await?;
+            #[cfg(windows)]
+            let reparse=std::os::windows::fs::MetadataExt::file_attributes(&meta)&0x400!=0;
+            #[cfg(not(windows))]
+            let reparse=meta.file_type().is_symlink();
+            if reparse || ft.is_symlink() || (!ft.is_file() && !ft.is_dir()) {
+                return err(format!("Невозможно безопасно скопировать ссылку или специальный файл: {}",sp.display()));
+            }
             if ft.is_dir() {
-                if SKIP_DIRS.contains(&low.as_str()) {
+                if s == src && SKIP_DIRS.contains(&low.as_str()) {
                     continue;
                 }
                 stack.push((sp, dp));
             } else if ft.is_file() {
-                if SKIP_FILES.contains(&low.as_str())
+                if s == src && (SKIP_FILES.contains(&low.as_str())
                     || low.starts_with("hs_err_pid")
-                    || low.ends_with(".lock")
+                    || low.ends_with(".lock"))
                 {
                     continue;
                 }
@@ -324,4 +355,40 @@ async fn copy_game(src: &Path, dst: &Path) -> Res<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+    #[tokio::test]
+    async fn import_requires_confirmation_then_publishes_one_intact_profile() {
+        let temp = paths::TempDir::new_in(&std::env::temp_dir(), "import-profile").unwrap();
+        let root=temp.path(); let source=root.join("Fabric 1.21.1");
+        std::fs::create_dir_all(source.join("saves/Logs")).unwrap();
+        std::fs::write(source.join("saves/Logs/level.dat"),"save").unwrap();
+        let path=source.to_str().unwrap();
+        assert!(import_from(root,path,None,None,None).await.is_err());
+        #[cfg(unix)] {
+            let link=source.join("unsupported");
+            std::os::unix::fs::symlink(root,&link).unwrap();
+            assert!(import_from(root,path,Some("1.21.1".into()),Some(Loader::Fabric),None).await.is_err());
+            std::fs::remove_file(link).unwrap();
+        }
+        let profile=import_from(root,path,Some("1.21.1".into()),Some(Loader::Fabric),Some("0.16.0".into())).await.unwrap();
+        assert_eq!(profile.loader_version.as_deref(),Some("0.16.0"));
+        let dest=paths::instance_dir(&profile.id);
+        assert_eq!(std::fs::read_to_string(dest.join("minecraft/saves/Logs/level.dat")).unwrap(),"save");
+        assert!(dest.join("instance.json").is_file()); std::fs::remove_dir_all(dest).unwrap();
+    }
+    #[tokio::test]
+    async fn filters_only_root_service_directories() {
+        let temp = paths::TempDir::new_in(&std::env::temp_dir(), "import-test").unwrap();
+        let src=temp.path().join("src"); let dst=temp.path().join("dst");
+        for name in ["saves/Debug/level.dat","saves/Logs/level.dat","config/mod/debug/settings","logs/latest.log"] {
+            let path=src.join(name);std::fs::create_dir_all(path.parent().unwrap()).unwrap(); std::fs::write(path, "data").unwrap();
+        }
+        copy_game(&src,&dst).await.unwrap();
+        for path in ["saves/Debug/level.dat","saves/Logs/level.dat","config/mod/debug/settings"] { assert!(dst.join(path).is_file()); }
+        assert!(!dst.join("logs/latest.log").exists());
+    }
 }

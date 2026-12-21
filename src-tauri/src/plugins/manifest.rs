@@ -184,6 +184,15 @@ pub fn from_source(source: &str, fallback_id: &str) -> Manifest {
 pub fn from_json_file(path: &Path, fallback_id: &str) -> Option<Manifest> {
     let raw = std::fs::read_to_string(path).ok()?;
     let mut m: Manifest = serde_json::from_str(&raw).ok()?;
+    let entry = m.entry.trim().replace('\\', "/");
+    if !entry.ends_with(".aplug")
+        || entry.contains(':')
+        || entry
+            .split('/')
+            .any(|p| p.is_empty() || p == ".." || p == ".")
+    {
+        return None;
+    }
     m.sanitize(fallback_id);
     Some(m)
 }

@@ -1,0 +1,67 @@
+{
+  "spec": 0,
+  "version": "1.16.5-forge-36.2.34",
+  "minecraft": "1.16.5",
+  "profile": "forge",
+  "data": {
+    "PATCHED": {
+      "client": "[net.minecraftforge:forge:1.16.5-36.2.34:client]",
+      "server": "[net.minecraftforge:forge:1.16.5-36.2.34:server]"
+    },
+    "MC_EXTRA": {
+      "client": "[net.minecraft:client:1.16.5-20210115.111550:extra]",
+      "server": "[net.minecraft:server:1.16.5-20210115.111550:extra]"
+    },
+    "MC_SRG": {
+      "client": "[net.minecraft:client:1.16.5-20210115.111550:srg]",
+      "server": "[net.minecraft:server:1.16.5-20210115.111550:srg]"
+    }
+  },
+  "processors": [
+    {
+      "args": [
+        "--input",
+        "{MINECRAFT_JAR}",
+        "--slim",
+        "{MC_SLIM}",
+        "--extra",
+        "{MC_EXTRA}",
+        "--srg",
+        "{MAPPINGS}"
+      ]
+    },
+    {
+      "args": [
+        "--in-jar",
+        "{MC_SLIM}",
+        "--out-jar",
+        "{MC_SRG}",
+        "--srg-in",
+        "{MAPPINGS}"
+      ]
+    },
+    {
+      "args": [
+        "--clean",
+        "{MC_SRG}",
+        "--output",
+        "{PATCHED}",
+        "--apply",
+        "{BINPATCH}"
+      ]
+    }
+  ],
+  "libraries": [
+    {
+      "name": "net.minecraftforge:forge:1.16.5-36.2.34:universal",
+      "downloads": {
+        "artifact": {
+          "path": "net/minecraftforge/forge/1.16.5-36.2.34/forge-1.16.5-36.2.34-universal.jar",
+          "url": "",
+          "sha1": "24aa8afad1764e4ff18eea3071cbb54461943523",
+          "size": 2773337
+        }
+      }
+    }
+  ]
+}

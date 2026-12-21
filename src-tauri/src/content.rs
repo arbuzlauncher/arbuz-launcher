@@ -17,6 +17,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+/// Relationships at one exact provider release; kept with its installed receipt.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct CatalogRelation {
+    pub project: String,
+    pub version: Option<String>,
+    pub required: bool,
+    pub kind: String,
+}
+
 /// Запись `content.json` об одном установленном через каталог файле.
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(rename_all = "camelCase", default)]
@@ -25,6 +34,9 @@ pub struct Entry {
     pub project_id: String,
     pub version_id: String,
     pub sha1: String,
+    /// None means an older receipt: reload its exact release before changing the graph.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relations: Option<Vec<CatalogRelation>>,
 }
 
 /// Что установлено через каталог: относительный путь -> запись.
@@ -69,6 +81,8 @@ pub struct World {
     /// Выживание | Креатив | Приключение | Наблюдатель | Хардкор
     pub mode: String,
     pub last_played_ms: i64,
+    pub recovery_required: bool,
+    pub metadata_unreadable: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -303,6 +317,35 @@ fn with_disabled(p: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// A missing file is normal. Do not mask an unreadable directory or file as
+/// missing when deciding whether we own, may update, or may replace a file.
+pub(crate) fn existing_file(path: &Path) -> Res<bool> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(meta.is_file()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(crate) fn file_sha1(path: &Path) -> Res<String> {
+    let mut file = std::fs::File::open(path)?;
+    let mut bytes = [0; 65536];
+    let mut digest = Sha1::new();
+    loop {
+        let n = file.read(&mut bytes)?;
+        if n == 0 { break; }
+        digest.update(&bytes[..n]);
+    }
+    Ok(hex::encode(digest.finalize()))
+}
+
+pub(crate) fn receipt_matches(path: &Path, entry: &Entry) -> Res<bool> {
+    if entry.sha1.len() != 40 || !entry.sha1.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(false);
+    }
+    Ok(file_sha1(path)?.eq_ignore_ascii_case(&entry.sha1))
+}
+
 fn strip_disabled(s: &str) -> &str {
     s.strip_suffix(".disabled").unwrap_or(s)
 }
@@ -370,7 +413,18 @@ fn push_item(
         }
         _ => None,
     };
-    let entry = meta.files.get(&file);
+    let entry = meta.files.get(&file).filter(|entry| {
+        // A logical name alone is not a receipt for both physical copies.
+        let sibling = if enabled { with_disabled(path) } else { path.with_file_name(base) };
+        let has_sibling = existing_file(&sibling);
+        match has_sibling {
+            Err(_) => false,
+            Ok(false) if entry.sha1.is_empty() => true, // legacy display only
+            Ok(false) => receipt_matches(path, entry).unwrap_or(false),
+            Ok(true) => receipt_matches(path, entry).unwrap_or(false)
+                && matches!(receipt_matches(&sibling, entry), Ok(false)),
+        }
+    });
     let isolated = meta.isolated.contains(&file);
     out.push(ContentItem {
         file,
@@ -491,24 +545,40 @@ pub async fn toggle(id: &str, file: &str, enabled: bool) -> Res<()> {
     .await?
 }
 
-/// Удаляет обе физические копии и записывает согласованные метаданные.
-pub async fn remove(id: &str, file: &str) -> Res<()> {
+/// Удаляет именно выбранное состояние файла. Для старого вызова без состояния
+/// допускается только единственная копия; в неоднозначном случае профиль не меняется.
+pub async fn remove(id: &str, file: &str, enabled: Option<bool>) -> Res<()> {
     let game = paths::instance_minecraft_dir(id);
     let rel = safe_rel(strip_disabled(file))
         .ok_or_else(|| crate::error::AppError::Msg("Недопустимый путь файла".into()))?;
     let key = rel_slash(&rel);
     let path = game.join(rel);
-    if !path.is_file() && !with_disabled(&path).is_file() {
-        return err("Файл не найден");
-    }
+    let disabled_path = with_disabled(&path);
+    let on = existing_file(&path)?;
+    let off = existing_file(&disabled_path)?;
+    let selected = match (enabled, on, off) {
+        (Some(true), true, _) | (None, true, false) => key.clone(),
+        (Some(false), _, true) | (None, false, true) => format!("{key}.disabled"),
+        (None, true, true) => return err("Есть две копии файла. Выберите конкретную строку в списке контента."),
+        _ => return err("Выбранный файл не найден"),
+    };
 
     let metadata = paths::instance_content_json(id);
     let mut meta: ContentMeta = store::read_json(&metadata).await?;
-    meta.files.remove(&key);
-    meta.isolated.remove(&key);
     tokio::task::spawn_blocking(move || {
+        if on && off {
+            let (removed, other) = if enabled == Some(true) { (path, disabled_path) } else { (disabled_path, path) };
+            if let Some(entry) = meta.files.get(&key) {
+                if !receipt_matches(&other, entry)? || receipt_matches(&removed, entry)? {
+                    meta.files.remove(&key);
+                }
+            }
+        } else {
+            meta.files.remove(&key);
+            meta.isolated.remove(&key);
+        }
         transaction::Transaction::new(&game)?.commit(
-            BTreeSet::from([format!("{key}.disabled"), key]), &metadata, &meta,
+            BTreeSet::from([selected]), &metadata, &meta,
         )
     }).await?
 }
@@ -533,6 +603,14 @@ struct Data {
     last_played: i64,
     #[serde(rename = "hardcore", default)]
     hardcore: i8,
+    #[serde(default)]
+    difficulty_settings: Option<DifficultySettings>,
+}
+
+#[derive(Deserialize)]
+struct DifficultySettings {
+    #[serde(default)]
+    hardcore: Option<i8>,
 }
 
 fn mode_label(game_type: i32, hardcore: i8) -> &'static str {
@@ -552,56 +630,132 @@ fn mode_label(game_type: i32, hardcore: i8) -> &'static str {
 const MAX_LEVEL_DAT: u64 = 64 * 1024 * 1024;
 
 /// Читает один `level.dat` (gzip-NBT).
-fn read_level(dir: &Path, level: &Path) -> Option<World> {
-    let f = std::fs::File::open(level).ok()?;
+fn read_level(dir: &Path, level: &Path) -> Res<Option<World>> {
+    let f = match std::fs::File::open(level) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
     let gz = flate2::read::GzDecoder::new(std::io::BufReader::new(f));
     let mut buf = Vec::new();
-    gz.take(MAX_LEVEL_DAT).read_to_end(&mut buf).ok()?;
-    if buf.len() as u64 >= MAX_LEVEL_DAT {
-        return None;
+    if let Err(e) = gz.take(MAX_LEVEL_DAT).read_to_end(&mut buf) {
+        use std::io::ErrorKind::{InvalidData, InvalidInput, UnexpectedEof};
+        // Damaged gzip may still have a vanilla recovery copy.
+        if matches!(e.kind(), InvalidData | InvalidInput | UnexpectedEof) { return Ok(None); }
+        return Err(e.into());
     }
-    let lvl: LevelDat = fastnbt::from_bytes(&buf).ok()?;
+    if buf.len() as u64 >= MAX_LEVEL_DAT {
+        return Ok(None);
+    }
+    let Ok(lvl) = fastnbt::from_bytes::<LevelDat>(&buf) else { return Ok(None); };
 
-    let dir_name = dir.file_name()?.to_string_lossy().to_string();
+    let Some(dir_name) = dir.file_name() else { return Ok(None); };
+    let dir_name = dir_name.to_string_lossy().to_string();
     let name = if lvl.data.name.trim().is_empty() {
         dir_name.clone()
     } else {
         lvl.data.name
     };
-    Some(World {
+    Ok(Some(World {
         dir: dir_name,
         name,
-        mode: mode_label(lvl.data.game_type, lvl.data.hardcore).to_string(),
+        mode: mode_label(lvl.data.game_type, lvl.data.difficulty_settings.and_then(|s| s.hardcore).unwrap_or(lvl.data.hardcore)).to_string(),
         last_played_ms: lvl.data.last_played,
-    })
+        recovery_required: false,
+        metadata_unreadable: false,
+    }))
 }
 
-fn read_worlds(game: &Path) -> Vec<World> {
+fn unreadable_world(dir: &Path) -> World {
+    let name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    World { dir: name.clone(), name, mode: String::new(), last_played_ms: 0,
+        recovery_required: false, metadata_unreadable: true }
+}
+
+fn read_worlds(game: &Path) -> Res<Vec<World>> {
     let mut out: Vec<World> = Vec::new();
-    let Ok(rd) = std::fs::read_dir(game.join("saves")) else {
-        return out;
+    let saves = game.join("saves");
+    let rd = match std::fs::read_dir(&saves) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // A dangling link is an unreadable saves folder, not a new game.
+            match std::fs::symlink_metadata(&saves) {
+                Err(m) if m.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+                Err(m) => return Err(m.into()),
+                Ok(_) => return Err(e.into()),
+            }
+        }
+        Err(e) => return Err(e.into()),
     };
-    for entry in rd.flatten() {
-        let dir = entry.path();
-        if !dir.is_dir() {
-            continue;
+    for entry in rd {
+        let dir = entry?.path();
+        match std::fs::metadata(&dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => continue,
+            Err(e) => {
+                match std::fs::symlink_metadata(&dir) {
+                    // A broken/unreadable link is a problem with this one
+                    // save, not with the whole saves folder.
+                    Ok(meta) if meta.is_symlink() || meta.is_dir() => out.push(unreadable_world(&dir)),
+                    Err(missing) if e.kind() == std::io::ErrorKind::NotFound
+                        && missing.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => return Err(e.into()),
+                }
+                continue;
+            }
         }
-        let level = dir.join("level.dat");
-        if !level.is_file() {
-            continue;
-        }
-        if let Some(w) = read_level(&dir, &level) {
+        let primary = dir.join("level.dat");
+        let backup = dir.join("level.dat_old");
+        if let Ok(Some(w)) = read_level(&dir, &primary) {
             out.push(w);
+            continue;
         }
+        if let Ok(Some(mut w)) = read_level(&dir, &backup) {
+            // Expose vanilla recovery without replacing damaged/missing user data.
+            w.recovery_required = true;
+            out.push(w);
+            continue;
+        }
+        // Keep a recognisable save visible but not playable even when neither
+        // metadata file is readable. Empty/unrelated folders remain ignored.
+        if [&primary, &backup, &dir.join("region")].iter().any(|file| {
+            match std::fs::symlink_metadata(file) {
+                Ok(_) => true,
+                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            }
+        }) {
+            out.push(unreadable_world(&dir));
+        }
+
     }
     out.sort_by(|a, b| b.last_played_ms.cmp(&a.last_played_ms));
-    out
+    Ok(out)
+}
+
+/// Only an intact primary level may be quick-launched. Resolve the name as
+/// one folder, never as a path supplied by the frontend.
+pub(crate) fn require_playable_world(game: &Path, world: &str) -> Res<()> {
+    use std::path::Component;
+    let mut parts = Path::new(world).components();
+    if !matches!(parts.next(), Some(Component::Normal(name)) if name == std::ffi::OsStr::new(world)) ||
+        parts.next().is_some() || world.contains(['/', '\\']) {
+        return crate::error::err("Некорректное имя папки мира");
+    }
+    let dir = game.join("saves").join(world);
+    match read_level(&dir, &dir.join("level.dat"))? {
+        Some(_) => Ok(()),
+        None => crate::error::err("Нет рабочего level.dat. Восстановите мир в Minecraft."),
+    }
 }
 
 /// Миры профиля, свежие сверху.
 pub async fn worlds(id: &str) -> Res<Vec<World>> {
+    let profile = crate::store::read_instance(id).await?;
     let game = paths::instance_minecraft_dir(id);
-    Ok(tokio::task::spawn_blocking(move || read_worlds(&game)).await?)
+    tokio::task::spawn_blocking(move || {
+        crate::gamedir::require_readable_game_binding(&game, profile.game_dir.as_deref())?;
+        read_worlds(&game)
+    }).await?
 }
 
 // ---------------------------------------------------------------------------
@@ -663,6 +817,114 @@ pub async fn screenshots(id: &str) -> Res<Vec<Shot>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_missing_saves_directory_is_an_empty_list() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        assert!(read_worlds(root).unwrap().is_empty());
+        std::fs::write(root.join("saves"), b"preserve me").unwrap();
+        assert!(read_worlds(root).is_err());
+        assert_eq!(std::fs::read(root.join("saves")).unwrap(), b"preserve me");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_world_link_keeps_its_warning_and_other_playable_saves() {
+        use std::{io::Write, os::unix::fs::symlink};
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let good = root.join("saves/healthy");
+        std::fs::create_dir_all(&good).unwrap();
+        let data = fastnbt::Value::Compound(std::collections::HashMap::from([
+            ("Data".into(), fastnbt::Value::Compound(Default::default())),
+        ]));
+        let mut gz = flate2::write::GzEncoder::new(std::fs::File::create(good.join("level.dat")).unwrap(), flate2::Compression::fast());
+        gz.write_all(&fastnbt::to_bytes(&data).unwrap()).unwrap();
+        gz.finish().unwrap();
+        let link = root.join("saves/world-link");
+        symlink("missing-folder", &link).unwrap();
+        let worlds = read_worlds(root).unwrap();
+        assert_eq!(worlds.len(), 2);
+        assert!(worlds.iter().find(|w| w.dir == "world-link").unwrap().metadata_unreadable);
+        assert!(!worlds.iter().find(|w| w.dir == "healthy").unwrap().metadata_unreadable);
+        assert!(require_playable_world(root, "healthy").is_ok());
+        assert!(require_playable_world(root, "world-link").is_err());
+        assert_eq!(std::fs::read_link(link).unwrap(), Path::new("missing-folder"));
+    }
+
+    #[test]
+    fn backup_worlds_are_listed_without_restoring_and_modern_hardcore_wins() {
+        use fastnbt::Value as N;
+        use std::{collections::HashMap, io::Write as _};
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = root.join("saves/fixture");
+        std::fs::create_dir_all(&dir).unwrap();
+        let data = |legacy, modern: Option<i8>| {
+            let mut fields = HashMap::from([("hardcore".into(), N::Byte(legacy))]);
+            if let Some(flag) = modern {
+                fields.insert("difficulty_settings".into(), N::Compound(HashMap::from([("hardcore".into(), N::Byte(flag))])));
+            }
+            let nbt = N::Compound(HashMap::from([("Data".into(), N::Compound(fields))]));
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            gz.write_all(&fastnbt::to_bytes(&nbt).unwrap()).unwrap();
+            gz.finish().unwrap()
+        };
+        std::fs::write(dir.join("level.dat_old"), data(0,Some(1))).unwrap();
+        let worlds = read_worlds(&root).unwrap();
+        assert_eq!(worlds.len(),1);
+        assert!(worlds[0].recovery_required);
+        assert!(require_playable_world(&root, "fixture").is_err());
+        assert!(require_playable_world(&root, "../fixture").is_err());
+        assert_eq!(worlds[0].mode,"Хардкор");
+        assert!(!dir.join("level.dat").exists());
+        std::fs::write(dir.join("level.dat"), data(1,None)).unwrap();
+        assert_eq!(read_worlds(&root).unwrap()[0].mode,"Хардкор");
+        std::fs::write(dir.join("level.dat"), data(1,Some(0))).unwrap();
+        let w = &read_worlds(&root).unwrap()[0];
+        assert!(!w.recovery_required);
+        assert!(require_playable_world(&root, "fixture").is_ok());
+        assert_eq!(w.mode,"Выживание");
+        std::fs::write(dir.join("level.dat"), b"broken").unwrap();
+        assert!(read_worlds(&root).unwrap()[0].recovery_required);
+        assert!(require_playable_world(&root, "fixture").is_err());
+        assert_eq!(std::fs::read(dir.join("level.dat")).unwrap(), b"broken");
+        std::fs::remove_file(dir.join("level.dat")).unwrap();
+        std::fs::create_dir(dir.join("level.dat")).unwrap();
+        assert!(read_worlds(&root).unwrap()[0].recovery_required);
+        assert!(dir.join("level.dat").is_dir());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn damaged_world_is_not_hidden_alongside_playable_and_empty_folders() {
+        let root = tempfile::tempdir().unwrap();
+        let game = root.path();
+        let damaged = game.join("saves/damaged");
+        let healthy = game.join("saves/healthy");
+        for child in [&damaged, &healthy, &game.join("saves/unrelated")] {
+            std::fs::create_dir_all(child).unwrap();
+        }
+        let primary = damaged.join("level.dat");
+        let backup = damaged.join("level.dat_old");
+        std::fs::write(&primary, b"damaged primary").unwrap();
+        std::fs::write(&backup, b"damaged backup").unwrap();
+        let nbt = fastnbt::Value::Compound(std::collections::HashMap::from([
+            ("Data".into(), fastnbt::Value::Compound(Default::default())),
+        ]));
+        let mut gz = flate2::write::GzEncoder::new(std::fs::File::create(healthy.join("level.dat")).unwrap(), flate2::Compression::fast());
+        use std::io::Write;
+        gz.write_all(&fastnbt::to_bytes(&nbt).unwrap()).unwrap();
+        gz.finish().unwrap();
+        let worlds = read_worlds(game).unwrap();
+        assert_eq!(worlds.len(), 2);
+        let invalid = worlds.iter().find(|w| w.dir == "damaged").unwrap();
+        assert!(invalid.metadata_unreadable && !invalid.recovery_required);
+        assert!(!worlds.iter().find(|w| w.dir == "healthy").unwrap().metadata_unreadable);
+        assert!(require_playable_world(game, "damaged").is_err());
+        assert!(require_playable_world(game, "healthy").is_ok());
+        assert_eq!(std::fs::read(primary).unwrap(), b"damaged primary");
+        assert_eq!(std::fs::read(backup).unwrap(), b"damaged backup");
+    }
 
     #[test]
     fn safe_join_rejects_escape() {

@@ -1,5 +1,24 @@
+import type { ThemePack } from './api';
 import { monet, ink, mix } from './color';
-export type Style = 'flat' | 'monet' | 'amoled' | 'catppuccin' | 'dracula' | 'custom';
+export const SIGNATURE_THEMES = {
+  'melon-ice': {
+    name: 'Арбузный лёд', sub: 'Мята и коралл', action: '#fd9587', radius: 11,
+    palette: { bg: '#101719', sbg: '#0c1214', s1: '#182224', s2: '#1e2d2e', s3: '#2c3d3d', on: '#eaf3ef', onv: '#a3b7b2', ln: '#2b3a3b', pri: '#92d5bd' },
+  },
+  'the-end': {
+    name: 'Край', sub: 'Уголь и аметист', action: '#cabbf0', radius: 4,
+    palette: { bg: '#16151b', sbg: '#121116', s1: '#1d1b24', s2: '#252330', s3: '#322e40', on: '#eeebf7', onv: '#b5adc5', ln: '#35303f', pri: '#cabbf0' },
+  },
+  campfire: {
+    name: 'У костра', sub: 'Зола и янтарь', action: '#f0b575', radius: 15,
+    palette: { bg: '#201915', sbg: '#1a1412', s1: '#2a201b', s2: '#352820', s3: '#4c372a', on: '#f7ede3', onv: '#c9ae99', ln: '#463328', pri: '#f0b575' },
+  },
+} as const;
+
+export type SignatureStyle = keyof typeof SIGNATURE_THEMES;
+export type Style = 'flat' | 'monet' | 'amoled' | 'catppuccin' | 'dracula' | 'custom' | SignatureStyle;
+export const isSignatureStyle = (style: string): style is SignatureStyle =>
+  Object.prototype.hasOwnProperty.call(SIGNATURE_THEMES, style);
 export type Roles = Record<string, string>;
 
 /** Полностью своя тема: цвета, размеры текста/кнопок и ширина сайдбара. */
@@ -172,9 +191,13 @@ export const softOf = (style: Style, custom?: CustomTheme | null): boolean =>
 
 /** Приводит строку из конфига к известной теме. */
 export const normStyle = (v: string): Style =>
-  v === 'monet' || v === 'amoled' || v === 'catppuccin' || v === 'dracula' || v === 'custom'
+  isSignatureStyle(v) || v === 'monet' || v === 'amoled' || v === 'catppuccin' || v === 'dracula' || v === 'custom'
     ? v
     : 'flat';
+
+/** The three signature themes are not part of the experimental theme engine. */
+export const visibleStyle = (style: string, experimental: boolean): Style =>
+  experimental || isSignatureStyle(style) ? normStyle(style) : 'flat';
 
 /** Плоские темы: базовая палитра + акцент пользователя. */
 function plain(base: Roles, accent: string): Roles {
@@ -271,6 +294,11 @@ export function getRoles(
   if (style === 'catppuccin') return catppuccin(dark);
   if (style === 'dracula') return dracula(dark);
   if (style === 'amoled') return plain(AMOLED, accent);
+  if (isSignatureStyle(style)) {
+    const { palette, action } = SIGNATURE_THEMES[style];
+    const roles = plain(palette, palette.pri);
+    return { ...roles, ter: action, play: action, onplay: ink(action) };
+  }
   return plain(dark ? FLAT_DARK : FLAT_LIGHT, accent);
 }
 
@@ -283,12 +311,16 @@ export function applyTheme(
 ) {
   const r = getRoles(style, dark, accent, custom);
   for (const k in r) el.style.setProperty('--' + k, r[k]);
+  if (!isSignatureStyle(style)) {
+    el.style.removeProperty('--play');
+    el.style.removeProperty('--onplay');
+  }
   el.dataset.v = softOf(style, custom) ? 'b' : 'a';
   // Стиль темы отдельным атрибутом: Monet и классика отличаются не только цветом.
   el.dataset.style = style === 'catppuccin' || style === 'dracula' ? 'monet' : style;
   // Нативные поля, datalist и скроллбары должны следовать тёмной/светлой теме,
   // иначе WebView2 рисует их светлыми независимо от палитры.
-  el.style.colorScheme = dark ? 'dark' : 'light';
+  el.style.colorScheme = dark || isSignatureStyle(style) ? 'dark' : 'light';
   if (style === 'custom') {
     const c = normCustom(custom);
     el.dataset.custom = '1';
@@ -307,4 +339,17 @@ export function applyTheme(
       el.style.removeProperty(k);
     }
   }
+}
+
+export function customFromTheme(t: ThemePack): CustomTheme {
+  const c: CustomTheme = { ...DEFAULT_CUSTOM };
+  const roles = ['bg', 'sbg', 's1', 's2', 's3', 'on', 'onv', 'ln', 'pri', 'sec', 'ter'] as const;
+  for (const r of roles) {
+    const v = t.colors[r];
+    if (typeof v === 'string' && /^#[0-9a-f]{6}$/i.test(v)) c[r] = v;
+  }
+  c.font = t.font || '';
+  c.radius = t.radius;
+  c.soft = !!t.soft;
+  return normCustom(c);
 }

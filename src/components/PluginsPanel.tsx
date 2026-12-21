@@ -1,5 +1,5 @@
 // Экспериментальные: Python-плагины, их панели и источники каталога.
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
 import {
   api,
@@ -9,6 +9,8 @@ import {
   type PluginPreview,
 } from '../lib/api';
 import { useT } from '../lib/i18n';
+import { onPluginEvent } from '../lib/events';
+import { clearPluginLogs, refreshPluginLogs } from '../lib/pluginUiState';
 import { askConfirm, useStore } from '../store';
 import { Toggle } from './Controls';
 import { PluginFrame } from './PluginFrame';
@@ -27,6 +29,21 @@ export function PluginsPanel() {
   const [busy, setBusy] = useState(false);
   const [selected, setSelected] = useState<PluginPanel | null>(null);
   const [content, setContent] = useState<PluginPanelContent | null>(null);
+  const epoch = useRef(0);
+  const registryEpoch = useRef(0);
+  const selection = useRef<PluginPanel | null>(null);
+  const closePanel = useCallback(() => {
+    ++epoch.current;
+    selection.current = null;
+    setSelected(null);
+    setContent(null);
+    setPanelBusy(false);
+  }, []);
+  const dropOwner = (owner: string) => {
+    if (selection.current?.plugin === owner) closePanel();
+    setPanels((list) => list.filter((p) => p.plugin !== owner));
+  };
+  useEffect(() => { if (!enabled) closePanel(); return () => { ++epoch.current; }; }, [enabled, closePanel]);
   const [panelBusy, setPanelBusy] = useState(false);
   const [preview, setPreview] = useState<PluginPreview | null>(null);
   const [previewPath, setPreviewPath] = useState('');
@@ -36,29 +53,49 @@ export function PluginsPanel() {
   const filteredLogs = logs.filter((l) => logLevel === 'all' || l.level === logLevel);
 
   const load = useCallback(async () => {
-    try {
-      const [p, pn, src] = await Promise.all([
-        api.pluginsList(),
-        api.pluginPanels(),
-        api.pluginSources(),
-      ]);
-      setPlugins(p);
-      setPanels(pn);
-      setSources(src);
-    } catch (e) {
-      useStore.getState().toastMsg(String(e));
-    }
-  }, []);
+    const request = ++registryEpoch.current;
+    // The panel registry is authoritative even when another settings list fails.
+    const read = async <T,>(readList: () => Promise<T>, apply: (list: T) => void) => {
+      try {
+        const list = await readList();
+        if (registryEpoch.current === request) apply(list);
+      } catch (e) {
+        if (registryEpoch.current === request) useStore.getState().toastMsg(String(e));
+      }
+    };
+    await Promise.all([
+      read(api.pluginsList, setPlugins),
+      read(api.pluginSources, setSources),
+      read(api.pluginPanels, (list) => {
+        const active = selection.current;
+        if (active && !list.some((p) => p.id === active.id && p.plugin === active.plugin)) {
+          closePanel();
+        }
+        setPanels(list);
+      }),
+    ]);
+  }, [closePanel]);
 
   useEffect(() => {
-    void load();
+    if (enabled) void load();
+    return () => { ++registryEpoch.current; };
   }, [load, enabled]);
 
   useEffect(() => {
-    void api
-      .pluginLogs()
-      .then((list) => useStore.getState().set({ pluginLogs: list }))
-      .catch(() => {});
+    if (!enabled) return;
+    let active = true;
+    let cleanup: (() => void) | undefined;
+    void onPluginEvent((event) => {
+      if (active && event.event === 'plugins.changed') void load();
+    }).then((unlisten) => {
+      if (!active) unlisten();
+      else cleanup = unlisten;
+    }).catch(() => undefined);
+    return () => { active = false; cleanup?.(); };
+  }, [enabled, load]);
+
+  useEffect(() => {
+    void refreshPluginLogs().catch(() => {});
   }, []);
 
   const install = async () => {
@@ -98,8 +135,7 @@ export function PluginsPanel() {
 
   const refreshLogs = async () => {
     try {
-      const list = await api.pluginLogs();
-      useStore.getState().set({ pluginLogs: list });
+      await refreshPluginLogs();
     } catch (e) {
       useStore.getState().toastMsg(String(e));
     }
@@ -107,8 +143,7 @@ export function PluginsPanel() {
 
   const clearLogs = async () => {
     try {
-      await api.pluginLogsClear();
-      useStore.getState().set({ pluginLogs: [] });
+      await clearPluginLogs();
     } catch (e) {
       useStore.getState().toastMsg(String(e));
     }
@@ -140,6 +175,7 @@ export function PluginsPanel() {
   const toggle = async (p: PluginInfo, on: boolean) => {
     try {
       await api.pluginSetEnabled(p.id, on);
+      if (!on) dropOwner(p.id);
       await load();
     } catch (e) {
       useStore.getState().toastMsg(String(e));
@@ -156,6 +192,7 @@ export function PluginsPanel() {
     if (!ok) return;
     try {
       await api.pluginUninstall(p.id);
+      dropOwner(p.id);
       await load();
     } catch (e) {
       useStore.getState().toastMsg(String(e));
@@ -163,16 +200,18 @@ export function PluginsPanel() {
   };
 
   const renderPanel = async (p: PluginPanel) => {
+    const request = ++epoch.current;
+    selection.current = p;
     setSelected(p);
     setContent(null);
     setPanelBusy(true);
     try {
       const c = await api.pluginPanelRender(p.plugin, p.id);
-      setContent(c);
+      if (epoch.current === request) setContent(c);
     } catch (e) {
-      setContent({ error: String(e) });
+      if (epoch.current === request) setContent({ error: String(e) });
     } finally {
-      setPanelBusy(false);
+      if (epoch.current === request) setPanelBusy(false);
     }
   };
 
@@ -259,7 +298,7 @@ export function PluginsPanel() {
                 {panels.map((p) => (
                   <button
                     key={`${p.plugin}:${p.id}`}
-                    className={'plugin-panel-card' + (selected?.id === p.id ? ' on' : '')}
+                    className={'plugin-panel-card' + (selected?.id === p.id && selected.plugin === p.plugin ? ' on' : '')}
                     onClick={() => void renderPanel(p)}
                   >
                     <b>{p.title || p.id}</b>
@@ -275,7 +314,7 @@ export function PluginsPanel() {
               <div className="row g8" style={{ alignItems: 'center', marginBottom: 8 }}>
                 <b style={{ flex: 1 }}>{selected.title || selected.id}</b>
                 <span className="hint">{selected.plugin}</span>
-                <button className="btn sm" onClick={() => { setSelected(null); setContent(null); }}>
+                <button className="btn sm" onClick={closePanel}>
                   {t('Закрыть')}
                 </button>
               </div>
@@ -283,9 +322,11 @@ export function PluginsPanel() {
               {content?.error && <div className="plugin-error">{content.error}</div>}
               {content?.html && (
                 <PluginFrame
+                  key={JSON.stringify([selected.plugin, selected.id])}
                   plugin={selected.plugin}
                   panel={selected.id}
                   content={content}
+                  onClose={closePanel}
                   title={selected.title || selected.id}
                   className="plugin-frame"
                   defaultHeight={selected.height ?? 520}

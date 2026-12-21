@@ -13,7 +13,7 @@ export const PLURALS_AUTO: Record<string, Partial<Record<string, [string, string
     ky: ['{n} жаңыртуу', '{n} жаңыртуулар', '{n} жаңыртуулар'],
     lt: ['{n} atnaujinimas', '{n} atnaujinimai', '{n} atnaujinimai'],
     lv: ['{n} atjauninājums', '{n} atjauninājumi', '{n} atjauninājumi'],
-    iu: ['ᓄᑖᙳᕆᐊᖅᑎᑕᐅᓯᒪᔪᑦ', 'ᓄᑖᙳᕆᐊᖅᑎᑕᐅᓯᒪᔪᑦ', 'ᓄᑖᙳᕆᐊᖅᑎᑕᐅᓯᒪᔪᑦ'],
+    iu: ['{n} ᓄᑖᙳᕆᐊᖅᑎᑕᐅᓯᒪᔪᑦ', '{n} ᓄᑖᙳᕆᐊᖅᑎᑕᐅᓯᒪᔪᑦ', '{n} ᓄᑖᙳᕆᐊᖅᑎᑕᐅᓯᒪᔪᑦ'],
     kk: ['{n} жаңарту', '{n} жаңартулар', '{n} жаңартулар'],
     ka: ['{n} განახლება', '{n} განახლებები', '{n} განახლებები'],
   },

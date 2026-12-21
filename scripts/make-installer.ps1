@@ -51,6 +51,51 @@ if ((Test-Path $langDst) -and (Test-Path $langSrc)) {
 $outDir = Join-Path $root 'src-tauri\target\release\bundle\arbuz'
 New-Item -ItemType Directory -Force $outDir | Out-Null
 
+# Small stable entry point. Build without Python/WebView2 dependencies, and
+# statically link the CRT so older installations can migrate in-place.
+$shim = Join-Path $outDir 'arbuz-entry.exe'
+# Preserve PE version and the icon even for existing shortcuts whose icon
+# source is the root EXE itself. The MSVC build already requires Windows SDK.
+$rcTool = (Get-Command rc.exe -ErrorAction SilentlyContinue).Source
+if (-not $rcTool) {
+  $kit = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+  $rcTool = Get-ChildItem (Join-Path $kit '*\x64\rc.exe') -ErrorAction SilentlyContinue |
+    Sort-Object FullName -Descending | Select-Object -ExpandProperty FullName -First 1
+}
+if (-not $rcTool) { throw 'Windows SDK resource compiler (rc.exe) was not found' }
+$ico = (Join-Path $root 'installer\icon.ico').Replace('\','\\')
+$quadRc = "$quad".Replace('.',',')
+$entryRc = Join-Path $outDir 'arbuz-entry.rc'
+$entryRes = Join-Path $outDir 'arbuz-entry.res'
+@"
+1 ICON "$ico"
+1 VERSIONINFO
+FILEVERSION $quadRc
+PRODUCTVERSION $quadRc
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "FileDescription", "Arbuz Launcher"
+      VALUE "FileVersion", "$version"
+      VALUE "ProductName", "Arbuz Launcher"
+      VALUE "ProductVersion", "$version"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
+"@ | Set-Content -LiteralPath $entryRc -Encoding Unicode
+& $rcTool /nologo /fo $entryRes $entryRc
+if ($LASTEXITCODE -ne 0) { throw 'Entry-point resources did not compile' }
+& rustc --edition=2021 -C opt-level=s -C panic=abort -C target-feature=+crt-static -C "link-arg=$entryRes" (Join-Path $root 'installer\entry.rs') -o $shim
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $shim -PathType Leaf)) { throw 'Launcher entry point build failed' }
+
 Write-Host "makensis: $makensis"
 Write-Host "version:  $version ($quad)"
 

@@ -31,29 +31,37 @@ export function SyncTab({ inst }: { inst: Instance }) {
   const s = useStore();
   const t = useT();
   const sync = s.config.sync ?? EMPTY;
-  const [options, setOptions] = useState<Record<string, string> | null>(null);
+  const masterAvailable = sync.master !== '' && s.instances.some(i => i.id === sync.master);
+  const unavailable = sync.master !== '' && !masterAvailable;
+  const [loaded, setOptions] = useState<{master:string; keys: Record<string,string>} | {master:string; error:string} | null>(null);
+  const [attempt, retry] = useState(0);
+  const result = loaded?.master === sync.master ? loaded : null;
+  const options = result && 'keys' in result ? result.keys : null;
   const [filter, setFilter] = useState('');
 
-  const setSync = (patch: Partial<SyncSettings>) =>
-    useStore.getState().setConfig({ ...s.config, sync: { ...sync, ...patch } });
+  const setSync = (patch: Partial<SyncSettings>) => {
+    const current = useStore.getState();
+    current.setConfig({ ...current.config, sync: { ...(current.config.sync ?? EMPTY), ...patch } });
+  };
 
   // Ключи главного профиля подгружаем при смене мастера.
   useEffect(() => {
-    if (!sync.master) {
+    if (!masterAvailable) {
       setOptions(null);
       return;
     }
     let alive = true;
+    setOptions(null);
     void api
-      .syncMasterOptions()
+      .syncMasterOptions(sync.master)
       .then((o) => {
-        if (alive) setOptions(o);
+        if (alive) setOptions({master:sync.master, keys:o});
       })
-      .catch((e) => useStore.getState().toastMsg(String(e)));
+      .catch((e) => { if (alive) setOptions({master:sync.master,error:String(e)}); });
     return () => {
       alive = false;
     };
-  }, [sync.master]);
+  }, [sync.master, masterAvailable, attempt]);
 
   const keys = useMemo(() => Object.keys(options ?? {}).sort(), [options]);
   const shown = useMemo(() => {
@@ -77,42 +85,53 @@ export function SyncTab({ inst }: { inst: Instance }) {
 
   return (
     <div style={{ maxWidth: 720 }}>
-      <label className="l">{t('Главный профиль')}</label>
-      <select
+      <label className="l" htmlFor="sync-master">{t('Главный профиль')}</label>
+      <select id="sync-master"
         value={sync.master}
-        onChange={(e) => setSync({ master: e.target.value, keys: [] })}
+        onChange={(e) => setSync({ master: e.target.value, keys: [],
+          ...(unavailable || !e.target.value ? { serversDat: false } : {}) })}
       >
         <option value="">{t('Не выбран')}</option>
+        {unavailable && <option value={sync.master} disabled>{t('Главный профиль недоступен')}</option>}
         {s.instances.map((i) => (
           <option key={i.id} value={i.id}>
-            {i.name === inst.name ? i.name : i.name}
+            {i.name}
           </option>
         ))}
       </select>
-      <div className="hint" style={{ marginTop: 6 }}>
-        {t('Настройки берутся из главного профиля и подмешиваются в остальные перед запуском. Этот профиль: {name}.', {
-          name: sync.master === inst.id ? t('главный') : t('получатель'),
-        })}
-      </div>
+      {unavailable ? <p role="status">{t('Главный профиль недоступен. Выберите другой профиль или отключите синхронизацию.')}</p> : (
+        <div className="hint" style={{ marginTop: 6 }}>
+          {masterAvailable
+            ? t('Настройки берутся из главного профиля и подмешиваются в остальные перед запуском. Этот профиль: {name}.', {
+                name: sync.master === inst.id ? t('главный') : t('получатель'),
+              })
+            : t('Синхронизация выключена: главный профиль не выбран.')}
+        </div>
+      )}
 
       <div className="sw" style={{ marginTop: 14 }}>
         <div>
           <b style={{ fontWeight: 500 }}>{t('Список серверов (servers.dat)')}</b>
           <div className="hint">{t('Переносить список серверов главного профиля; исходный файл сохраняется один раз как servers.dat.bak-sync')}</div>
         </div>
-        <Toggle label={t('Список серверов (servers.dat)')} on={sync.serversDat} onClick={() => setSync({ serversDat: !sync.serversDat })} />
+        <Toggle label={t('Список серверов (servers.dat)')} on={masterAvailable && sync.serversDat} disabled={!masterAvailable} onClick={() => setSync({ serversDat: !sync.serversDat })} />
       </div>
 
-      {sync.master && (
+      {masterAvailable && (
         <>
           <label className="l" style={{ marginTop: 18 }}>
             {t('Общие ключи options.txt')}
           </label>
-          {!options ? (
+          {result && 'error' in result ? (
+            <div className="panel" role="alert">
+              {t('Не удалось прочитать options.txt')}: {result.error}{' '}
+              <button className="btn sm" onClick={() => retry(n => n + 1)}>{t('Повторить')}</button>
+            </div>
+          ) : !options ? (
             <div className="hint">{t('Загрузка…')}</div>
           ) : keys.length === 0 ? (
             <div className="hint">
-              {t('В главном профиле нет options.txt — запустите его хотя бы раз.')}
+              {t('В главном профиле пока нет ключей options.txt для синхронизации.')}
             </div>
           ) : (
             <>
@@ -136,11 +155,10 @@ export function SyncTab({ inst }: { inst: Instance }) {
               />
               <div className="panel" style={{ padding: '6px 12px', maxHeight: 340, overflowY: 'auto' }}>
                 {shown.map((k) => (
-                  <div
+                  <label
                     key={k}
                     className="row"
                     style={{ justifyContent: 'space-between', alignItems: 'center', padding: '5px 0', cursor: 'pointer' }}
-                    onClick={() => toggleKey(k)}
                   >
                     <div style={{ minWidth: 0 }}>
                       <div style={{ fontFamily: 'ui-monospace,monospace', fontSize: 12.5 }}>{k}</div>
@@ -148,10 +166,9 @@ export function SyncTab({ inst }: { inst: Instance }) {
                         {(options[k] ?? '').slice(0, 60) || '—'}
                       </div>
                     </div>
-                    <div className={'ck' + (sync.keys.includes(k) ? ' on' : '')} style={{ padding: 0 }}>
-                      <i style={{ borderRadius: 3 }} />
-                    </div>
-                  </div>
+                    <input type="checkbox" aria-label={k} checked={sync.keys.includes(k)} onChange={() => toggleKey(k)}
+                      style={{ width: 16, height: 16, flex: 'none', accentColor: 'var(--pri)', cursor: 'pointer' }} />
+                  </label>
                 ))}
               </div>
               <div className="hint" style={{ marginTop: 8 }}>

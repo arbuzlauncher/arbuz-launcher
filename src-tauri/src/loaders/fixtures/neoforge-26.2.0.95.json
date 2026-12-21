@@ -1,0 +1,39 @@
+{
+  "spec": 1,
+  "profile": "NeoForge",
+  "version": "neoforge-26.2.0.95",
+  "minecraft": "26.2",
+  "data": {
+    "PATCHED": {
+      "client": "[net.neoforged:minecraft-client-patched:26.2.0.95]",
+      "server": "[net.neoforged:minecraft-server-patched:26.2.0.95]"
+    }
+  },
+  "processors": [
+    {
+      "args": [
+        "--task",
+        "PROCESS_MINECRAFT_JAR",
+        "--no-mod-manifest",
+        "--input",
+        "{MINECRAFT_JAR}",
+        "--output",
+        "{PATCHED}",
+        "--extract-libraries-to",
+        "{ROOT}/libraries/",
+        "--apply-patches",
+        "{BINPATCH}"
+      ]
+    }
+  ],
+  "libraries": [
+    {
+      "name": "net.neoforged:neoforge:26.2.0.95:universal",
+      "downloads": {
+        "artifact": {
+          "path": "net/neoforged/neoforge/26.2.0.95/neoforge-26.2.0.95-universal.jar"
+        }
+      }
+    }
+  ]
+}

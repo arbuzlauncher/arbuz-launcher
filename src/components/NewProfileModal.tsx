@@ -1,11 +1,12 @@
 // Маленькое окно создания профиля: имя и выбор версии (релиз/снапшот/любая).
-import { useState } from 'react';
+import { useRef, useState } from 'react';
+import { useDialogFocus } from '../lib/dialog-focus';
 import { createPortal } from 'react-dom';
 import { api } from '../lib/api';
 import { BUILTIN_ICONS } from '../lib/builtin';
 import { useT } from '../lib/i18n';
 import { VERSION_GROUPS } from '../lib/versions';
-import { saveInstance, useStore } from '../store';
+import { refreshVersionCatalog, saveInstance, useStore } from '../store';
 
 export function NewProfileModal({ open, onClose }: { open: boolean; onClose: () => void }) {
   const t = useT();
@@ -14,17 +15,25 @@ export function NewProfileModal({ open, onClose }: { open: boolean; onClose: () 
   const [version, setVersion] = useState('');
   const [busy, setBusy] = useState(false);
 
+  const pending = useRef(false);
+  const dialog = useRef<HTMLDivElement>(null);
+  const dismiss = () => { if (!pending.current) onClose(); };
+  useDialogFocus(dialog, open, dismiss);
   if (!open) return null;
 
   const latestRelease = s.versions.find((v) => v.kind === 'release')?.id ?? '';
   const latestSnapshot = s.versions.find((v) => v.kind === 'snapshot')?.id ?? '';
-  const picked = version || latestRelease;
+  const picked = version || latestRelease || s.versions[0]?.id || '';
+  const available = !!picked && s.versions.some(v => v.id === picked);
+  const canCreate = available && s.versionCatalog !== 'loading';
 
   const create = async () => {
+    if (pending.current || !canCreate) return;
+    pending.current = true;
     setBusy(true);
     try {
       const nm = name.trim() || t('Новый профиль {n}', { n: s.instances.length + 1 });
-      const inst = await api.createInstance(nm, picked || null, 'vanilla');
+      const inst = await api.createInstance(nm, picked, 'vanilla');
       const preset = BUILTIN_ICONS.length
         ? BUILTIN_ICONS[Math.floor(Math.random() * BUILTIN_ICONS.length)].id
         : null;
@@ -37,6 +46,7 @@ export function NewProfileModal({ open, onClose }: { open: boolean; onClose: () 
     } catch (e) {
       useStore.getState().toastMsg(String(e));
     } finally {
+      pending.current = false;
       setBusy(false);
     }
   };
@@ -45,15 +55,16 @@ export function NewProfileModal({ open, onClose }: { open: boolean; onClose: () 
     <div
       className="ov"
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget) dismiss();
       }}
     >
-      <div className="mod np-mod">
+      <div ref={dialog} role="dialog" aria-modal="true" aria-label={t('Новый профиль')} aria-busy={busy} tabIndex={-1} className="mod np-mod">
         <div className="r">
           <h2>{t('Новый профиль')}</h2>
 
           <label className="l">{t('Название')}</label>
           <input
+            disabled={busy}
             type="text"
             value={name}
             onChange={(e) => setName(e.target.value)}
@@ -64,7 +75,8 @@ export function NewProfileModal({ open, onClose }: { open: boolean; onClose: () 
           <div className="np-quick">
             <button
               type="button"
-              className={'np-card' + (picked === latestRelease ? ' on' : '')}
+              disabled={busy || !latestRelease}
+              className={'np-card' + (latestRelease && picked === latestRelease ? ' on' : '')}
               onClick={() => setVersion(latestRelease)}
             >
               <b>{t('Последняя версия')}</b>
@@ -72,7 +84,8 @@ export function NewProfileModal({ open, onClose }: { open: boolean; onClose: () 
             </button>
             <button
               type="button"
-              className={'np-card' + (picked === latestSnapshot ? ' on' : '')}
+              disabled={busy || !latestSnapshot}
+              className={'np-card' + (latestSnapshot && picked === latestSnapshot ? ' on' : '')}
               onClick={() => setVersion(latestSnapshot)}
             >
               <b>{t('Последний снапшот')}</b>
@@ -80,8 +93,28 @@ export function NewProfileModal({ open, onClose }: { open: boolean; onClose: () 
             </button>
           </div>
 
-          <select value={picked} onChange={(e) => setVersion(e.target.value)}>
-            {!s.versions.some((v) => v.id === picked) && <option value={picked}>{picked}</option>}
+          {s.versionCatalog === 'loading' && <p role="status" className="hint">{t('Загрузка версий…')}</p>}
+          {(s.versionCatalog === 'error' || (s.versionCatalog === 'ready' && !s.versions.length)) && (
+            <div className="row g8">
+              <span role="alert">{s.versionCatalogError ?? t('Список версий пуст')}</span>
+              <button type="button" className="btn sm" disabled={busy} onClick={() => void refreshVersionCatalog()}>{t('Повторить')}</button>
+            </div>
+          )}
+          {s.versionCatalog === 'ready' && s.versions.length > 0 && (
+            <div className="row g8">
+              {!latestRelease && <span className="hint">{t('Официальные версии пока недоступны')}</span>}
+              <button type="button" className="btn sm" disabled={busy} onClick={() => {
+                // Refresh must not silently change the target that the user sees.
+                if (picked) setVersion(picked);
+                void refreshVersionCatalog();
+              }}>{t(!latestRelease ? 'Повторить' : 'Обновить список версий')}</button>
+            </div>
+          )}
+          {version && !available && s.versionCatalog !== 'loading' && (
+            <p role="alert">{t('Выбранная версия {v} недоступна. Выберите другую версию.', { v: version })}</p>
+          )}
+          <select disabled={busy || !s.versions.length} value={picked} onChange={(e) => setVersion(e.target.value)}>
+            {!available && <option value={picked} disabled>{picked}</option>}
             {VERSION_GROUPS.map(([kind, label]) => {
               const list = s.versions.filter((v) => v.kind === kind);
               if (list.length === 0) return null;
@@ -98,10 +131,10 @@ export function NewProfileModal({ open, onClose }: { open: boolean; onClose: () 
           </select>
 
           <div className="row g8" style={{ marginTop: 18 }}>
-            <button className="btn pr" disabled={busy || !picked} onClick={() => void create()}>
-              {t('Создать профиль')}
+            <button className="btn pr" disabled={busy || !canCreate} onClick={() => void create()}>
+              {busy ? t('Создаём профиль…') : t('Создать профиль')}
             </button>
-            <button className="btn" onClick={onClose}>
+            <button className="btn" disabled={busy} onClick={dismiss}>
               {t('Отмена')}
             </button>
           </div>

@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { api, type Loader, type PackPlan, type PlanItem } from '../lib/api';
+import { useDialogFocus } from '../lib/dialog-focus';
 import { useT } from '../lib/i18n';
 import { LOADER_LABEL } from '../lib/labels';
-import { applyInstance, mergePendingInstanceEdits, useStore } from '../store';
+import { applyInstanceIcon, refreshInstances, useStore } from '../store';
 
 const LOADERS: Loader[] = ['fabric', 'neoforge', 'forge', 'quilt'];
 
@@ -18,18 +19,15 @@ export function AiPackModal({ open, onClose }: { open: boolean; onClose: () => v
   const t = useT();
   const versions = useStore((s) => s.versions);
   const enabled = useStore((s) => s.config.aiBuilder);
-  const cfgLimit = useStore((s) => s.config.aiPackLimit);
-  const cfgSource = useStore((s) => s.config.aiPackSource);
   const cfgModel = useStore((s) => s.config.aiPackModel);
   const cfgProvider = useStore((s) => s.config.aiProvider);
 
-  const [phase, setPhase] = useState<'form' | 'plan' | 'build'>('form');
+  const [phase, setPhase] = useState<'form' | 'plan' | 'build' | 'incomplete'>('form');
   const [prompt, setPrompt] = useState('');
   const [mc, setMc] = useState('');
   const [loader, setLoader] = useState<Loader>('fabric');
   const [limit, setLimit] = useState('');
   const [source, setSource] = useState('');
-  const [model, setModel] = useState('');
   const [models, setModels] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -41,6 +39,24 @@ export function AiPackModal({ open, onClose }: { open: boolean; onClose: () => v
   const [total, setTotal] = useState(0);
   const [cur, setCur] = useState('');
   const [fails, setFails] = useState<string[]>([]);
+  const [target, setTarget] = useState<string | null>(null);
+  const [remaining, setRemaining] = useState<PlanItem[]>([]);
+  const working = useRef(false);
+  const dialog = useRef<HTMLDivElement>(null);
+  const field = useId();
+  const visible = open && enabled;
+  const dismiss = () => {
+    if (!working.current && !busy && phase !== 'build' && phase !== 'incomplete') onClose();
+  };
+  useDialogFocus(dialog, visible, dismiss);
+  // Phase changes replace controls. Keep the focus inside even when a focused
+  // submit button is removed or the progress screen has no focusable control.
+  useLayoutEffect(() => {
+    const panel = dialog.current;
+    if (visible && panel && !panel.contains(document.activeElement)) {
+      (panel.querySelector<HTMLElement>('[data-dialog-initial]') ?? panel).focus({ preventScroll: true });
+    }
+  }, [visible, phase]);
 
   useEffect(() => {
     if (open) return;
@@ -48,24 +64,30 @@ export function AiPackModal({ open, onClose }: { open: boolean; onClose: () => v
     setPlan(null);
     setErr(null);
     setFails([]);
+    setTarget(null);
+    setRemaining([]);
     setDone(0);
     setTotal(0);
     setCur('');
   }, [open]);
 
-  // Открыли окно — берём лимит, источник и модель из настроек (их же можно поменять здесь).
+  // Preferences seed a fresh draft once per opening, not on model changes.
   useEffect(() => {
-    if (!open) return;
-    setLimit(cfgLimit > 0 ? String(cfgLimit) : '');
-    setSource(cfgSource);
-    setModel(cfgModel);
-    void api
-      .aiModels()
-      .then(setModels)
-      .catch(() => {});
-  }, [open, cfgLimit, cfgSource, cfgModel, cfgProvider]);
+    if (!visible) return;
+    const cfg = useStore.getState().config;
+    setLimit(cfg.aiPackLimit > 0 ? String(cfg.aiPackLimit) : '');
+    setSource(cfg.aiPackSource);
+  }, [visible]);
 
-  if (!open || !enabled) return null;
+  useEffect(() => {
+    if (!visible) return;
+    let active = true;
+    setModels([]);
+    void api.aiModels().then(list => { if (active) setModels(list); }).catch(() => {});
+    return () => { active = false; };
+  }, [visible, cfgProvider]);
+
+  if (!visible) return null;
 
   const releases = versions.filter((v) => v.kind === 'release').slice(0, 80);
 
@@ -74,10 +96,12 @@ export function AiPackModal({ open, onClose }: { open: boolean; onClose: () => v
   const chosen = picked(all);
 
   const makePlan = async () => {
+    if (working.current) return;
     if (prompt.trim().length < 4) {
       setErr(t('Опишите сборку хотя бы одним предложением'));
       return;
     }
+    working.current = true;
     setBusy(true);
     setErr(null);
     try {
@@ -90,7 +114,7 @@ export function AiPackModal({ open, onClose }: { open: boolean; onClose: () => v
         loader,
         lim,
         source || null,
-        model || null,
+        cfgModel || null,
       );
       setPlan(p);
       setName(p.name);
@@ -100,63 +124,76 @@ export function AiPackModal({ open, onClose }: { open: boolean; onClose: () => v
     } catch (e) {
       setErr(String(e));
     } finally {
+      working.current = false;
       setBusy(false);
     }
   };
 
+  const openTarget = (id: string) => {
+    useStore.getState().set({ view: 'p', sel: id, sec: 'g' });
+    onClose();
+  };
+
   const build = async () => {
-    if (!plan) return;
-    const items = chosen;
+    if (!plan || working.current) return;
+    working.current = true;
+    const items = target ? remaining : chosen;
+    const completedBefore = chosen.length - items.length;
+    const profile = name.trim() || t('Новая сборка');
+    let id = target;
+    let attempted = 0;
+    const retry: PlanItem[] = [];
     setPhase('build');
     setErr(null);
     setFails([]);
-    setDone(0);
-    setTotal(items.length);
+    setDone(completedBefore);
+    setTotal(chosen.length);
     setCur('');
     try {
-      const profile = name.trim() || t('Новая сборка');
-      const inst = await api.createInstance(profile, plan.mcVersion, plan.loader as Loader);
-      useStore.getState().set({ instances: [...useStore.getState().instances, inst], sel: inst.id });
-
-      let n = 0;
+      if (!id) {
+        const inst = await api.createInstance(profile, plan.mcVersion, plan.loader as Loader);
+        id = inst.id;
+        setTarget(id);
+        const st = useStore.getState();
+        st.set({ instances: [...st.instances.filter(i => i.id !== id), inst] });
+      }
       for (const it of items) {
         setCur(it.title);
         try {
-          await api.installCatalogItem(inst.id, it.source, it.id, it.kind, null);
+          await api.installCatalogItem(id, it.source, it.id, it.kind, null);
         } catch (e) {
-          setFails((f) => [...f, `${it.title} — ${String(e)}`]);
+          retry.push(it);
+          setFails((f) => [...f, it.title + ': ' + String(e)]);
         }
-        n += 1;
-        setDone(n);
+        ++attempted;
+        setDone(completedBefore + attempted - retry.length);
       }
-      setCur('');
-
-      const icon = plan.mods.find((m) => m.iconUrl)?.iconUrl ?? items.find((i) => i.iconUrl)?.iconUrl;
+      setRemaining(retry);
+      if (retry.length) {
+        setPhase('incomplete');
+        return;
+      }
+      // Never publish the planned manifest as if failed downloads succeeded.
+      await api.savePackInfo(id, {
+        name: profile, version: '1.0.0', author: '', summary: plan.summary, description: desc, icon: null,
+      });
+      const icon = chosen.find(i => i.iconUrl)?.iconUrl;
       if (icon) {
-        try {
-          applyInstance(await api.setInstanceIconUrl(inst.id, icon));
-        } catch {}
+        try { applyInstanceIcon(await api.setInstanceIconUrl(id, icon)); } catch { /* optional artwork */ }
       }
-      try {
-        await api.savePackInfo(inst.id, {
-          name: profile,
-          version: '1.0.0',
-          author: '',
-          summary: plan.summary,
-          description: desc,
-          icon: null,
-        });
-      } catch {}
-
-      const fresh = await api.listInstances().catch(() => null);
+      await refreshInstances().catch(() => {});
       const st = useStore.getState();
-      if (fresh) st.set({ instances: mergePendingInstanceEdits(fresh) });
-      st.set({ view: 'p', sel: inst.id, sec: 'g' });
       st.toastMsg(t('Сборка готова: {name}', { name: profile }));
-      onClose();
+      openTarget(id);
     } catch (e) {
+      // If the profile already exists, keep using it on retry, including when
+      // only saving the manifest failed. Never recreate the profile or its successful files.
+      setRemaining([...retry, ...items.slice(attempted)]);
       setErr(String(e));
-      setPhase('plan');
+      setPhase(id ? 'incomplete' : 'plan');
+    } finally {
+      setCur('');
+      working.current = false;
     }
   };
 
@@ -195,20 +232,22 @@ export function AiPackModal({ open, onClose }: { open: boolean; onClose: () => v
     <div
       className="ov"
       onClick={(e) => {
-        if (e.target === e.currentTarget && phase !== 'build') onClose();
+        if (e.target === e.currentTarget) dismiss();
       }}
     >
-      <div className="mod ai-mod">
+      <div ref={dialog} className="mod ai-mod" role="dialog" aria-modal="true"
+        aria-labelledby={field + '-title'} aria-busy={busy || phase === 'build'} tabIndex={-1}>
         <div className="r">
           {phase === 'form' && (
             <>
-              <h2>{t('ИИ-сборка')}</h2>
+              <h2 id={field + '-title'}>{t('ИИ-сборка')}</h2>
               <p className="hint" style={{ marginBottom: 12 }}>
                 {t('Опишите сборку словами — ассистент подберёт моды, ресурс-паки и шейдеры и поставит их в новый профиль.')}
               </p>
 
-              <label className="l">{t('Что за сборка?')}</label>
+              <label className="l" htmlFor={field + '-prompt'}>{t('Что за сборка?')}</label>
               <textarea
+                id={field + '-prompt'} data-dialog-initial
                 className="ai-prompt"
                 rows={4}
                 value={prompt}
@@ -218,8 +257,8 @@ export function AiPackModal({ open, onClose }: { open: boolean; onClose: () => v
 
               <div className="ai-row">
                 <div>
-                  <label className="l">{t('Версия Minecraft')}</label>
-                  <select value={mc} onChange={(e) => setMc(e.target.value)}>
+                  <label className="l" htmlFor={field + '-minecraft'}>{t('Версия Minecraft')}</label>
+                  <select id={field + '-minecraft'} value={mc} onChange={(e) => setMc(e.target.value)}>
                     <option value="">{t('Подберёт сам')}</option>
                     {releases.map((v) => (
                       <option key={v.id} value={v.id}>
@@ -229,8 +268,8 @@ export function AiPackModal({ open, onClose }: { open: boolean; onClose: () => v
                   </select>
                 </div>
                 <div>
-                  <label className="l">{t('Загрузчик')}</label>
-                  <select value={loader} onChange={(e) => setLoader(e.target.value as Loader)}>
+                  <label className="l" htmlFor={field + '-loader'}>{t('Загрузчик')}</label>
+                  <select id={field + '-loader'} value={loader} onChange={(e) => setLoader(e.target.value as Loader)}>
                     {LOADERS.map((l) => (
                       <option key={l} value={l}>
                         {LOADER_LABEL[l]}
@@ -242,9 +281,9 @@ export function AiPackModal({ open, onClose }: { open: boolean; onClose: () => v
 
               <div className="ai-row">
                 <div>
-                  <label className="l">{t('Лимит модов')}</label>
+                  <label className="l" htmlFor={field + '-limit'}>{t('Лимит модов')}</label>
                   <input
-                    type="number"
+                    id={field + '-limit'} type="number"
                     min={1}
                     max={200}
                     value={limit}
@@ -253,8 +292,8 @@ export function AiPackModal({ open, onClose }: { open: boolean; onClose: () => v
                   />
                 </div>
                 <div>
-                  <label className="l">{t('Источник модов')}</label>
-                  <select value={source} onChange={(e) => setSource(e.target.value)}>
+                  <label className="l" htmlFor={field + '-source'}>{t('Источник модов')}</label>
+                  <select id={field + '-source'} value={source} onChange={(e) => setSource(e.target.value)}>
                     <option value="">{t('Оба сразу')}</option>
                     <option value="modrinth">{t('Сначала Modrinth')}</option>
                     <option value="curseforge">{t('Сначала CurseForge')}</option>
@@ -263,12 +302,11 @@ export function AiPackModal({ open, onClose }: { open: boolean; onClose: () => v
               </div>
               <div className="ai-row" style={{ gridTemplateColumns: '1fr' }}>
                 <div>
-                  <label className="l">{t('Модель ИИ')}</label>
+                  <label className="l" htmlFor={field + '-model'}>{t('Модель ИИ')}</label>
                   <select
-                    value={model}
+                    id={field + '-model'} value={cfgModel}
                     onChange={(e) => {
                       const v = e.target.value;
-                      setModel(v);
                       const cfg = useStore.getState().config;
                       useStore.getState().setConfig({ ...cfg, aiPackModel: v });
                     }}
@@ -276,6 +314,7 @@ export function AiPackModal({ open, onClose }: { open: boolean; onClose: () => v
                     <option value="">
                       {cfgProvider === 'opencode' ? t('Первая доступная') : t('По умолчанию')}
                     </option>
+                    {cfgModel && !models.includes(cfgModel) && <option value={cfgModel}>{cfgModel}</option>}
                     {models.map((m) => (
                       <option key={m} value={m}>
                         {m}
@@ -291,7 +330,7 @@ export function AiPackModal({ open, onClose }: { open: boolean; onClose: () => v
               {err && <div className="ai-err">{err}</div>}
 
               <div className="row g8" style={{ justifyContent: 'flex-end', marginTop: 18 }}>
-                <button type="button" className="btn" onClick={onClose} disabled={busy}>
+                <button type="button" className="btn" onClick={dismiss} disabled={busy}>
                   {t('Назад')}
                 </button>
                 <button type="button" className="btn pr" onClick={() => void makePlan()} disabled={busy}>
@@ -303,10 +342,10 @@ export function AiPackModal({ open, onClose }: { open: boolean; onClose: () => v
 
           {phase === 'plan' && plan && (
             <>
-              <h2>{t('План сборки')}</h2>
+              <h2 id={field + '-title'}>{t('План сборки')}</h2>
 
-              <label className="l">{t('Название')}</label>
-              <input type="text" value={name} onChange={(e) => setName(e.target.value)} />
+              <label className="l" htmlFor={field + '-name'}>{t('Название')}</label>
+              <input id={field + '-name'} data-dialog-initial type="text" value={name} onChange={(e) => setName(e.target.value)} />
 
               <div className="ai-meta">
                 <span className="inst-tag">{LOADER_LABEL[plan.loader as Loader] ?? plan.loader}</span>
@@ -314,8 +353,8 @@ export function AiPackModal({ open, onClose }: { open: boolean; onClose: () => v
                 <span className="hint">{t('модель: {m}', { m: plan.model })}</span>
               </div>
 
-              <label className="l">{t('Описание')}</label>
-              <textarea rows={3} value={desc} onChange={(e) => setDesc(e.target.value)} />
+              <label className="l" htmlFor={field + '-description'}>{t('Описание')}</label>
+              <textarea id={field + '-description'} rows={3} value={desc} onChange={(e) => setDesc(e.target.value)} />
 
               <div className="ai-list-wrap">
                 <div className="ai-sec">{t('Моды: {n}', { n: plan.mods.length })}</div>
@@ -360,9 +399,22 @@ export function AiPackModal({ open, onClose }: { open: boolean; onClose: () => v
             </>
           )}
 
+          {phase === 'incomplete' && target && (
+            <>
+              <h2 id={field + '-title'}>{t('Сборка не завершена')}</h2>
+              <p>{t('Профиль: {name}', { name })} · {t('Установлено: {n} из {total}', { n: done, total })}</p>
+              {fails.length > 0 && <ul className="ai-err" role="alert">{fails.map((f, index) => <li key={index}>{f}</li>)}</ul>}
+              {err && <p className="ai-err" role="alert">{err}</p>}
+              <div className="row g8" style={{ justifyContent: 'flex-end' }}>
+                <button type="button" className="btn" data-dialog-initial onClick={() => openTarget(target)}>{t('Открыть профиль')}</button>
+                <button type="button" className="btn pr" onClick={() => void build()}>{t('Повторить')}</button>
+              </div>
+            </>
+          )}
+
           {phase === 'build' && (
             <>
-              <h2>{t('Ставлю сборку…')}</h2>
+              <h2 id={field + '-title'}>{t('Ставлю сборку…')}</h2>
               <div className="ai-bar">
                 <span style={{ width: pct + '%' }} />
               </div>

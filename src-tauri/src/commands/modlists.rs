@@ -6,11 +6,11 @@ use super::*;
 
 /// Все сохранённые списки модов.
 #[tauri::command]
-pub async fn modlists_list() -> Res<Vec<crate::modlists::SavedModList>> {
+pub async fn modlists_list() -> Res<crate::modlists::SavedModListsReport> {
     let list = crate::modlists::list().await?;
     crate::plugins::hook(
         "mods.lists.list",
-        serde_json::json!({ "count": list.len() }),
+        serde_json::json!({ "count": list.lists.len() }),
     );
     Ok(list)
 }

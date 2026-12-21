@@ -74,13 +74,10 @@ pub async fn login(http: &reqwest::Client, login: &str, password: &str) -> Res<A
         .selected_profile
         .ok_or_else(|| AppError::Msg("Ely.by не вернул игровой профиль".into()))?;
 
-    super::secret_set(
-        &profile.id,
-        &json!({
-            "accessToken": resp.access_token,
-            "clientToken": resp.client_token.unwrap_or(client_token)
-        }),
-    )?;
+    let secret = json!({
+        "accessToken": resp.access_token,
+        "clientToken": resp.client_token.unwrap_or(client_token)
+    });
 
     let acc = Account {
         id: profile.id,
@@ -88,16 +85,15 @@ pub async fn login(http: &reqwest::Client, login: &str, password: &str) -> Res<A
         name: profile.name,
         note: "ely.by".to_string(),
         plugin_provider: None,
+        game_uuid: None,
+        plugin_owner: None,
     };
-    if super::list().await?.iter().all(|a| a.id != acc.id) {
-        super::add(acc.clone()).await?;
-    }
-    super::set_active(&acc.id).await?;
-    Ok(acc)
+    super::save_login(acc, Some(&secret)).await
 }
 
 /// Актуальный access-токен: проверяем через `/validate`, при отказе обновляем.
 pub async fn token(http: &reqwest::Client, acc: &Account) -> Res<String> {
+    let _identity = super::lock_live(acc).await?;
     let secret = super::secret_get_checked(&acc.id)?
         .ok_or_else(|| AppError::AuthExpired("Нет данных входа Ely.by — войдите заново".into()))?;
 
@@ -154,11 +150,39 @@ pub async fn token(http: &reqwest::Client, acc: &Account) -> Res<String> {
     Ok(token)
 }
 
+/// Разбирает `sha256:<hex>` (или просто `<hex>`) в шестнадцатеричный хеш.
+fn sha256_of(s: &str) -> Option<String> {
+    let hex = s.strip_prefix("sha256:").unwrap_or(s).trim();
+    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hex.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+async fn verified_cache(path: &std::path::Path, receipt: &std::path::Path) -> bool {
+    let Ok(bytes) = tokio::fs::read(receipt).await else {
+        return false;
+    };
+    let Some(expected) = serde_json::from_slice::<String>(&bytes)
+        .ok()
+        .and_then(|v| sha256_of(&v))
+    else {
+        return false;
+    };
+    crate::http::sha256_file(path)
+        .await
+        .is_ok_and(|hash| hash == expected)
+}
+
 /// `authlib-injector` подключается к JVM как `-javaagent`, то есть исполняется.
 /// Поэтому скачиваем его только со сверкой sha256, опубликованной источником.
 pub async fn injector(http: &reqwest::Client) -> Res<PathBuf> {
     let path = paths::authlib_jar();
-    if tokio::fs::metadata(&path).await.is_ok() {
+    static CACHE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = CACHE_LOCK.lock().await;
+    let receipt = path.with_extension("sha256.json");
+    if verified_cache(&path, &receipt).await {
         return Ok(path);
     }
 
@@ -183,16 +207,6 @@ pub async fn injector(http: &reqwest::Client) -> Res<PathBuf> {
         browser_download_url: String,
         #[serde(default)]
         digest: Option<String>,
-    }
-
-    /// Разбирает `sha256:<hex>` (или просто `<hex>`) в шестнадцатеричный хеш.
-    fn sha256_of(s: &str) -> Option<String> {
-        let hex = s.strip_prefix("sha256:").unwrap_or(s).trim();
-        if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            Some(hex.to_ascii_lowercase())
-        } else {
-            None
-        }
     }
 
     let mut url: Option<String> = None;
@@ -244,10 +258,32 @@ pub async fn injector(http: &reqwest::Client) -> Res<PathBuf> {
             url,
             path: path.clone(),
             sha1: None,
-            sha256: Some(sha256),
+            sha256: Some(sha256.clone()),
             size: 0,
         },
     )
     .await?;
+    crate::store::write_json_atomic(&receipt, &sha256).await?;
     Ok(path)
+}
+
+#[cfg(test)]
+mod cache_regressions {
+    use super::*;
+    #[tokio::test]
+    async fn authlib_cache_requires_receipt_and_matching_file_bytes() {
+        let dir = std::env::temp_dir().join(format!("arb-receipt-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir(&dir).await.unwrap();
+        let file = dir.join("fixture.bin");
+        let receipt = dir.join("receipt.json");
+        tokio::fs::write(&file, b"inert sample").await.unwrap();
+        assert!(!verified_cache(&file, &receipt).await);
+        crate::store::write_json_atomic(&receipt, &crate::http::sha256_file(&file).await.unwrap())
+            .await
+            .unwrap();
+        assert!(verified_cache(&file, &receipt).await);
+        tokio::fs::write(&file, b"different fixture").await.unwrap();
+        assert!(!verified_cache(&file, &receipt).await);
+        tokio::fs::remove_dir_all(&dir).await.unwrap();
+    }
 }

@@ -414,7 +414,8 @@ def skin(payload):
 
 `auth.login` must return `name` and `token`; `uuid` is optional (an offline UUID
 is generated when omitted). The token is stored in the system keyring, not in
-`config.json`.
+`config.json`. The owner of that account receives `auth.skin` with `provider`,
+`accountId`, and `name`; an unrelated provider does not receive this callback.
 
 ### Catalog sources
 
@@ -705,6 +706,20 @@ my-pack.arbz
 An archive may contain several `.aplug` files; each becomes a separate plugin.
 Assets are placed next to the `.aplug` files; plugin paths are relative to the
 plugin folder.
+
+To update a previously installed archive, choose the new archive normally. It
+can have a versioned filename when its complete set of plugin IDs matches one
+installed, launcher-managed archive. An archive that overlaps other packages
+is still rejected. An update from the same existing archive filename may
+include changes to its member list.
+
+The launcher keeps private data and remembers the installed bytes of package
+files shipped under `data/`. Untouched defaults may be updated. If the launcher
+cannot distinguish the existing file from local edits (for example, on an
+older installation without records of original bytes), an overlapping file
+with different contents blocks the update. Copy the file to a safe location
+outside of the plugin folder, move the conflicting file out, and retry. The
+error identifies the file; the launcher never silently replaces it.
 
 ## Security
 

@@ -1,0 +1,86 @@
+{
+  "spec": 1,
+  "profile": "NeoForge",
+  "version": "neoforge-21.1.268",
+  "minecraft": "1.21.1",
+  "data": {
+    "MC_EXTRA": {
+      "client": "[net.minecraft:client:1.21.1-20240808.144430:extra]",
+      "server": "[net.minecraft:server:1.21.1-20240808.144430:extra]"
+    },
+    "MC_SRG": {
+      "client": "[net.minecraft:client:1.21.1-20240808.144430:srg]",
+      "server": "[net.minecraft:server:1.21.1-20240808.144430:srg]"
+    },
+    "PATCHED": {
+      "client": "[net.neoforged:neoforge:21.1.268:client]",
+      "server": "[net.neoforged:neoforge:21.1.268:server]"
+    }
+  },
+  "processors": [
+    {
+      "sides": [
+        "client"
+      ],
+      "args": [
+        "--input",
+        "{MINECRAFT_JAR}",
+        "--slim",
+        "{MC_SLIM}",
+        "--extra",
+        "{MC_EXTRA}",
+        "--srg",
+        "{MERGED_MAPPINGS}"
+      ]
+    },
+    {
+      "sides": [
+        "server"
+      ],
+      "args": [
+        "--input",
+        "{MC_UNPACKED}",
+        "--slim",
+        "{MC_SLIM}",
+        "--extra",
+        "{MC_EXTRA}",
+        "--srg",
+        "{MERGED_MAPPINGS}"
+      ]
+    },
+    {
+      "args": [
+        "--input",
+        "{MC_SLIM}",
+        "--output",
+        "{MC_SRG}",
+        "--names",
+        "{MERGED_MAPPINGS}",
+        "--ann-fix",
+        "--ids-fix",
+        "--src-fix",
+        "--record-fix"
+      ]
+    },
+    {
+      "args": [
+        "--clean",
+        "{MC_SRG}",
+        "--output",
+        "{PATCHED}",
+        "--apply",
+        "{BINPATCH}"
+      ]
+    }
+  ],
+  "libraries": [
+    {
+      "name": "net.neoforged:neoforge:21.1.268:universal",
+      "downloads": {
+        "artifact": {
+          "path": "net/neoforged/neoforge/21.1.268/neoforge-21.1.268-universal.jar"
+        }
+      }
+    }
+  ]
+}

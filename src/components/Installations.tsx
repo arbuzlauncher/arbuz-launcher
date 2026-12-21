@@ -1,17 +1,19 @@
 // Экран «Установки»: все профили лаунчера в виде карточек.
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { pi } from '../lib/art';
 import { api, type Instance, type ModrinthProfile } from '../lib/api';
 import { fmtRelative, gb } from '../lib/format';
+import { useDialogFocus } from '../lib/dialog-focus';
 import { useT } from '../lib/i18n';
 import { isRunning, playInstance } from '../lib/launch';
 import { LOADER_LABEL } from '../lib/labels';
-import { askConfirm, cancelSave, curAccount, iconUrl, mergePendingInstanceEdits, useArtTheme, useStore, visibleInstances } from '../store';
+import { askConfirm, deleteSavedInstance, curAccount, iconUrl, publishImportedInstance, refreshInstances, useArtTheme, useStore, visibleInstances } from '../store';
 import { AiPackModal } from './AiPackModal';
 import { Avatar } from './Controls';
 import { ExportPackModal } from './ExportPackModal';
 import { NewProfileModal } from './NewProfileModal';
+import { LaunchStatus } from './LaunchStatus';
 
 export function Installations() {
   const s = useStore();
@@ -22,11 +24,40 @@ export function Installations() {
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const [newOpen, setNewOpen] = useState(false);
   const [aiOpen, setAiOpen] = useState(false);
+  const [reviewRuntime, setReviewRuntime] = useState<ModrinthProfile | null>(null);
   const [mrOpen, setMrOpen] = useState(false);
   const [mrList, setMrList] = useState<ModrinthProfile[] | null>(null);
   const [mrBusy, setMrBusy] = useState(false);
+  const [mrError, setMrError] = useState<string | null>(null);
   const [prismOpen, setPrismOpen] = useState(false);
   const [exportFor, setExportFor] = useState<Instance | null>(null);
+
+  const mrDialog = useRef<HTMLDivElement>(null);
+  const prismDialog = useRef<HTMLDivElement>(null);
+  const mrRead = useRef(0);
+  const importLock = useRef(false);
+  const [importBusy, setImportBusy] = useState(false);
+  const closeMR = () => { if (!importLock.current) { ++mrRead.current; setMrOpen(false); } };
+  const closePrism = () => { if (!importLock.current) setPrismOpen(false); };
+  useDialogFocus(mrDialog, mrOpen, closeMR);
+  useDialogFocus(prismDialog, prismOpen, closePrism);
+  const startImport = () => {
+    if (importLock.current) return false;
+    importLock.current = true;
+    setImportBusy(true);
+    return true;
+  };
+  // Always publish a committed import, but do not switch a user who has since
+  // navigated or selected another profile. Capture context before the file chooser.
+  const importPublisher = () => {
+    const origin = useStore.getState();
+    return (inst: Instance) => {
+      const now = useStore.getState();
+      publishImportedInstance(inst, now.view === 'installs' && now.hist === origin.hist &&
+        now.hp === origin.hp && now.sel === origin.sel ? 'sel' : null);
+    };
+  };
+  const endImport = () => { importLock.current = false; setImportBusy(false); };
 
   /** Готовая сборка файлом: CurseForge .zip, Modrinth .mrpack или архив MultiMC/Prism. */
   const importPackFile = async (kind: 'curseforge' | 'modrinth' | 'prism') => {
@@ -37,75 +68,79 @@ export function Installations() {
         : kind === 'modrinth'
           ? t('Сборка Modrinth')
           : t('Архив MultiMC/Prism');
-    let path: string | string[] | null = null;
+    if (!startImport()) return;
+    const publish = importPublisher();
+    let progress = false;
     try {
-      path = await open({
-        multiple: false,
-        filters: [{ name: filter, extensions: [ext] }],
-      });
-    } catch (e) {
-      useStore.getState().toastMsg(String(e));
-      return;
-    }
-    if (typeof path !== 'string') return;
-
-    const file = path.split(/[\\/]/).pop() ?? t('Сборка');
-    const st = useStore.getState();
-    st.set({ packName: file, packPct: 0 });
-    try {
+      const path = await open({ multiple: false, filters: [{ name: filter, extensions: [ext] }] });
+      if (typeof path !== 'string') return;
+      const file = path.split(/[\\/]/).pop() ?? t('Сборка');
+      progress = true;
+      useStore.getState().set({ packName: file, packPct: 0 });
       const inst = await api.importPack(path);
-      const list = await api.listInstances();
-      useStore.getState().set({ instances: mergePendingInstanceEdits(list), sel: inst.id });
+      publish(inst);
       useStore.getState().toastMsg(t('Сборка импортирована: {name}', { name: inst.name }));
       if (kind === 'modrinth') setMrOpen(false);
       if (kind === 'prism') setPrismOpen(false);
     } catch (e) {
       useStore.getState().toastMsg(String(e));
     } finally {
-      useStore.getState().set({ packPct: null });
+      if (progress) useStore.getState().set({ packPct: null });
+      endImport();
     }
   };
 
-  const openModrinth = async () => {
-    setMrOpen(true);
-    setMrList(null);
+  const loadModrinthProfiles = async () => {
+    const request = ++mrRead.current;
+    setMrError(null);
     setMrBusy(true);
     try {
-      setMrList(await api.listModrinthProfiles());
+      const list = await api.listModrinthProfiles();
+      if (request === mrRead.current) setMrList(list);
     } catch (e) {
-      useStore.getState().toastMsg(String(e));
-      setMrList([]);
+      if (request === mrRead.current) setMrError(String(e));
     } finally {
-      setMrBusy(false);
+      if (request === mrRead.current) setMrBusy(false);
     }
   };
+  const openModrinth = () => {
+    setReviewRuntime(null);
+    setMrList(null);
+    setMrOpen(true);
+    void loadModrinthProfiles();
+  };
 
-  const importModrinth = async (p: ModrinthProfile) => {
-    setMrBusy(true);
+  const importModrinth = async (p: ModrinthProfile, confirmed = false) => {
+    if (p.needsRuntime && !confirmed) { setReviewRuntime(p); return; }
+    if (!startImport()) return;
+    const publish = importPublisher();
     try {
-      const inst = await api.importModrinthProfile(p.path);
+      const inst = await api.importModrinthProfile(p.path, confirmed ? { mcVersion: p.mcVersion.trim(), loader: p.loader, loaderVersion: p.loaderVersion?.trim() } : undefined);
       const st = useStore.getState();
-      st.set({ instances: [...st.instances, inst], sel: inst.id });
+      publish(inst);
       st.toastMsg(t('Профиль импортирован: {name}', { name: inst.name }));
       setMrOpen(false);
     } catch (e) {
       useStore.getState().toastMsg(String(e));
     } finally {
-      setMrBusy(false);
+      endImport();
     }
   };
 
   const importPrism = async () => {
+    if (!startImport()) return;
+    const publish = importPublisher();
     try {
       const p = await open({ directory: true, multiple: false });
       if (typeof p !== 'string') return;
       const inst = await api.importPrismInstance(p);
       const st = useStore.getState();
-      st.set({ instances: [...st.instances, inst], sel: inst.id });
+      publish(inst);
       st.toastMsg(t('Профиль импортирован: {name}', { name: inst.name }));
+      setPrismOpen(false);
     } catch (e) {
       useStore.getState().toastMsg(String(e));
-    }
+    } finally { endImport(); }
   };
 
   const remove = async (i: Instance) => {
@@ -117,12 +152,8 @@ export function Installations() {
       danger: true,
     });
     if (!ok) return;
-    cancelSave(i.id);
     try {
-      await api.deleteInstance(i.id);
-      const current = useStore.getState();
-      const rest = current.instances.filter((x) => x.id !== i.id);
-      current.set({ instances: rest, sel: current.sel === i.id ? rest[0]?.id ?? null : current.sel });
+      await deleteSavedInstance(i.id);
     } catch (e) {
       s.toastMsg(String(e));
     }
@@ -136,13 +167,13 @@ export function Installations() {
           <div className="screen-sub">{t('Каждая установка живёт в своей папке со своими модами и мирами.')}</div>
         </div>
         <div className="row g8" style={{ flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-          <button className="btn" onClick={() => void importPackFile('curseforge')}>
+          <button className="btn" disabled={importBusy} onClick={() => void importPackFile('curseforge')}>
             {t('Импорт CurseForge')}
           </button>
-          <button className="btn" onClick={() => setPrismOpen(true)}>
+          <button className="btn" disabled={importBusy} onClick={() => setPrismOpen(true)}>
             {t('Импорт MultiMC/Prism')}
           </button>
-          <button className="btn" onClick={() => void openModrinth()}>
+          <button className="btn" disabled={importBusy} onClick={openModrinth}>
             {t('Импорт Modrinth')}
           </button>
           {s.config.aiBuilder && (
@@ -157,6 +188,15 @@ export function Installations() {
       </div>
 
       {menuFor && <div className="menu-backdrop" onClick={() => setMenuFor(null)} />}
+
+      {s.instanceListStatus === 'loading' && <p className="hint" role="status">{t('Загружаю установки…')}</p>}
+      {s.instanceListStatus === 'error' && (
+        <div className="row g8" style={{ flexWrap: 'wrap', marginBottom: 12 }}>
+          <span role="alert">{t('Не удалось загрузить установки.')} {s.instanceListError}</span>
+          <button type="button" className="btn sm" onClick={() => void refreshInstances().catch(() => {})}>{t('Повторить')}</button>
+        </div>
+      )}
+      {s.instanceListStatus === 'ready' && !s.instances.length && <p className="hint">{t('Установок пока нет.')}</p>}
 
       <div className="inst-list">
         {list.map((i) => {
@@ -189,7 +229,9 @@ export function Installations() {
                 </span>
               </button>
 
-              <span className="inst-last">{fmtRelative(i.lastPlayed)}</span>
+              {run && (s.stopping[i.id] || !s.live[i.id]) ?
+                <LaunchStatus pct={s.running[i.id]} stopping={s.stopping[i.id]} live={s.live[i.id]} /> :
+                <span className="inst-last">{fmtRelative(i.lastPlayed)}</span>}
               <div className="inst-actions">
                 <button
                   type="button"
@@ -206,60 +248,76 @@ export function Installations() {
                   type="button"
                   className="btn pr"
                   style={{ height: 38, padding: '0 16px' }}
+                  disabled={s.stopping[i.id]}
                   onClick={() => void playInstance(i.id, null)}
                 >
                   {run ? t('Стоп') : t('Играть')}
                 </button>
-                <button
-                  type="button"
-                  className={'btn inst-more' + (menuFor === i.id ? ' on' : '')}
-                  title={t('Ещё')}
-                  onClick={(e) => {
+                <div
+                  onBlur={e => {
+                    if (!e.currentTarget.contains(e.relatedTarget)) setMenuFor(id => id === i.id ? null : id);
+                  }}
+                  onKeyDown={e => {
+                    if (e.key !== 'Escape' || menuFor !== i.id) return;
                     e.stopPropagation();
-                    setMenuFor(menuFor === i.id ? null : i.id);
+                    e.preventDefault();
+                    e.currentTarget.querySelector('button')?.focus();
+                    setMenuFor(null);
                   }}
                 >
-                  <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
-                    <circle cx="12" cy="5" r="1.7" />
-                    <circle cx="12" cy="12" r="1.7" />
-                    <circle cx="12" cy="19" r="1.7" />
-                  </svg>
-                </button>
-              </div>
-              {menuFor === i.id && (
-                <div className="inst-menu">
                   <button
                     type="button"
-                    onClick={() => {
-                      setMenuFor(null);
-                      s.set({ view: 'p', sel: i.id, sec: 'g', menu: false });
+                    id={'inst-more-' + i.id} className={'btn inst-more' + (menuFor === i.id ? ' on' : '')}
+                    title={t('Ещё')}
+                    aria-expanded={menuFor === i.id}
+                    aria-controls={menuFor === i.id ? 'inst-menu-' + i.id : undefined}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setMenuFor(menuFor === i.id ? null : i.id);
                     }}
                   >
-                    {t('Настройки')}
+                    <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+                      <circle cx="12" cy="5" r="1.7" />
+                      <circle cx="12" cy="12" r="1.7" />
+                      <circle cx="12" cy="19" r="1.7" />
+                    </svg>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMenuFor(null);
-                      void api.openInstanceFolder(i.id).catch((e) => s.toastMsg(String(e)));
-                    }}
-                  >
-                    {t('Открыть папку')}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMenuFor(null);
-                      setExportFor(i);
-                    }}
-                  >
-                    {t('Экспорт…')}
-                  </button>
-                  <button type="button" className="danger" onClick={() => void remove(i)}>
-                    {t('Удалить')}
-                  </button>
+                  {menuFor === i.id && (
+                    <div className="inst-menu" id={'inst-menu-' + i.id}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMenuFor(null);
+                          s.set({ view: 'p', sel: i.id, sec: 'g', menu: false });
+                        }}
+                      >
+                        {t('Настройки')}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMenuFor(null);
+                          void api.openInstanceFolder(i.id).catch((e) => s.toastMsg(String(e)));
+                        }}
+                      >
+                        {t('Открыть папку')}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMenuFor(null);
+                          setExportFor(i);
+                        }}
+                      >
+                        {t('Экспорт…')}
+                      </button>
+                      <button type="button" className="danger" onClick={() => void remove(i)}>
+                        {t('Удалить')}
+                      </button>
+                    </div>
+                  )}
                 </div>
-              )}
+              </div>
             </div>
           );
         })}
@@ -269,28 +327,46 @@ export function Installations() {
         <div
           className="ov"
           onClick={(e) => {
-            if (e.target === e.currentTarget && !mrBusy) setMrOpen(false);
+            if (e.target === e.currentTarget) closeMR();
           }}
         >
-          <div className="mod">
+          <div className="mod" ref={mrDialog} role="dialog" aria-modal="true" tabIndex={-1} aria-labelledby="import-mr-title">
             <div className="r">
-              <h2>{t('Импорт Modrinth')}</h2>
+              <h2 id="import-mr-title">{t('Импорт Modrinth')}</h2>
               <p className="hint" style={{ marginBottom: 14 }}>
                 {t('Моды, конфиги и миры профиля скопируются в новый профиль лаунчера.')}
               </p>
 
-              {mrList === null && <div className="hint">{t('Ищу профили…')}</div>}
-              {mrList && mrList.length === 0 && (
+              {reviewRuntime && <div className="panel" style={{padding:12}}>
+                <b>{reviewRuntime.name}</b>
+                <p>{t('Не удалось подтвердить параметры по манифесту. Укажите версию игры и загрузчик.')}</p>
+                <label>{t('Версия Minecraft')}<input value={reviewRuntime.mcVersion} onChange={(e)=>setReviewRuntime({...reviewRuntime,mcVersion:e.target.value})}/></label>
+                <label>{t('Загрузчик')}<select aria-label={t('Загрузчик')} value={reviewRuntime.loader} onChange={(e)=>setReviewRuntime({...reviewRuntime,loader:e.target.value,loaderVersion:null})}>
+                  {['vanilla','fabric','quilt','forge','neoforge'].map(x=><option key={x} value={x}>{x}</option>)}</select></label>
+                {reviewRuntime.loader!=='vanilla' && <label>{t('Версия загрузчика')}<input value={reviewRuntime.loaderVersion??''} placeholder={t('Авто')} onChange={(e)=>setReviewRuntime({...reviewRuntime,loaderVersion:e.target.value})}/></label>}
+                <button className="btn pr" disabled={mrBusy || importBusy || !reviewRuntime.mcVersion.trim()} onClick={()=>void importModrinth(reviewRuntime,true)}>{t('Подтвердить импорт')}</button>
+                <button className="btn" disabled={mrBusy || importBusy} onClick={()=>setReviewRuntime(null)}>{t('Назад')}</button>
+              </div>}
+              {mrBusy && <div className="hint" role="status">{t('Ищу профили…')}</div>}
+              {mrError && (
+                <div className="row g8" style={{ flexWrap: 'wrap' }}>
+                  <span role="alert">{t('Не удалось загрузить профили Modrinth App.')} {mrError}</span>
+                  <button type="button" className="btn sm" disabled={importBusy || mrBusy} onClick={() => void loadModrinthProfiles()}>
+                    {t('Повторить')}
+                  </button>
+                </div>
+              )}
+              {!mrBusy && !mrError && mrList?.length === 0 && (
                 <div className="hint">{t('Профили Modrinth App не найдены.')}</div>
               )}
-              {mrList && mrList.length > 0 && (
+              {!reviewRuntime && mrList && mrList.length > 0 && (
                 <div className="acc-pick" style={{ maxHeight: 360, overflow: 'auto' }}>
                   {mrList.map((p) => (
                     <button
                       key={p.path}
                       type="button"
                       className="acc-card"
-                      disabled={mrBusy}
+                      disabled={mrBusy || importBusy}
                       onClick={() => void importModrinth(p)}
                     >
                       <span className="acc-tx">
@@ -309,10 +385,10 @@ export function Installations() {
               )}
 
               <div className="row g8" style={{ justifyContent: 'flex-end', marginTop: 18 }}>
-                <button className="btn" disabled={mrBusy} onClick={() => void importPackFile('modrinth')}>
+                <button className="btn" disabled={importBusy} onClick={() => void importPackFile('modrinth')}>
                   {t('Выбрать .mrpack')}
                 </button>
-                <button className="btn" onClick={() => setMrOpen(false)} disabled={mrBusy}>
+                <button className="btn" onClick={closeMR} disabled={importBusy}>
                   {t('Закрыть')}
                 </button>
               </div>
@@ -327,31 +403,28 @@ export function Installations() {
         <div
           className="ov"
           onClick={(e) => {
-            if (e.target === e.currentTarget) setPrismOpen(false);
+            if (e.target === e.currentTarget) closePrism();
           }}
         >
-          <div className="mod">
+          <div className="mod" ref={prismDialog} role="dialog" aria-modal="true" tabIndex={-1} aria-labelledby="import-prism-title">
             <div className="r">
-              <h2>{t('Импорт MultiMC/Prism')}</h2>
+              <h2 id="import-prism-title">{t('Импорт MultiMC/Prism')}</h2>
               <p className="hint" style={{ marginBottom: 14 }}>
                 {t('Выберите папку установленного профиля или архив .zip, который экспортировал лаунчер.')}
               </p>
               <div className="row g8" style={{ flexWrap: 'wrap' }}>
                 <button
                   className="btn pr"
-                  onClick={() => {
-                    setPrismOpen(false);
-                    void importPrism();
-                  }}
+                  disabled={importBusy} onClick={() => void importPrism()}
                 >
                   {t('Папка профиля')}
                 </button>
-                <button className="btn" onClick={() => void importPackFile('prism')}>
+                <button className="btn" disabled={importBusy} onClick={() => void importPackFile('prism')}>
                   {t('Архив .zip')}
                 </button>
               </div>
               <div className="row g8" style={{ justifyContent: 'flex-end', marginTop: 18 }}>
-                <button className="btn" onClick={() => setPrismOpen(false)}>
+                <button className="btn" disabled={importBusy} onClick={closePrism}>
                   {t('Закрыть')}
                 </button>
               </div>

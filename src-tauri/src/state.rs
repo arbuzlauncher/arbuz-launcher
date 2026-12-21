@@ -17,6 +17,9 @@ pub struct AppState {
     pub config: Mutex<Config>,
     /// instance id -> сигнал kill (None после запроса остановки, пока идёт очистка)
     pub running: Mutex<HashMap<String, Option<oneshot::Sender<()>>>>,
+    /// Checked and set under the running-map lock; once the update helper
+    /// starts, no subsequent game launch may register before process exit.
+    pub(crate) update_gate: crate::update_gate::UpdateGate,
     // Serialize launch registration, deletion and directory changes per profile.
     profile_operations: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     /// instance id -> PID процесса игры (для монитора RAM/CPU).
@@ -87,6 +90,7 @@ impl AppState {
             http,
             config: Mutex::new(cfg),
             running: Mutex::new(HashMap::new()),
+            update_gate: Default::default(),
             profile_operations: Mutex::new(HashMap::new()),
             game_pids: Mutex::new(HashMap::new()),
             monitor: std::sync::Mutex::new(sysinfo::System::new()),
@@ -203,7 +207,7 @@ fn proxy_for_target<'a>(target: &reqwest::Url, proxy: Option<&'a str>) -> Option
 
 /// Синхронная загрузка config.json (вызывается до старта рантайма).
 fn load_config() -> Config {
-    migrate_legacy_dir();
+    if let Err(e) = migrate_legacy_dir() { eprintln!("Не удалось перенести данные лаунчера: {e}"); }
     // Нет config.json — это первый запуск, показываем визард знакомства.
     // У существующего файла поля `onboarded` может не быть: тогда значение
     // берётся из Config::default() (true), чтобы визард не всплывал заново.
@@ -226,37 +230,195 @@ fn load_config() -> Config {
 /// переименования лаунчера и `%APPDATA%\Arbuz Launcher` — до того, как данные
 /// переехали в свою папку рядом с лаунчером), чтобы не потерять профили,
 /// аккаунты и настройки.
-fn migrate_legacy_dir() {
-    let Some(base) = dirs::data_dir() else {
-        return;
+pub(crate) fn migrate_legacy_dir() -> std::io::Result<()> {
+    let Some(base) = dirs::data_dir() else { return Ok(()) };
+    // An override or explicit Windows relocation already chose its data set.
+    if paths::has_selected_data_root()
+        || std::env::var_os("ARBUZ_DATA_DIR").filter(|p| !p.is_empty()).is_some()
+    {
+        return Ok(());
+    }
+    migrate_candidates(&[base.join("Quarry"), base.join("Arbuz Launcher")], &paths::root())
+}
+
+// An install folder, an empty instances placeholder or an empty/stale
+// predecessor is not by itself evidence that this is a player data source.
+fn legacy_data(path: &std::path::Path) -> bool {
+    ["config.json", "accounts.json"].iter().any(|name| path.join(name).is_file())
+        || std::fs::read_dir(path.join("instances")).is_ok_and(|mut children| children.next().is_some())
+}
+
+const PENDING_SOURCE_HEADER: &[u8] = b"arbuz-legacy-source-v2\n";
+
+fn pending_source(source: &std::path::Path) -> Vec<u8> {
+    let mut record = PENDING_SOURCE_HEADER.to_vec();
+    // Compare with known local candidates, never construct a path from the
+    // file. Preserve filesystem-native path units (including non-UTF-8 Unix).
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        record.extend_from_slice(source.as_os_str().as_bytes());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        record.extend(source.as_os_str().encode_wide().flat_map(u16::to_le_bytes));
+    }
+    record
+}
+
+fn migrate_candidates(sources: &[std::path::PathBuf], new: &std::path::Path) -> std::io::Result<()> {
+    let marker = new.join(".arbuz-legacy-imported");
+    let pending_path = new.join(".arbuz-legacy-pending");
+    let old_marker = match std::fs::read(&marker) {
+        Ok(v) if v == b"1" => true,
+        Ok(_) => return Ok(()), // completed v2, or an unfamiliar marker
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
     };
-    let new = paths::root();
-    for old in [base.join("Quarry"), base.join("Arbuz Launcher")] {
-        if new.exists() || !old.is_dir() || old == new {
-            continue;
+    let pending = match std::fs::read(&pending_path) {
+        Ok(v) => Some(v),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    if let Some(record) = pending {
+        let source = sources.iter().find(|source| pending_source(source) == record);
+        let Some(old) = source else {
+            // The old one-byte marker cannot establish which directory was
+            // chosen. Never guess based on whichever directory exists today.
+            return Err(std::io::Error::other(format!(
+                "Не удалось определить прежний источник миграции. Сохраните резервную копию данных и переместите файл {} вручную, только убедившись, какая папка должна импортироваться.",
+                pending_path.display(),
+            )));
+        };
+        if old == new || !legacy_data(old) {
+            return Err(std::io::Error::other(format!(
+                "Прежняя папка миграции недоступна: {}. Верните её на место и повторите.",
+                old.display(),
+            )));
         }
-        move_dir(&old, &new);
+        copy_legacy(old, new, true)?;
+        let _ = std::fs::remove_file(pending_path);
+        return Ok(());
     }
+    let has_destination = ["config.json", "accounts.json", "instances"].iter()
+        .any(|name| new.join(name).symlink_metadata().is_ok());
+    if !old_marker && has_destination { return Ok(()); }
+    let mut skipped_empty = false;
+    for old in sources {
+        if old == new || !old.is_dir() { continue; }
+        if !legacy_data(old) { skipped_empty = true; continue; }
+        // v1 did not record its source. Recover missing data only when the
+        // earlier source was empty or the target untouched.
+        if old_marker && has_destination && !skipped_empty { return Ok(()); }
+        write_migration_marker(new, &pending_path, &pending_source(old))?;
+        copy_legacy(old, new, old_marker)?;
+        let _ = std::fs::remove_file(pending_path);
+        return Ok(());
+    }
+    Ok(())
 }
 
-/// Переносим папку целиком: `rename` мгновенный, но между дисками не работает —
-/// тогда копируем.
-fn move_dir(old: &std::path::Path, new: &std::path::Path) {
-    if std::fs::rename(old, new).is_ok() {
-        return;
-    }
-    let _ = copy_dir(old, new);
+fn write_migration_marker(new: &std::path::Path, path: &std::path::Path, value: &[u8]) -> std::io::Result<()> {
+    std::fs::create_dir_all(new)?;
+    let mut file = tempfile::NamedTempFile::new_in(new)?;
+    std::io::Write::write_all(&mut file, value)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
 }
 
-fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+fn copy_legacy(old: &std::path::Path, new: &std::path::Path, recovery: bool) -> std::io::Result<()> {
+    let marker = new.join(".arbuz-legacy-imported");
+    std::fs::create_dir_all(new)?;
+    let source=std::fs::canonicalize(old)?;
+    let destination=std::fs::canonicalize(new)?;
+    if source.starts_with(&destination) || destination.starts_with(&source) {
+        return Err(std::io::Error::other("Папки миграции пересекаются"));
+    }
+    let stage = paths::TempDir::new_in(new, "legacy")?;
+    let staged=stage.path().join("data");
+    copy_dir(&source, &staged, &source, &destination)?;
+    let mut published=Vec::new();
+    let result=(||->std::io::Result<()>{
+        for entry in std::fs::read_dir(&staged)? {
+            let entry=entry?;
+            let name = entry.file_name();
+            if matches!(name.to_str(), Some(".arbuz-legacy-imported" | ".arbuz-legacy-pending")) { continue; }
+            let dest=new.join(&name);
+            if let Ok(metadata) = dest.symlink_metadata() {
+                if !recovery { return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists,format!("Существует: {}",dest.display()))); }
+                // Only real, disjoint instance directories can be added.
+                // Do not blend two versions of an existing profile or follow
+                // a junction into an external game folder.
+                #[cfg(windows)]
+                let reparse = std::os::windows::fs::MetadataExt::file_attributes(&metadata) & 0x400 != 0;
+                #[cfg(not(windows))]
+                let reparse = false;
+                if name == "instances" && metadata.is_dir() && !reparse && entry.file_type()?.is_dir() {
+                    for child in std::fs::read_dir(entry.path())? {
+                        let child=child?; let target=dest.join(child.file_name());
+                        if !child.file_type()?.is_dir() || target.symlink_metadata().is_ok() { continue; }
+                        std::fs::rename(child.path(), &target)?;
+                        published.push((target, child.path()));
+                    }
+                }
+                continue;
+            }
+            std::fs::rename(entry.path(),&dest)?;
+            published.push((dest,entry.path()));
+        }
+        write_migration_marker(new, &marker, b"2")
+    })();
+    if result.is_err() {for (dest,stage) in published.into_iter().rev(){let _=std::fs::rename(dest,stage);}}
+    result
+}
+
+fn copy_dir(
+    from: &std::path::Path,
+    to: &std::path::Path,
+    source: &std::path::Path,
+    destination: &std::path::Path,
+) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
+        let path = entry.path();
         let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_dir(&entry.path(), &target)?;
+        let meta = std::fs::symlink_metadata(&path)?;
+        #[cfg(windows)]
+        let reparse = std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0;
+        #[cfg(not(windows))]
+        let reparse = false;
+        if reparse || meta.file_type().is_symlink() {
+            let profile = from.strip_prefix(source).ok()
+                .and_then(|path| path.parent().zip(path.file_name()));
+            if entry.file_name() == "minecraft"
+                && profile.is_some_and(|(parent, id)| parent == std::path::Path::new("instances")
+                    && id.to_str().is_some_and(|id| paths::validate_instance_id(id).is_ok()))
+            {
+                let profile_json = from.join("instance.json");
+                let info = std::fs::symlink_metadata(&profile_json)?;
+                #[cfg(windows)]
+                let safe = std::os::windows::fs::MetadataExt::file_attributes(&info) & 0x400 == 0;
+                #[cfg(not(windows))]
+                let safe = true;
+                if safe && info.is_file() {
+                    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(profile_json)?)?;
+                    if let Some(configured) = json.get("gameDir").and_then(serde_json::Value::as_str) {
+                        crate::gamedir::clone_legacy_binding(&path, &target, std::path::Path::new(configured), [source, destination])?;
+                        continue;
+                    }
+                }
+            }
+            return Err(std::io::Error::new(std::io::ErrorKind::Unsupported,
+                format!("Ссылка в старой папке данных: перенесите её вручную ({})", path.display())));
+        } else if meta.is_dir() {
+            copy_dir(&path, &target, source, destination)?;
+        } else if meta.is_file() {
+            std::fs::copy(&path, target)?;
         } else {
-            std::fs::copy(entry.path(), target)?;
+            return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "Неподдерживаемый тип файла в старой папке данных"));
         }
     }
     Ok(())
@@ -266,6 +428,132 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()>
 mod tests {
     use super::{is_local_host, manual_proxy_url};
     use crate::models::Config;
+
+    #[test]
+    fn legacy_migration_handles_precreated_install_directory_and_existing_profiles() {
+        let tmp=crate::paths::TempDir::new_in(&std::env::temp_dir(),"legacy-probe").unwrap();
+        let old=tmp.path().join("old"); let new=tmp.path().join("install");
+        std::fs::create_dir_all(old.join("instances/a/saves")).unwrap(); std::fs::create_dir(&new).unwrap();
+        std::fs::write(old.join("instances/a/saves/world"),"world").unwrap();
+        std::fs::write(new.join("launcher.exe"),"untouched").unwrap();
+        super::migrate_candidates(std::slice::from_ref(&old),&new).unwrap();
+        assert_eq!(std::fs::read_to_string(new.join("instances/a/saves/world")).unwrap(),"world");
+        std::fs::write(new.join("instances/a/saves/world"),"updated").unwrap();
+        super::migrate_candidates(std::slice::from_ref(&old),&new).unwrap();
+        assert_eq!(std::fs::read_to_string(new.join("instances/a/saves/world")).unwrap(),"updated");
+        assert_eq!(std::fs::read_to_string(old.join("instances/a/saves/world")).unwrap(),"world");
+        assert_eq!(std::fs::read_to_string(new.join("launcher.exe")).unwrap(),"untouched");
+    }
+    #[test]
+    fn only_a_populated_source_finishes_migration_and_v1_repairs_do_not_replace_local_edits() {
+        let t = tempfile::tempdir().unwrap();
+        let olds = [t.path().join("Quarry"), t.path().join("Arbuz Launcher")];
+        let dest = t.path().join("new");
+        std::fs::create_dir_all(olds[0].join("instances")).unwrap();
+        super::migrate_candidates(&olds, &dest).unwrap();
+        assert!(!dest.join(".arbuz-legacy-imported").exists());
+        std::fs::create_dir_all(olds[1].join("instances/p/saves")).unwrap();
+        std::fs::write(olds[1].join("instances/p/saves/local.txt"), b"world").unwrap();
+        std::fs::write(olds[1].join("config.json"), b"old prefs").unwrap();
+        super::migrate_candidates(&olds, &dest).unwrap();
+        assert_eq!(std::fs::read(dest.join("instances/p/saves/local.txt")).unwrap(), b"world");
+        assert_eq!(std::fs::read(dest.join(".arbuz-legacy-imported")).unwrap(), b"2");
+        let repair = t.path().join("after-empty-migration");
+        std::fs::create_dir_all(repair.join("instances/own")).unwrap();
+        std::fs::write(repair.join(".arbuz-legacy-imported"), b"1").unwrap();
+        std::fs::write(repair.join("config.json"), b"current prefs").unwrap();
+        super::migrate_candidates(&olds, &repair).unwrap();
+        assert_eq!(std::fs::read(repair.join("instances/p/saves/local.txt")).unwrap(), b"world");
+        assert!(repair.join("instances/own").is_dir());
+        assert_eq!(std::fs::read(repair.join("config.json")).unwrap(), b"current prefs");
+        std::fs::remove_dir_all(repair.join("instances/p")).unwrap();
+        super::migrate_candidates(&olds, &repair).unwrap();
+        assert!(!repair.join("instances/p").exists());
+    }
+    #[tokio::test]
+    async fn legacy_migration_keeps_external_bindings_without_copying_their_targets() {
+        let t = tempfile::tempdir().unwrap();
+        let old = t.path().join("old");
+        let dest = t.path().join("new");
+        let external = t.path().join("external");
+        let id = "0123456789abcdef0123456789abcdef";
+        let linked = old.join("instances").join(id);
+        std::fs::create_dir_all(&linked).unwrap();
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::create_dir_all(old.join("instances/local/saves")).unwrap();
+        std::fs::write(old.join("instances/local/saves/world"), b"local").unwrap();
+        std::fs::write(external.join("world"), b"external").unwrap();
+        std::fs::write(linked.join("instance.json"), serde_json::to_vec(
+            &serde_json::json!({"gameDir": external})
+        ).unwrap()).unwrap();
+        crate::gamedir::attach(&linked.join("minecraft"), &external).await.unwrap();
+        super::migrate_candidates(&[old.clone()], &dest).unwrap();
+        let moved = dest.join("instances").join(id).join("minecraft");
+        assert_eq!(std::fs::canonicalize(&moved).unwrap(), std::fs::canonicalize(&external).unwrap());
+        assert_eq!(std::fs::read(dest.join("instances/local/saves/world")).unwrap(), b"local");
+        crate::gamedir::unlink(&moved).await.unwrap();
+        assert_eq!(std::fs::read(external.join("world")).unwrap(), b"external");
+        assert_eq!(std::fs::read(linked.join("minecraft/world")).unwrap(), b"external");
+        assert!(!dest.join(".arbuz-legacy-pending").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_copy_failure_is_remembered_after_a_new_config_appears() {
+        let t = tempfile::tempdir().unwrap();
+        let old = t.path().join("old");
+        let dest = t.path().join("new");
+        std::fs::create_dir_all(old.join("instances/one")).unwrap();
+        std::fs::write(old.join("instances/one/instance.json"), b"{}").unwrap();
+        std::fs::write(old.join("config.json"), b"legacy").unwrap();
+        std::os::unix::fs::symlink(t.path().join("unknown"), old.join("unknown")).unwrap();
+        assert!(super::migrate_candidates(&[old.clone()], &dest).is_err());
+        assert!(dest.join(".arbuz-legacy-pending").is_file());
+        assert!(!dest.join("instances").exists());
+        std::fs::write(dest.join("config.json"), b"new settings").unwrap();
+        std::fs::remove_file(old.join("unknown")).unwrap();
+        super::migrate_candidates(&[old], &dest).unwrap();
+        assert_eq!(std::fs::read(dest.join("config.json")).unwrap(), b"new settings");
+        assert!(dest.join("instances/one/instance.json").is_file());
+        assert!(!dest.join(".arbuz-legacy-pending").exists());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_legacy_migration_stays_bound_to_the_first_source() {
+        use std::{fs, os::unix::fs::symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let olds = [tmp.path().join("Quarry"), tmp.path().join("Arbuz Launcher")];
+        let dest = tmp.path().join("current");
+        let held = tmp.path().join("repairing");
+        for (root, id) in olds.iter().zip(["first", "second"]) {
+            let profile = root.join("instances").join(id);
+            fs::create_dir_all(&profile).unwrap();
+            fs::write(profile.join("instance.json"), id).unwrap();
+        }
+        symlink("unrelated", olds[0].join("unsupported")).unwrap();
+        assert!(super::migrate_candidates(&olds, &dest).is_err());
+        let marker = dest.join(".arbuz-legacy-pending");
+        let expected = fs::read(&marker).unwrap();
+        assert_eq!(expected, super::pending_source(&olds[0]));
+        fs::rename(&olds[0], &held).unwrap();
+        let error = super::migrate_candidates(&olds, &dest).unwrap_err();
+        assert!(error.to_string().contains(&*olds[0].to_string_lossy()));
+        assert_eq!(fs::read(&marker).unwrap(), expected);
+        assert!(!dest.join(".arbuz-legacy-imported").exists());
+        assert!(!dest.join("instances").exists());
+        fs::rename(&held, &olds[0]).unwrap();
+        fs::remove_file(olds[0].join("unsupported")).unwrap();
+        super::migrate_candidates(&olds, &dest).unwrap();
+        assert_eq!(fs::read(dest.join("instances/first/instance.json")).unwrap(), b"first");
+        assert!(!dest.join("instances/second").exists());
+        assert!(!marker.exists());
+        let older = tmp.path().join("older retry");
+        fs::create_dir(&older).unwrap();
+        fs::write(older.join(".arbuz-legacy-pending"), b"1").unwrap();
+        assert!(super::migrate_candidates(&olds, &older).is_err());
+        assert!(!older.join("instances").exists());
+        assert!(!older.join(".arbuz-legacy-imported").exists());
+    }
 
     #[test]
     fn manual_proxy_url_builds_http_and_socks() {

@@ -67,14 +67,28 @@ fn read_name(root: &Path) -> String {
         .unwrap_or_else(|| "MultiMC".into())
 }
 
-/// Рекурсивно копирует каталог (без символических ссылок).
+fn linked_or_reparse(m: &std::fs::Metadata) -> bool {
+    #[cfg(windows)] {
+        use std::os::windows::fs::MetadataExt;
+        // A junction is a reparse point even when file_type reports a directory.
+        if m.file_attributes() & 0x400 != 0 { return true; }
+    }
+    m.file_type().is_symlink()
+}
+
+/// Fail the staged import rather than advertising a copy with missing saves.
 async fn copy_dir(src: &Path, dst: &Path) -> Res<()> {
+    let root = tokio::fs::symlink_metadata(src).await?;
+    if linked_or_reparse(&root) { return err(format!("Импорт остановлен: игровая папка является ссылкой: {}. Исходные данные не изменены.", src.display())); }
     let mut stack: Vec<(PathBuf, PathBuf)> = vec![(src.to_path_buf(), dst.to_path_buf())];
     while let Some((s, d)) = stack.pop() {
         tokio::fs::create_dir_all(&d).await?;
         let mut rd = tokio::fs::read_dir(&s).await?;
         while let Some(e) = rd.next_entry().await? {
-            let ft = e.file_type().await?;
+            let ft = tokio::fs::symlink_metadata(e.path()).await?;
+            if linked_or_reparse(&ft) {
+                return err(format!("Импорт остановлен: связанная папка или файл {}. Скопируйте реальные файлы в отдельную копию инстанса и повторите импорт.", e.path().display()));
+            }
             let sp = e.path();
             let dp = d.join(e.file_name());
             if ft.is_dir() {
@@ -101,14 +115,48 @@ pub async fn import(dir: &str) -> Res<Instance> {
     let dst = stage.path().join("minecraft");
 
     // У Prism игровая папка `minecraft/`, у старых MultiMC — `.minecraft/`.
-    let game = if root.join("minecraft").is_dir() {
-        root.join("minecraft")
-    } else {
-        root.join(".minecraft")
-    };
-    if game.is_dir() {
-        copy_dir(&game, &dst).await?;
+    for name in ["minecraft", ".minecraft"] {
+        let game = root.join(name);
+        match tokio::fs::symlink_metadata(&game).await {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+            Ok(_) => { copy_dir(&game, &dst).await?; break; }
+        }
     }
 
+    let sidecar = root.join("pack.json");
+    match tokio::fs::symlink_metadata(&sidecar).await {
+        Ok(meta) if meta.is_file() && !linked_or_reparse(&meta) && meta.len() <= crate::studio::MAX_SIDECAR => {
+            use tokio::io::AsyncReadExt;
+            let file = tokio::fs::File::open(&sidecar).await?;
+            let mut bytes = Vec::new();
+            file.take(crate::studio::MAX_SIDECAR + 1).read_to_end(&mut bytes).await?;
+            if bytes.len() as u64 <= crate::studio::MAX_SIDECAR {
+                crate::studio::import_sidecar(stage.path(), &bytes).await?;
+            }
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
     crate::packs::publish_profile(instance, stage).await
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn linked_saves_stop_staged_import_without_touching_original_world() {
+        let tmp = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let original = tmp.join("shared/world");
+        tokio::fs::create_dir_all(&original).await.unwrap();
+        tokio::fs::write(original.join("level.dat"), b"original").await.unwrap();
+        let game = tmp.join("minecraft");
+        tokio::fs::create_dir(&game).await.unwrap();
+        std::os::unix::fs::symlink(original.parent().unwrap(), game.join("saves")).unwrap();
+        let outcome = copy_dir(&game, &tmp.join("stage")).await;
+        assert!(outcome.unwrap_err().to_string().contains("saves"));
+        assert_eq!(tokio::fs::read(original.join("level.dat")).await.unwrap(), b"original");
+        tokio::fs::remove_dir_all(&tmp).await.unwrap();
+    }
 }

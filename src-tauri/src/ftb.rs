@@ -44,14 +44,16 @@ pub async fn pack_json(state: &AppState, id: &str) -> Res<Value> {
 
 pub async fn version_json(state: &AppState, pack_id: &str, version_id: &str) -> Res<Value> {
     let url = format!("{API}/modpack/{pack_id}/{version_id}");
-    Ok(state
-        .http
-        .get(url)
-        .send()
-        .await?
-        .error_for_status()?
-        .json::<Value>()
-        .await?)
+    let version = state.http.get(url).send().await?.error_for_status()?.json::<Value>().await?;
+    validate_version_response(&version,pack_id,version_id)?;
+    Ok(version)
+}
+
+fn validate_version_response(v:&Value,pack_id:&str,version_id:&str)->Res<()>{
+    if v["status"].as_str()!=Some("success") || num_str(v,"id")!=version_id || num_str(v,"parent")!=pack_id {
+        return crate::error::err("FTB не подтвердил запрошенную версию сборки. Обновление не применено.");
+    }
+    Ok(())
 }
 
 /// Markdown-описание изменений версии; ошибки не критичны для обновления.
@@ -164,30 +166,46 @@ pub async fn project(state: &AppState, id: &str) -> Res<ProjectDetails> {
     })
 }
 
-/// Список версий: от новых к старым, без приватных.
+/// All public files, newest first. Stability is a recommendation, not a
+/// filter on versions the player is allowed to explicitly select.
 pub async fn versions(state: &AppState, project_id: &str) -> Res<Vec<VersionInfo>> {
     let v = pack_json(state, project_id).await?;
-    let mut out: Vec<VersionInfo> = v
-        .get("versions")
-        .and_then(|x| x.as_array())
-        .map(|list| {
-            list.iter()
-                .filter(|x| !x.get("private").and_then(|b| b.as_bool()).unwrap_or(false))
-                .filter_map(version_info)
-                .collect()
-        })
-        .unwrap_or_default();
-    out.sort_by(|a, b| b.released.cmp(&a.released));
-    // Если есть стабильные версии, не предлагаем бету/альфу по умолчанию.
-    let stable: Vec<VersionInfo> = out
-        .iter()
-        .filter(|v| v.kind.eq_ignore_ascii_case("release"))
-        .cloned()
+    public_versions(&v)
+}
+
+fn public_versions(v: &Value) -> Res<Vec<VersionInfo>> {
+    let list = v.get("versions").and_then(Value::as_array)
+        .ok_or_else(|| crate::error::AppError::Msg("FTB не вернул список версий сборки".into()))?;
+    let mut out: Vec<_> = list.iter()
+        .filter(|x| !x.get("private").and_then(|b| b.as_bool()).unwrap_or(false))
+        .filter_map(version_info)
         .collect();
-    if !stable.is_empty() {
-        return Ok(stable);
-    }
+    out.sort_by_key(|v| std::cmp::Reverse(v.released));
     Ok(out)
+}
+
+impl VersionInfo {
+    pub(crate) fn stable(&self) -> bool { self.kind.eq_ignore_ascii_case("release") }
+}
+
+pub(crate) fn select_install(versions: &[VersionInfo], requested: Option<&str>) -> Option<VersionInfo> {
+    match requested {
+        Some(id) => versions.iter().find(|v| v.id == id),
+        None => versions.iter().find(|v| v.stable()).or_else(|| versions.first()),
+    }.cloned()
+}
+
+pub(crate) fn compatible_update(
+    versions: &[VersionInfo], installed: &str, minecraft: &str, loader: Loader,
+) -> Option<VersionInfo> {
+    let current = versions.iter().find(|v| v.id == installed)?;
+    let compatible = |v: &&VersionInfo| {
+        current.released > 0 && v.released > current.released
+            && v.mc_version == minecraft && v.loader == loader
+    };
+    versions.iter().filter(compatible).find(|v| v.stable())
+        .or_else(|| (!current.stable()).then(|| versions.iter().filter(compatible).next()).flatten())
+        .cloned()
 }
 
 fn version_info(v: &Value) -> Option<VersionInfo> {
@@ -460,5 +478,45 @@ mod tests {
         let list = versions(&state, "135").await.unwrap_or_else(|e| panic!("{e}"));
         assert!(!list.is_empty());
         assert!(list.iter().all(|v| !v.mc_version.is_empty()));
+    }
+}
+
+#[cfg(test)]
+mod response_identity_tests {
+    use super::*;
+    #[test]
+    fn only_a_success_for_the_requested_pack_version_can_be_staged(){
+        let detail=serde_json::json!({"status":"success","id":11,"parent":4});
+        assert!(validate_version_response(&detail,"4","11").is_ok());
+        assert!(validate_version_response(&detail,"4","12").is_err());
+        assert!(validate_version_response(&detail,"7","11").is_err());
+        assert!(validate_version_response(&serde_json::json!({"status":"error","id":11,"parent":4}),"4","11").is_err());
+    }
+}
+
+#[cfg(test)]
+mod version_selection_tests {
+    use super::*;
+
+    #[test]
+    fn stable_defaults_do_not_hide_explicit_previews_for_another_game_version() {
+        let v = |id, time, game, channel, private| serde_json::json!({
+            "id":id,"name":"Fixture","released":time,"type":channel,"private":private,
+            "targets":[{"name":"minecraft","type":"game","version":game},
+                       {"name":"fabric","type":"modloader","version":"0.16.4"}]
+        });
+        let pack = serde_json::json!({"versions":[
+            v(333,300,"1.21.1","beta",false),v(100,50,"1.20.1","release",false),
+            v(222,200,"1.21.1","beta",false),v(444,400,"1.21.1","alpha",true)
+        ]});
+        let versions = public_versions(&pack).unwrap();
+        assert_eq!(versions.iter().map(|v|v.id.as_str()).collect::<Vec<_>>(),["333","222","100"]);
+        assert_eq!(select_install(&versions,None).unwrap().id,"100");
+        assert_eq!(select_install(&versions,Some("222")).unwrap().id,"222");
+        assert!(select_install(&versions,Some("444")).is_none());
+        assert_eq!(compatible_update(&versions,"222","1.21.1",Loader::Fabric).unwrap().id,"333");
+        assert!(compatible_update(&versions,"333","1.21.1",Loader::Fabric).is_none());
+        assert!(compatible_update(&versions,"222","1.20.1",Loader::Fabric).is_none());
+        assert!(public_versions(&serde_json::json!({})).is_err());
     }
 }

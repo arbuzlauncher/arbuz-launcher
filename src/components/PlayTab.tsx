@@ -60,7 +60,7 @@ export const PlayTab = memo(function PlayTab({ inst }: { inst: Instance }) {
   }, [inst.id, s.live[inst.id]]);
 
   // Плитка «Последний мир»: бэкенд уже отсортировал миры по свежести.
-  const lastWorld = s.worlds[0] ?? null;
+  const lastWorld = s.worlds.find(w => !w.recoveryRequired && !w.metadataUnreadable) ?? null;
   const worldArt = useMemo(
     () => art(inst.biome, (inst.created % 100000) + 40, 288, 180, 12, artCols(inst.biome, k, theme)),
     [inst.biome, inst.created, k, theme],

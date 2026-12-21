@@ -18,12 +18,13 @@ pub async fn lan_port(id: String) -> Res<Option<u16>> {
 
 /// Просит роутер пробросить порт — друзья смогут подключиться по внешнему IP.
 #[tauri::command]
-pub async fn net_share(port: u16) -> Res<crate::net::Share> {
+pub async fn net_share(id:String, port: u16) -> Res<crate::net::Share> {
+    paths::validate_instance_id(&id)?;
     if port == 0 {
         return err("Неверный порт");
     }
     crate::plugins::hook("net.share.before", serde_json::json!({ "port": port }));
-    let share = crate::net::share(port).await?;
+    let share = crate::net::share(&id,port).await?;
     crate::plugins::hook(
         "net.share.after",
         serde_json::json!({ "port": port, "share": &share }),
@@ -33,9 +34,10 @@ pub async fn net_share(port: u16) -> Res<crate::net::Share> {
 
 /// Закрывает проброс порта.
 #[tauri::command]
-pub async fn net_unshare() -> Res<()> {
+pub async fn net_unshare(id: String) -> Res<()> {
+    paths::validate_instance_id(&id)?;
     crate::plugins::hook("net.unshare.before", serde_json::json!({}));
-    crate::net::unshare().await?;
+    crate::net::unshare(&id).await?;
     crate::plugins::hook("net.unshare.after", serde_json::json!({}));
     Ok(())
 }
@@ -48,7 +50,8 @@ pub fn net_active() -> Option<crate::net::Share> {
 
 /// P2P: принимающий показывает код, друзьям проброс порта и белый IP не нужны.
 #[tauri::command]
-pub async fn p2p_host(port: u16, name: String) -> Res<crate::tunnel::P2p> {
+pub async fn p2p_host(id:String, port: u16, name: String) -> Res<crate::tunnel::P2p> {
+    paths::validate_instance_id(&id)?;
     if port == 0 {
         return err("Неверный порт");
     }
@@ -56,7 +59,7 @@ pub async fn p2p_host(port: u16, name: String) -> Res<crate::tunnel::P2p> {
         "p2p.host.before",
         serde_json::json!({ "port": port, "name": name }),
     );
-    let p = crate::tunnel::host(port, name).await?;
+    let p = crate::tunnel::host(id,port, name).await?;
     crate::plugins::hook("p2p.host.after", serde_json::json!({ "p2p": &p }));
     Ok(p)
 }
@@ -64,9 +67,10 @@ pub async fn p2p_host(port: u16, name: String) -> Res<crate::tunnel::P2p> {
 /// P2P: комната заранее — код можно отдать друзьям до запуска игры.
 /// Порт лаунчер найдёт сам, когда в игре нажмут «Открыть для сети».
 #[tauri::command]
-pub async fn p2p_room(name: String) -> Res<crate::tunnel::P2p> {
+pub async fn p2p_room(id:String, name: String) -> Res<crate::tunnel::P2p> {
+    paths::validate_instance_id(&id)?;
     crate::plugins::hook("p2p.room.before", serde_json::json!({ "name": name }));
-    let p = crate::tunnel::room(name).await?;
+    let p = crate::tunnel::room(id,name).await?;
     crate::plugins::hook("p2p.room.after", serde_json::json!({ "p2p": &p }));
     Ok(p)
 }

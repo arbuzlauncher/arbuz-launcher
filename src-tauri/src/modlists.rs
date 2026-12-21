@@ -53,24 +53,55 @@ fn safe_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-pub async fn list() -> Res<Vec<SavedModList>> {
-    let dir = dir();
-    let mut out = Vec::new();
-    let Ok(mut rd) = tokio::fs::read_dir(&dir).await else {
-        return Ok(out);
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedModListsReport {
+    pub lists: Vec<SavedModList>,
+    pub errors: Vec<String>,
+}
+
+pub async fn list() -> Res<SavedModListsReport> {
+    list_at(&dir()).await
+}
+
+async fn list_at(dir: &std::path::Path) -> Res<SavedModListsReport> {
+    let mut report = SavedModListsReport::default();
+    let mut rd = match tokio::fs::read_dir(dir).await {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(report),
+        Err(e) => return Err(crate::error::AppError::Msg(format!("Не удалось открыть папку списков модов: {e}"))),
     };
-    while let Ok(Some(e)) = rd.next_entry().await {
-        if e.path().extension().and_then(|x| x.to_str()) != Some("json") {
-            continue;
-        }
-        if let Ok(raw) = tokio::fs::read_to_string(e.path()).await {
-            if let Ok(l) = serde_json::from_str::<SavedModList>(&raw) {
-                out.push(l);
+    loop {
+        let entry = match rd.next_entry().await {
+            Ok(Some(e)) => e,
+            Ok(None) => break,
+            Err(e) => {
+                report.errors.push(format!("Не удалось дочитать папку списков модов: {e}"));
+                break;
             }
+        };
+        let path = entry.path();
+        if path.extension().and_then(|x| x.to_str()) != Some("json") { continue; }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let raw = match tokio::fs::read_to_string(&path).await {
+            Ok(raw) => raw,
+            Err(e) => {
+                report.errors.push(format!("Не удалось прочитать {name}: {e}"));
+                continue;
+            }
+        };
+        match serde_json::from_str::<SavedModList>(&raw) {
+            Ok(l) if path.file_stem().and_then(|n| n.to_str()) == Some(l.id.as_str()) && safe_id(&l.id) => {
+                report.lists.push(l);
+            }
+            Ok(_) => report.errors.push(format!("Не совпадает ID списка в {name}")),
+            Err(e) => report.errors.push(format!("Повреждён список {name}: {e}")),
         }
     }
-    out.sort_by(|a, b| b.created.cmp(&a.created));
-    Ok(out)
+    report.lists.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| a.id.cmp(&b.id)));
+    report.errors.sort();
+    Ok(report)
 }
 
 pub async fn save(instance_id: &str, name: &str) -> Res<SavedModList> {
@@ -84,7 +115,11 @@ pub async fn save(instance_id: &str, name: &str) -> Res<SavedModList> {
             continue;
         }
         let Some(entry) = meta.files.get(&it.file) else { continue };
-        if entry.source.is_empty() || entry.project_id.is_empty() || entry.version_id.is_empty() {
+        // The row may have the same logical name as a receipt but be a
+        // completely different physical file. Unsupported legacy receipts
+        // without a digest also cannot prove an exact saved release.
+        if entry.sha1.is_empty() || it.sha1 != entry.sha1
+            || entry.source.is_empty() || entry.project_id.is_empty() || entry.version_id.is_empty() {
             continue;
         }
         let unique = (entry.source.clone(), entry.project_id.clone(), it.kind.clone());
@@ -159,6 +194,28 @@ pub async fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn unreadable_and_corrupt_lists_are_not_reported_as_an_empty_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("lists");
+        let fresh = list_at(&folder).await.unwrap();
+        assert!(fresh.lists.is_empty() && fresh.errors.is_empty());
+        std::fs::write(&folder,b"not a directory").unwrap();
+        assert!(list_at(&folder).await.is_err());
+        std::fs::remove_file(&folder).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let usable = SavedModList{id:"good".into(),name:"Good".into(),created:1,mc_version:"1.21.1".into(),loader:"Vanilla".into(),mods:vec![]};
+        crate::store::write_json_atomic(&folder.join("good.json"),&usable).await.unwrap();
+        let damaged = folder.join("bad.json");
+        std::fs::write(&damaged,b"{").unwrap();
+        let report = list_at(&folder).await.unwrap();
+        assert_eq!(report.lists.len(), 1);
+        assert_eq!(report.lists[0].id, "good");
+        assert_eq!(report.errors.len(), 1);
+        assert!(report.errors[0].contains("bad.json"));
+        assert_eq!(std::fs::read(&damaged).unwrap(),b"{");
+    }
+
     #[test]
     fn old_list_entry_loads_without_guessing_a_release() {
         let old: SavedMod = serde_json::from_value(serde_json::json!({

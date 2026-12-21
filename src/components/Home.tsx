@@ -1,15 +1,14 @@
 // Главный экран: заставка и популярные сборки с выбором источника.
-// Смена обоев живёт только в настройках — на Главной их не трогаем.
-import { useMemo, useState } from 'react';
-import { convertFileSrc } from '@tauri-apps/api/core';
+import { useMemo, useState, type CSSProperties } from 'react';
 import type { CatalogItem } from '../lib/api';
 import { useCatalogQuery } from '../lib/catalog-query';
 import { useT } from '../lib/i18n';
-import { BUILTIN_WALLPAPERS, builtinWallpaper } from '../lib/builtin';
+import { homeAccent, profileAppearance } from '../lib/home-appearance';
 import { MaterialIcon } from '../lib/material-icons';
 import { Icon } from '../lib/nav-icons';
-import { monetLike } from '../lib/theme';
-import { curInstance, useStore } from '../store';
+import { getRoles, isSignatureStyle, monetLike } from '../lib/theme';
+import { effectiveStyle, effectiveDark, effectiveCustom, curInstance, useStore } from '../store';
+import { HomeHero } from './HomeAppearance';
 
 function fmtCount(n: number): string {
   if (n >= 1_000_000) return (n / 1_000_000).toFixed(1).replace(/\.0$/, '') + 'M';
@@ -30,7 +29,12 @@ export function Home() {
   const s = useStore();
   const t = useT();
   const inst = curInstance(s);
-  const monet = monetLike(s.config.style);
+  const style = effectiveStyle(s);
+  const monet = monetLike(style);
+  const signature = isSignatureStyle(style) ? style : undefined;
+  const appearance = profileAppearance(s.config.homeProfiles, inst?.id);
+  const accent = homeAccent(appearance?.accent);
+  const defaultAccent = getRoles(style, effectiveDark(s), s.config.accent, effectiveCustom(s)).pri;
   const [source, setSource] = useState<Source>('modrinth');
   const [revision, retry] = useState(0);
   const args = useMemo(() => ({
@@ -45,20 +49,9 @@ export function Home() {
     catalogTarget: item ?? null, menu: false,
   });
 
-  const dataRoot = s.dataRoot;
-  const sep = dataRoot.includes('\\') ? '\\' : '/';
-  const custom = s.config.homeWallpaper;
-  const customUrl = custom ? convertFileSrc(`${dataRoot}${sep}wallpapers${sep}${custom}`) : '';
-  const hero =
-    customUrl ||
-    (inst?.wallpaper ? builtinWallpaper(inst.wallpaper) : (BUILTIN_WALLPAPERS[0]?.url ?? ''));
-
   return (
-    <div>
-      <div className="hero2">
-        {hero ? <img src={hero} alt="" /> : null}
-        <div className="hero-fade" />
-      </div>
+    <div className="home-view" style={accent ? { '--home-accent': accent } as CSSProperties : undefined}>
+      <HomeHero key={inst?.id ?? ''} style={signature} inst={inst} appearance={appearance} defaultAccent={defaultAccent} />
 
       <div className="home-body">
         <div className="home-head">

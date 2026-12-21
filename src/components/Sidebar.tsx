@@ -3,7 +3,7 @@ import { useT } from '../lib/i18n';
 import { Icon, type IconName } from '../lib/nav-icons';
 import { MaterialIcon, type MaterialName } from '../lib/material-icons';
 import { monetLike } from '../lib/theme';
-import { curAccount, useStore, type View } from '../store';
+import { effectiveStyle, curAccount, useStore, type View } from '../store';
 import { Avatar } from './Controls';
 import { PluginSlot } from './PluginUi';
 
@@ -45,7 +45,7 @@ export function Sidebar() {
   const s = useStore();
   const t = useT();
   const acc = curAccount(s);
-  const monet = monetLike(s.config.style);
+  const monet = monetLike(effectiveStyle(s));
   const plugins = s.pluginSidebar;
 
   const item = (view: View, label: string) => (

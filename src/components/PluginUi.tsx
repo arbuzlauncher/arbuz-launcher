@@ -156,7 +156,7 @@ export function PluginSlot({
       {result.html ? <div dangerouslySetInnerHTML={{ __html: result.html }} /> : null}
       {result.items.map((it, i) => (
         <button
-          key={it.id ?? `${slot}-${i}`}
+          key={`${it.plugin ?? slot}:${it.id ?? i}`}
           type="button"
           className="btn sm"
           title={it.label}
@@ -167,10 +167,9 @@ export function PluginSlot({
             } else if (it.panel) {
               const st = useStore.getState();
               const target = st.pluginSidebar.find(
-                (p) => p.panel === it.panel || p.id === it.panel,
+                (p) => p.plugin === it.plugin && (p.panel === it.panel || p.id === it.panel),
               );
               if (target) st.set({ view: 'plugin', pluginView: target, menu: false });
-              else st.set({ view: 'app', menu: false });
             }
           }}
         >

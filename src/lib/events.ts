@@ -8,17 +8,20 @@ export interface ProgressPayload {
 
 export interface GameLogPayload {
   id: string;
+  session?: number | null;
   line: string;
 }
 
 export interface GameExitPayload {
   id: string;
+  session?: number | null;
   code: number | null;
 }
 
 /** Игровой процесс стартовал. */
 export interface GameStartPayload {
   id: string;
+  session?: number | null;
 }
 
 /** Текущий этап входа через Microsoft. */
@@ -49,6 +52,9 @@ export const onMsStep = (h: (p: MsStepPayload) => void): Promise<UnlistenFn> =>
   listen<MsStepPayload>('ms-step', (e) => h(e.payload));
 
 /** Бенчмарк завершился: итоги прогона. */
+export const onBenchSaveError = (h: (message: string) => void): Promise<UnlistenFn> =>
+  listen<string>('bench-save-error', e => h(e.payload));
+
 export const onBenchDone = (h: (p: unknown) => void): Promise<UnlistenFn> =>
   listen<unknown>('bench-done', (e) => h(e.payload));
 

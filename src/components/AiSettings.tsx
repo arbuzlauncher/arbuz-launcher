@@ -76,12 +76,9 @@ export function AiSettings() {
   const t = useT();
   const c = s.config;
   const [aiModels, setAiModels] = useState<string[]>([]);
-  const [aiKey, setAiKey] = useState(c.aiApiKey);
-  const [aiModelText, setAiModelText] = useState(c.aiModel);
-  const [aiBaseText, setAiBaseText] = useState(c.aiBaseUrl);
   const [aiBusy, setAiBusy] = useState(false);
   const aiProvider = AI_PROVIDERS.find((p) => p.id === c.aiProvider) ?? AI_PROVIDERS[0];
-  const set = (patch: Partial<Config>) => s.setConfig({ ...c, ...patch });
+  const set = (patch: Partial<Config>) => s.setConfig({ ...useStore.getState().config, ...patch });
 
   // Список моделей провайдера: грузится при открытии настроек и после смены провайдера.
   const loadAiModels = async (): Promise<string[]> => {
@@ -110,8 +107,6 @@ export function AiSettings() {
       aiPackModel: '',
       ...(changed ? { aiApiKey: '' } : {}),
     });
-    if (changed) setAiKey('');
-    setAiModelText('');
     try {
       await flushConfig();
       await loadAiModels();
@@ -192,11 +187,10 @@ export function AiSettings() {
               <input
                 type="password"
                 style={{ width: 260 }}
-                value={aiKey}
+                value={c.aiApiKey}
                 placeholder={t(aiProvider.keyHint)}
                 onFocus={(e) => e.currentTarget.select()}
-                onChange={(e) => setAiKey(e.target.value)}
-                onBlur={() => set({ aiApiKey: aiKey })}
+                onChange={(e) => set({ aiApiKey: e.target.value })}
               />
             </div>
             {c.aiProvider === 'custom' && (
@@ -205,10 +199,9 @@ export function AiSettings() {
                 <input
                   type="url"
                   style={{ width: 260 }}
-                  value={aiBaseText}
+                  value={c.aiBaseUrl}
                   placeholder="https://api.example.com/v1"
-                  onChange={(e) => setAiBaseText(e.target.value)}
-                  onBlur={() => set({ aiBaseUrl: aiBaseText.trim() })}
+                  onChange={(e) => set({ aiBaseUrl: e.target.value })}
                 />
               </div>
             )}
@@ -217,10 +210,9 @@ export function AiSettings() {
               <input
                 list="ai-model-list"
                 style={{ width: 260 }}
-                value={aiModelText}
+                value={c.aiModel}
                 placeholder={aiProvider.model}
-                onChange={(e) => setAiModelText(e.target.value)}
-                onBlur={() => set({ aiModel: aiModelText.trim() })}
+                onChange={(e) => set({ aiModel: e.target.value })}
               />
               <datalist id="ai-model-list">
                 {aiModels.map((m) => (

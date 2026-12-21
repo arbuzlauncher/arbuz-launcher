@@ -1,8 +1,9 @@
-import { memo, useMemo, useState, type CSSProperties } from 'react';
-import { getRoles, softOf, type CustomTheme, type Style } from '../lib/theme';
+import { memo, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { getRoles, isSignatureStyle, SIGNATURE_THEMES, softOf, visibleStyle, type CustomTheme, type Style, type SignatureStyle } from '../lib/theme';
+import { SCENES } from '../lib/home-appearance';
 import { pal, hue } from '../lib/color';
 import { art, artCols } from '../lib/art';
-import { useStore } from '../store';
+import { useStore, activeThemeOverlay } from '../store';
 import { useT } from '../lib/i18n';
 import { ThemeEditor } from './ThemeEditor';
 
@@ -11,9 +12,11 @@ type T = { style: Style; dark: boolean; accent: string; custom: CustomTheme };
 // Мини-окно лаунчера. Цвета берутся напрямую из ролей темы, а не из CSS-переменных окна.
 const Preview = memo(function Preview({ style, dark, accent, custom }: T) {
   const r = useMemo(() => getRoles(style, dark, accent, custom), [style, dark, accent, custom]);
+  const signature = isSignatureStyle(style) ? SIGNATURE_THEMES[style] : undefined;
+  const artwork = isSignatureStyle(style) ? SCENES[style] : '';
   const svg = useMemo(
-    () => art('plains', 7, 288, 120, 12, artCols('plains', 0, { style, dark, accent, custom })),
-    [style, dark, accent, custom],
+    () => artwork ? '' : art('plains', 7, 288, 120, 12, artCols('plains', 0, { style, dark, accent, custom })),
+    [artwork, style, dark, accent, custom],
   );
   const m = softOf(style, custom);
   const nav = (sel: boolean) => (
@@ -23,7 +26,7 @@ const Preview = memo(function Preview({ style, dark, accent, custom }: T) {
     }} />
   );
   return (
-    <div className="tp" style={{ background: r.bg, borderRadius: m ? 22 : 10 }}>
+    <div className="tp" aria-hidden="true" style={{ background: r.bg, borderRadius: signature?.radius ?? (m ? 22 : 10) }}>
       <div className="tp-sb" style={{ background: r.sbg }}>
         <i className="tp-av" style={{ background: m ? r.pric : r.s3 }} />
         {nav(true)}{nav(false)}{nav(false)}
@@ -33,8 +36,9 @@ const Preview = memo(function Preview({ style, dark, accent, custom }: T) {
           <i style={{ width: '46%', background: r.on }} />
           <i style={{ width: '24%', background: r.onv, opacity: 0.6 }} />
         </div>
-        <div className="tp-hero" style={{ borderRadius: m ? 14 : 6 }} dangerouslySetInnerHTML={{ __html: svg }} />
-        <div className="tp-play" style={{ background: m ? r.pric : r.pri, borderRadius: m ? 12 : 6 }} />
+        {artwork ? <div className="tp-hero" style={{ borderRadius: signature?.radius }}><img src={artwork} alt="" /></div>
+          : <div className="tp-hero" style={{ borderRadius: m ? 14 : 6 }} dangerouslySetInnerHTML={{ __html: svg }} />}
+        <div className="tp-play" style={{ background: r.play ?? (m ? r.pric : r.pri), borderRadius: signature?.radius ?? (m ? 12 : 6) }} />
         <div className="tp-tiles">
           {[0, 1, 2].map(k => (
             <i key={k} style={{ background: m ? [r.s2, r.sec, r.terc][k] : r.s1, borderRadius: m ? 10 : 5 }} />
@@ -48,6 +52,9 @@ const Preview = memo(function Preview({ style, dark, accent, custom }: T) {
 type Opt = { style: Style; dark: boolean; name: string; sub: string };
 
 const OPTIONS: Opt[] = [
+  ...(Object.keys(SIGNATURE_THEMES) as SignatureStyle[]).map(style => ({
+    style, dark: true, name: SIGNATURE_THEMES[style].name, sub: SIGNATURE_THEMES[style].sub,
+  })),
   { style: 'monet', dark: true, name: 'Monet', sub: 'Тёмная' },
   { style: 'monet', dark: false, name: 'Monet', sub: 'Светлая' },
   { style: 'catppuccin', dark: true, name: 'Catppuccin', sub: 'Mocha' },
@@ -62,7 +69,8 @@ const OPTIONS: Opt[] = [
 
 function Card({ style, dark, accent, custom, name, sub, selected, index, onPick }: T & { name: string; sub: string; selected: boolean; index: number; onPick: () => void }) {
   const r = getRoles(style, dark, accent, custom);
-  const dots = style === 'monet' ? [r.pri, r.sec, r.ter, r.pric]
+  const dots = isSignatureStyle(style) ? [r.sbg, r.pri, r.play]
+    : style === 'monet' ? [r.pri, r.sec, r.ter, r.pric]
     : style === 'catppuccin' || style === 'dracula' ? [r.pri, r.ter, r.s3, r.pric]
       : style === 'custom' ? [r.pri, r.ter, r.s3, r.sbg]
         : [r.pri, r.s3];
@@ -102,14 +110,18 @@ function Tonal({ accent }: { accent: string }) {
 }
 
 export function ThemePicker() {
-  const { config, setConfig } = useStore();
+  const config = useStore(s => s.config);
   const t = useT();
-  const current = config.style as Style;
+  const overlay = useStore(activeThemeOverlay);
+  const current = visibleStyle(config.style, config.experimentalThemes);
+  const options = config.experimentalThemes ? OPTIONS : OPTIONS.filter(o => isSignatureStyle(o.style) || o.style === 'flat');
+  const summary = useRef<HTMLButtonElement>(null);
   const custom = config.custom;
   const [open, setOpen] = useState(false);
   const [edit, setEdit] = useState(false);
-  const active =
-    OPTIONS.find((o) => o.style === current && (current === 'amoled' || current === 'custom' || o.dark === config.dark)) ?? OPTIONS[0];
+  const matchesOption = (o: Opt) => o.style === current
+    && (isSignatureStyle(current) || current === 'amoled' || current === 'custom' || o.dark === config.dark);
+  const active = options.find(matchesOption) ?? options[0];
 
   return (
     <>
@@ -117,23 +129,24 @@ export function ThemePicker() {
       <div className="theme-row">
         <button
           type="button"
+          ref={summary}
           className={'theme-sum' + (open ? ' open' : '')}
           aria-expanded={open}
           onClick={() => setOpen((v) => !v)}
         >
           <span className="theme-thumb">
-            <Preview style={active.style} dark={active.dark} accent={config.accent} custom={custom} />
+            <Preview style={overlay ? 'custom' : active.style} dark={overlay?.dark ?? active.dark} accent={config.accent} custom={overlay?.custom ?? custom} />
           </span>
           <span className="theme-now">
-            <b>{t(active.name)}</b>
-            <span className="hint">{t(active.sub)}</span>
+            <b>{overlay?.name ?? t(active.name)}</b>
+            <span className="hint">{overlay ? t('пользовательская') : t(active.sub)}</span>
           </span>
           <span className="theme-act">{open ? t('Свернуть') : t('Сменить')}</span>
           <svg className="theme-chev" viewBox="0 0 16 16">
             <path d="M4 6l4 4 4-4" />
           </svg>
         </button>
-        {current === 'custom' && (
+        {!overlay && current === 'custom' && (
           <button type="button" className="btn sm" onClick={() => setEdit(true)}>
             {t('Настроить')}
           </button>
@@ -142,38 +155,43 @@ export function ThemePicker() {
 
       <div className={'theme-body' + (open ? ' open' : '')}>
         <div>
-          <div className="tgrid">
-            {OPTIONS.map((o, i) => (
-              <Card key={o.style + String(o.dark)} style={o.style} dark={o.dark} accent={config.accent} custom={custom}
-                name={t(o.name)} sub={t(o.sub)} index={i}
-                selected={current === o.style && (o.style === 'amoled' || o.style === 'custom' || config.dark === o.dark)}
-                onPick={() => {
-                  setConfig({ ...config, style: o.style, dark: o.style === 'custom' ? config.dark : o.dark });
+          {open && <>
+            <div className="tgrid">
+              {options.map((o, i) => (
+                <Card key={o.style + String(o.dark)} style={o.style} dark={o.dark} accent={config.accent} custom={custom}
+                  name={t(o.name)} sub={t(o.sub)} index={i}
+                  selected={!overlay && matchesOption(o)}
+                  onPick={() => {
+                    const latest = useStore.getState();
+                    latest.setConfig({ ...latest.config, themePack: '', style: o.style, dark: o.style === 'custom' ? latest.config.dark : o.dark });
+                    setOpen(false);
+                    summary.current?.focus();
+                    if (o.style === 'custom') setEdit(true);
+                  }} />
+              ))}
+            </div>
+            <div className="theme-move">
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => {
                   setOpen(false);
-                  if (o.style === 'custom') setEdit(true);
-                }} />
-            ))}
-          </div>
-          <div className="theme-move">
-            <button
-              type="button"
-              className="btn sm"
-              onClick={() => {
-                setOpen(false);
-                useStore.getState().setMove(true);
-              }}
-            >
-              {t('Расставить кнопки')}
-            </button>
-            <span className="hint">{t('Любую кнопку можно перетащить на своё место')}</span>
-          </div>
-          {current === 'monet' && (
-            <>
-              <h2 style={{ marginTop: 20 }}>{t('Палитра Monet')}</h2>
-              <div className="hint" style={{ marginBottom: 8 }}>{t('Все цвета окна строятся из выбранного акцента')}</div>
-              <Tonal accent={config.accent} />
-            </>
-          )}
+                  summary.current?.focus();
+                  useStore.getState().setMove(true);
+                }}
+              >
+                {t('Расставить кнопки')}
+              </button>
+              <span className="hint">{t('Любую кнопку можно перетащить на своё место')}</span>
+            </div>
+            {current === 'monet' && (
+              <>
+                <h2 style={{ marginTop: 20 }}>{t('Палитра Monet')}</h2>
+                <div className="hint" style={{ marginBottom: 8 }}>{t('Все цвета окна строятся из выбранного акцента')}</div>
+                <Tonal accent={config.accent} />
+              </>
+            )}
+          </>}
         </div>
       </div>
 

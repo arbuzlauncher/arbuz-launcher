@@ -17,6 +17,7 @@ const AI_KEY_MASK: &str = "************";
 
 /// Читает config.json и приводит поля к безопасным значениям.
 async fn read_config() -> Res<Config> {
+    paths::require_available_data_root()?;
     // Нет config.json — первый запуск: показываем визард знакомства.
     // (У существующего файла поля `onboarded` может не быть, тогда serde
     // возьмёт значение из `Config::default()` — true, и визард не всплывёт.)
@@ -36,10 +37,10 @@ async fn validate_java_path(raw: &str) -> Res<()> {
     if p.is_empty() {
         return Ok(());
     }
-    if p.contains("..") {
+    let path = std::path::Path::new(p);
+    if path.components().any(|part| matches!(part, std::path::Component::ParentDir)) {
         return err("Некорректный путь к Java");
     }
-    let path = std::path::Path::new(p);
     if !path.is_absolute() {
         return err("Путь к Java должен быть абсолютным");
     }
@@ -57,8 +58,27 @@ async fn validate_java_path(raw: &str) -> Res<()> {
     }
 }
 
+#[cfg(test)]
+mod java_path_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn java_path_rejects_parent_components_not_ordinary_dots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("jdk..stable/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let java = bin.join("java");
+        std::fs::write(&java, b"inert fixture").unwrap();
+        assert!(validate_java_path(java.to_str().unwrap()).await.is_ok());
+        assert!(validate_java_path(bin.join("../bin/java").to_str().unwrap()).await.is_err());
+        assert!(validate_java_path(bin.join("java.exe").to_str().unwrap()).await.is_err());
+        assert!(validate_java_path("java").await.is_err());
+    }
+}
+
 /// Читает все `instances/*/instance.json`, сортировка по `created`.
 async fn load_instances() -> Res<Vec<Instance>> {
+    paths::require_available_data_root()?;
     let mut out: Vec<Instance> = Vec::new();
     let mut rd = match tokio::fs::read_dir(paths::instances_dir()).await {
         Ok(rd) => rd,

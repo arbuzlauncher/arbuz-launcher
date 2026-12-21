@@ -11,6 +11,7 @@ export function ProfileView() {
   const inst = curInstance(s);
   const instId = inst?.id ?? null;
 
+  const live = !!(instId && s.live[instId]);
   // Контент и миры нужны вкладкам внутри настроек.
   useEffect(() => {
     if (!instId) return;
@@ -21,7 +22,7 @@ export function ProfileView() {
     return () => {
       alive = false;
     };
-  }, [instId]);
+  }, [instId, inst?.gameDir, live]);
 
   if (!inst) return null;
 

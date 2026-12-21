@@ -23,6 +23,14 @@ pub async fn read_json<T: DeserializeOwned + Default>(path: &Path) -> Res<T> {
 
 /// Атомарная запись JSON: во временный файл рядом с целевым, затем `rename`.
 pub async fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Res<()> {
+    write_after_staging(path, value, || Ok(())).await
+}
+
+/// Runs an optional prerequisite only after the new, protected JSON has been
+/// written successfully. If it fails, leave the original file available for retry.
+pub(crate) async fn write_after_staging<T: Serialize>(
+    path: &Path, value: &T, before_rename: impl FnOnce() -> Res<()>,
+) -> Res<()> {
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -50,9 +58,9 @@ pub async fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Res<()> 
         file.flush().await
     }.await;
     drop(file);
-    if let Err(e) = written {
+    if let Err(e) = written.map_err(crate::error::AppError::from).and_then(|_| before_rename()) {
         let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(e.into());
+        return Err(e);
     }
     // На Windows rename может кратковременно упереться в антивирус или
     // индексатор, который держит целевой файл, — пара повторов это лечит.

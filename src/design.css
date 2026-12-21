@@ -561,10 +561,10 @@ svg.nvi,.btn svg.nvi,.side-icon svg.nvi,.bottom-actions svg.nvi{fill:currentColo
 #win[data-style=monet] table th{font-weight:600;color:var(--onv);border-bottom:1px solid var(--ln)}
 
 /* ---------- Визард первого запуска ---------- */
-.onb{position:absolute;inset:36px 0 0 0;z-index:5;display:grid;place-items:center;padding:28px;background:var(--bg);overflow:auto}
+.onb{position:absolute;inset:36px 0 0 0;z-index:5;display:flex;flex-direction:column;padding:28px;background:var(--bg);overflow:auto}
 .onb::-webkit-scrollbar{width:10px}
 .onb::-webkit-scrollbar-thumb{background:var(--s3);border-radius:5px}
-.onb-card{width:720px;max-width:100%;background:var(--s1);border:1px solid var(--ln);border-radius:var(--rp);overflow:hidden;box-shadow:0 30px 80px rgba(0,0,0,.45)}
+.onb-card{flex:none;margin:auto;width:720px;max-width:100%;background:var(--s1);border:1px solid var(--ln);border-radius:var(--rp);overflow:hidden;box-shadow:0 30px 80px rgba(0,0,0,.45)}
 .onb-head{display:flex;align-items:center;gap:12px;padding:14px 20px;background:var(--sbg);border-bottom:1px solid var(--ln)}
 .onb-head img{width:28px;height:28px;image-rendering:pixelated;display:block}
 .onb-head b{font-family:var(--px);font-size:15px;font-weight:400;letter-spacing:.5px;color:var(--on)}
@@ -939,7 +939,8 @@ svg.nvi,.btn svg.nvi,.side-icon svg.nvi,.bottom-actions svg.nvi{fill:currentColo
 .bottom-cur-info small { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .bottom-mid { min-width: 0; flex-direction: column; align-items: center; gap: 3px; }
 .bottom-monitor { line-height: 1.1; white-space: nowrap; }
-.bottom-monitor + .bottom-play { height: 36px; }
+.bottom-monitor + .bottom-play, .launch-state + .bottom-play { height: 36px; }
+.launch-state { min-width: 0; color: var(--onv); text-align: center; font-size: calc(12px * var(--fs, 1)); }
 .bottom-actions { width: auto; min-width: 0; padding-inline: 0 18px; }
 .bottom-actions .btn { flex: none; }
 .bottom-plugin-slot { min-width: 0; overflow-x: auto; }
@@ -1024,3 +1025,14 @@ button.pack-card > .pack-body, .pack-body > .pack-meta { display: flex; }
   outline-offset: -2px;
 }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+
+button.picker-row{width:100%;text-align:start;font:inherit;color:inherit}
+
+/* Keep the automatic console focused only while it is the active modal.
+   Inert console instances stay below the modal that replaced them. */
+.game-console-overlay:not([inert]) { z-index: 13; }
+.game-console .con-h { flex-wrap: wrap; }
+.game-console .con-tools > .seg { flex: 0 1 auto; flex-wrap: wrap; }
+.game-console .con-tools > input { flex: 1 1 9rem; min-width: 7rem; }
+.game-console .con-tools > .btn { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.bottom-profile-picker { display: contents; }

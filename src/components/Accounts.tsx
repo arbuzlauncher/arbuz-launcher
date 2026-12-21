@@ -1,8 +1,10 @@
+import { AccountListNotice } from './AccountListNotice';
+import { removeSavedAccount, selectAccount } from '../lib/accountSelection';
 import { useEffect, useState } from 'react';
 import { api, type Account, type AccountStatus } from '../lib/api';
 import { useT } from '../lib/i18n';
 import { ACCOUNT_LABEL } from '../lib/labels';
-import { askConfirm, flushConfig, useStore } from '../store';
+import { askConfirm, useStore } from '../store';
 import { Avatar } from './Controls';
 
 export function Accounts() {
@@ -28,10 +30,7 @@ export function Accounts() {
 
   const pick = async (id: string) => {
     try {
-      await flushConfig();
-      await api.setActiveAccount(id);
-      const st = useStore.getState();
-      st.set({ config: { ...st.config, activeAccount: id } });
+      await selectAccount(id);
     } catch (e) {
       useStore.getState().toastMsg(String(e));
     }
@@ -46,17 +45,7 @@ export function Accounts() {
     });
     if (!ok) return;
     try {
-      await flushConfig();
-      await api.removeAccount(a.id);
-      const list = await api.listAccounts();
-      const st = useStore.getState();
-      st.set({
-        accounts: list,
-        config: {
-          ...st.config,
-          activeAccount: st.config.activeAccount === a.id ? list[0]?.id ?? null : st.config.activeAccount,
-        },
-      });
+      await removeSavedAccount(a.id);
     } catch (e) {
       useStore.getState().toastMsg(String(e));
     }
@@ -72,7 +61,9 @@ export function Accounts() {
         // Older accounts may predate provider metadata. Show the provider
         // picker rather than ever directing those users to an unrelated service.
         return s.set({
-          modal: account.pluginProvider ? { p: 'plug', provider: account.pluginProvider } : { p: 'pick' },
+          modal: account.pluginProvider && account.pluginOwner
+            ? { p: 'plug', provider: account.pluginProvider, owner: account.pluginOwner }
+            : { p: 'pick' },
           menu: false,
         });
       case 'offline': return;
@@ -86,7 +77,7 @@ export function Accounts() {
 
       <div className="acc-list" style={{ marginTop: 18 }}>
         {s.accounts.map((a) => {
-          const on = a.id === activeId || (!activeId && s.accounts[0]?.id === a.id);
+          const on = a.id === activeId;
           const st = status[a.id];
           const expired = st === 'expired';
           return (
@@ -122,13 +113,7 @@ export function Accounts() {
             </div>
           );
         })}
-        {s.accounts.length === 0 && (
-          <div className="panel">
-            <div className="hint" style={{ padding: 24, textAlign: 'center' }}>
-              {t('Аккаунтов пока нет')}
-            </div>
-          </div>
-        )}
+        <AccountListNotice />
       </div>
 
       <div className="acc-add-title">{t('Добавить аккаунт').toUpperCase()}</div>

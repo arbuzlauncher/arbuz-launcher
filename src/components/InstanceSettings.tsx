@@ -12,11 +12,12 @@ import {
 } from '../lib/labels';
 import { BUILTIN_ICONS } from '../lib/builtin';
 import { recommendedRamMb } from '../lib/perf';
-import { applyInstance, askConfirm, cancelSave, curAccount, iconUrl, saveInstance, useArtTheme, useStore, type Sec } from '../store';
+import { applyInstanceIcon, askConfirm, changeInstanceGameDir, deleteSavedInstance, curAccount, iconUrl, saveInstance, useArtTheme, useStore, type Sec } from '../store';
 import { useT } from '../lib/i18n';
 import { VERSION_GROUPS, releaseJavaMajor } from '../lib/versions';
 import { Avatar, IUp, RamSlider, Seg, Toggle } from './Controls';
 import { ContentTab } from './ContentTab';
+import { CustomVersionModal } from './CustomVersionModal';
 import { ConsoleTab } from './ConsoleTab';
 import { LogsTab } from './LogsTab';
 import { PackTab } from './PackTab';
@@ -56,33 +57,31 @@ export function InstanceSettings({ inst }: { inst: Instance }) {
   /** Мод, конфиги которого нужно показать на вкладке «Сборка». */
   const [cfgMod, setCfgMod] = useState<{ id: string; name: string } | null>(null);
 
+  const [customOpen, setCustomOpen] = useState(false);
+
   const updNum = (field: 'width' | 'height', raw: string) => {
     const n = parseInt(raw, 10);
     if (Number.isNaN(n)) return;
     upd({ [field]: Math.max(1, n) } as Partial<Instance>);
   };
 
-  // Версии выбранного загрузчика (для Vanilla список пустой).
+  // Key the options as well as the response. A render between a profile
+  // switch and its effect must never expose the previous loader's list.
+  const [loaderAttempt, setLoaderAttempt] = useState(0);
+  const loaderKey = JSON.stringify([inst.id, inst.loader, inst.mcVersion, loaderAttempt]);
+  const [available, setAvailable] = useState<({ key: string } & (
+    { versions: string[]; error?: never } | { versions?: never; error: string }
+  )) | null>(null);
+  const currentChoices = available?.key === loaderKey ? available : null;
+  const versions = currentChoices?.versions ?? null;
   useEffect(() => {
-    if (inst.loader === 'vanilla') {
-      useStore.getState().set({ loaderVersions: [] });
-      return;
-    }
+    if (inst.loader === 'vanilla') return;
     let alive = true;
-    api
-      .listLoaderVersions(inst.loader, inst.mcVersion)
-      .then((list) => {
-        if (alive) useStore.getState().set({ loaderVersions: list });
-      })
-      .catch((e) => {
-        if (!alive) return;
-        useStore.getState().set({ loaderVersions: [] });
-        useStore.getState().toastMsg(String(e));
-      });
-    return () => {
-      alive = false;
-    };
-  }, [inst.loader, inst.mcVersion]);
+    api.listLoaderVersions(inst.loader, inst.mcVersion)
+      .then((list) => { if (alive) setAvailable({ key: loaderKey, versions: list }); })
+      .catch((error) => { if (alive) setAvailable({ key: loaderKey, error: String(error) }); });
+    return () => { alive = false; };
+  }, [loaderKey, inst.loader, inst.mcVersion]);
 
   const pickIcon = async () => {
     try {
@@ -93,8 +92,12 @@ export function InstanceSettings({ inst }: { inst: Instance }) {
       });
       if (typeof p !== 'string') return;
       const next = await api.setInstanceIcon(inst.id, p);
-      applyInstance(next);
-      saveInstance(next.id, { iconPreset: null });
+      applyInstanceIcon(next);
+      // A newer preset choice made while the picker was open wins.
+      const current = useStore.getState().instances.find(i => i.id === next.id);
+      if (current?.iconPreset === inst.iconPreset && current?.iconPreset) {
+        saveInstance(next.id, { iconPreset: null });
+      }
     } catch (e) {
       s.toastMsg(String(e));
     }
@@ -102,7 +105,7 @@ export function InstanceSettings({ inst }: { inst: Instance }) {
 
   const clearIcon = async () => {
     try {
-      applyInstance(await api.clearInstanceIcon(inst.id));
+      applyInstanceIcon(await api.clearInstanceIcon(inst.id));
     } catch (e) {
       s.toastMsg(String(e));
     }
@@ -122,19 +125,25 @@ export function InstanceSettings({ inst }: { inst: Instance }) {
   /** Своя папка игры: существующий .minecraft или пустая папка. */
   const pickGameDir = async () => {
     try {
-      const p = await open({ multiple: false, directory: true });
-      if (typeof p !== 'string') return;
-      applyInstance(await api.setGameDir(inst.id, p));
-      s.toastMsg(t('Папка игры изменена'));
+      if (await changeInstanceGameDir(inst.id, async () => {
+        const p = await open({ multiple: false, directory: true });
+        return typeof p === 'string' ? api.setGameDir(inst.id, p) : null;
+      })) s.toastMsg(t('Папка игры изменена'));
     } catch (e) {
       s.toastMsg(String(e));
     }
   };
 
-  const resetGameDir = async () => {
+  const resetGameDir = async (freshLocal = false) => {
     try {
-      applyInstance(await api.setGameDir(inst.id, null));
-      s.toastMsg(t('Папка игры снова в профиле'));
+      if (await changeInstanceGameDir(inst.id, async () => {
+        if (freshLocal && !await askConfirm({
+          title: t('Начать с пустой папки профиля?'),
+          text: t('Внешняя папка останется на месте. Прежняя локальная копия, если она есть, сохранится рядом с новой папкой minecraft.'),
+          yes: t('Создать пустую'),
+        })) return null;
+        return api.setGameDir(inst.id, null, freshLocal);
+      })) s.toastMsg(t('Папка игры снова в профиле'));
     } catch (e) {
       s.toastMsg(String(e));
     }
@@ -148,11 +157,8 @@ export function InstanceSettings({ inst }: { inst: Instance }) {
       danger: true,
     });
     if (!ok) return;
-    cancelSave(inst.id);
     try {
-      await api.deleteInstance(inst.id);
-      const rest = s.instances.filter((x) => x.id !== inst.id);
-      s.set({ instances: rest, sel: rest[0]?.id ?? null, view: 'home', tab: 'play', sec: 'g' });
+      await deleteSavedInstance(inst.id, true);
     } catch (e) {
       s.toastMsg(String(e));
     }
@@ -162,9 +168,13 @@ export function InstanceSettings({ inst }: { inst: Instance }) {
 
   // Текущая версия может отсутствовать в списке (например, пришла из сборки).
   const lvOpts =
-    inst.loaderVersion && !s.loaderVersions.includes(inst.loaderVersion)
-      ? [inst.loaderVersion, ...s.loaderVersions]
-      : s.loaderVersions;
+    inst.loaderVersion && !versions?.includes(inst.loaderVersion)
+      ? [inst.loaderVersion, ...(versions ?? [])]
+      : versions ?? [];
+  // The original 1.20.1 NeoForge Maven line prepends the Minecraft version to stable builds.
+  const autoVersion = inst.loader === 'neoforge'
+    ? versions?.find((v) => !v.includes('-') || (inst.mcVersion === '1.20.1' && /^1\.20\.1-47(?:\.\d+)+$/.test(v)))
+    : versions?.[0];
 
   if (s.sec === 'g') {
     body = (
@@ -176,7 +186,7 @@ export function InstanceSettings({ inst }: { inst: Instance }) {
         <Seg
           items={LOADERS.map((l) => [l, LOADER_LABEL[l]] as [Loader, string])}
           value={inst.loader}
-          onPick={(l) => upd({ loader: l, loaderVersion: null })}
+          onPick={(l) => { if (l !== inst.loader) upd({ loader: l, loaderVersion: null }); }}
         />
 
         {inst.loader !== 'vanilla' && (
@@ -184,11 +194,15 @@ export function InstanceSettings({ inst }: { inst: Instance }) {
             <label className="l">{t('Версия загрузчика')}</label>
             <select
               value={inst.loaderVersion ?? ''}
-              onChange={(e) => upd({ loaderVersion: e.target.value || null })}
+              disabled={!versions}
+              onChange={(e) => {
+                const v = e.target.value;
+                if (versions && (!v || versions.includes(v))) upd({ loaderVersion: v || null });
+              }}
             >
               <option value="">
-                {s.loaderVersions[0]
-                  ? t('Автоматически ({v})', { v: s.loaderVersions[0] })
+                {autoVersion
+                  ? t('Автоматически ({v})', { v: autoVersion })
                   : t('Автоматически')}
               </option>
               {lvOpts.map((v) => (
@@ -197,6 +211,19 @@ export function InstanceSettings({ inst }: { inst: Instance }) {
                 </option>
               ))}
             </select>
+            {!currentChoices && <p className="hint" role="status">{t('Загрузка версий…')}</p>}
+            {currentChoices?.error !== undefined && (
+              <div className="row g8" style={{ flexWrap: 'wrap' }}>
+                <span role="alert">{t('Не удалось загрузить версии загрузчика.')} {currentChoices.error}</span>
+                <button type="button" className="btn sm" onClick={() => setLoaderAttempt(n => n + 1)}>{t('Повторить')}</button>
+              </div>
+            )}
+            {versions?.length === 0 && (
+              <div className="row g8">
+                <span className="hint">{t('Список версий пуст')}</span>
+                <button type="button" className="btn sm" onClick={() => setLoaderAttempt(n => n + 1)}>{t('Повторить')}</button>
+              </div>
+            )}
           </>
         )}
 
@@ -205,6 +232,7 @@ export function InstanceSettings({ inst }: { inst: Instance }) {
           value={inst.mcVersion}
           onChange={(e) => {
             const id = e.target.value;
+            if (id === inst.mcVersion) return;
             const v = s.versions.find((x) => x.id === id);
             const javaMajor = inst.javaPath ? undefined : releaseJavaMajor(id, v?.kind);
             upd({ mcVersion: id, loaderVersion: null, ...(javaMajor === undefined ? {} : { javaMajor }) });
@@ -227,6 +255,11 @@ export function InstanceSettings({ inst }: { inst: Instance }) {
             );
           })}
         </select>
+
+        <div className="row" style={{ marginTop: 6 }}>
+          <button type="button" className="btn sm" onClick={() => setCustomOpen(true)}>{t('Своя версия')}</button>
+        </div>
+        {customOpen && <CustomVersionModal open versions={s.versions} onClose={() => setCustomOpen(false)} />}
 
         <label className="l">{t('Иконка профиля')}</label>
         <div className="row">
@@ -327,14 +360,15 @@ export function InstanceSettings({ inst }: { inst: Instance }) {
             {inst.gameDir || `instances/${inst.id}/minecraft/`}
           </div>
           <div className="row g8" style={{ marginTop: 8, flexWrap: 'wrap' }}>
-            <button className="btn sm" onClick={() => void pickGameDir()}>
+            <button className="btn sm" disabled={s.gameDirBusy[inst.id]} onClick={() => void pickGameDir()}>
               {t('Выбрать папку')}
             </button>
-            {inst.gameDir && (
-              <button className="btn sm" onClick={() => void resetGameDir()}>
+            {inst.gameDir && (<>
+              <button className="btn sm" disabled={s.gameDirBusy[inst.id]} onClick={() => void resetGameDir()}>
                 {t('Вернуть папку профиля')}
               </button>
-            )}
+              <button className="btn sm" disabled={s.gameDirBusy[inst.id]} onClick={() => void resetGameDir(true)}>{t('Начать с пустой папки')}</button>
+            </>)}
           </div>
           <div className="hint" style={{ marginTop: 8 }}>
             {t('Моды, миры, скриншоты и конфиги хранятся в этой папке. Подойдёт и существующий .minecraft — его содержимое останется на месте.')}
@@ -361,7 +395,7 @@ export function InstanceSettings({ inst }: { inst: Instance }) {
             value={inst.ramMinMb}
             min={512}
             max={maxRam}
-            onChange={(v) => upd({ ramMinMb: v, ramMaxMb: Math.max(v, inst.ramMaxMb) })}
+            onChange={(v) => upd({ ramMinMb: v, ...(v > inst.ramMaxMb ? { ramMaxMb: v } : {}) })}
           />
           <div className="row" style={{ justifyContent: 'space-between', marginTop: 10 }}>
             <span>{t('Максимум')}</span>
@@ -371,7 +405,7 @@ export function InstanceSettings({ inst }: { inst: Instance }) {
             value={inst.ramMaxMb}
             min={512}
             max={maxRam}
-            onChange={(v) => upd({ ramMaxMb: v, ramMinMb: Math.min(v, inst.ramMinMb) })}
+            onChange={(v) => upd({ ramMaxMb: v, ...(v < inst.ramMinMb ? { ramMinMb: v } : {}) })}
           />
           <div className="hint" style={{ marginTop: 4 }}>
             {t('В системе доступно {x}. Для сборок обычно хватает 4–8 ГБ.', { x: gb(s.systemRamMb) })}
@@ -480,6 +514,7 @@ export function InstanceSettings({ inst }: { inst: Instance }) {
   } else if (s.sec === 'c') {
     body = (
       <ContentTab
+        key={JSON.stringify([inst.id, inst.gameDir])}
         inst={inst}
         onOpenConfigs={(name) => {
           setCfgMod({ id: inst.id, name });
@@ -488,7 +523,7 @@ export function InstanceSettings({ inst }: { inst: Instance }) {
       />
     );
   } else if (s.sec === 'p') {
-    body = <PackTab key={inst.id} inst={inst} initialMod={cfgMod?.id === inst.id ? cfgMod.name : null} />;
+    body = <PackTab key={JSON.stringify([inst.id, inst.gameDir])} inst={inst} initialMod={cfgMod?.id === inst.id ? cfgMod.name : null} />;
   } else if (s.sec === 'u') {
     body = <UpdatesTab key={inst.id} inst={inst} />;
   } else if (s.sec === 'm') {
@@ -496,9 +531,9 @@ export function InstanceSettings({ inst }: { inst: Instance }) {
   } else if (s.sec === 'srv') {
     body = <ServersTab key={inst.id} inst={inst} />;
   } else if (s.sec === 'v') {
-    body = <ConsoleTab inst={inst} />;
+    body = <ConsoleTab key={JSON.stringify([inst.id, inst.gameDir])} inst={inst} />;
   } else if (s.sec === 'lg') {
-    body = <LogsTab inst={inst} />;
+    body = <LogsTab key={inst.id} inst={inst} />;
   } else if (s.sec === 'sc') {
     body = <ScannerTab inst={inst} />;
 
@@ -507,7 +542,7 @@ export function InstanceSettings({ inst }: { inst: Instance }) {
   } else if (s.sec === 'bm') {
     body = <BenchTab key={inst.id} inst={inst} />;
   } else {
-    body = <ScreenshotsTab inst={inst} />;
+    body = <ScreenshotsTab key={JSON.stringify([inst.id, inst.gameDir])} inst={inst} />;
   }
 
   return (

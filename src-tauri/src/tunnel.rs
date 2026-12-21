@@ -18,7 +18,7 @@ use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
@@ -43,6 +43,8 @@ pub struct P2p {
     pub port: u16,
     /// Мы принимаем (`true`) или подключаемся (`false`).
     pub hosting: bool,
+    /// Профиль мира на стороне хозяина; у гостя нет локального хозяина.
+    pub profile_id: Option<String>,
     /// Комната уже создана, но мир ещё не открыт для сети.
     pub waiting: bool,
 }
@@ -81,6 +83,8 @@ struct Peer {
 
 struct Session {
     endpoint: Endpoint,
+    profile: Option<String>,
+    listener: Option<tokio::task::JoinHandle<()>>,
     /// Соединение гостя с хозяином: по нему гость шлёт команды комнаты.
     conn: Option<Connection>,
     code: String,
@@ -100,9 +104,8 @@ struct Hello {
     name: String,
 }
 
+static TRANSITION:tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static SESSION: Lazy<Mutex<Option<Session>>> = Lazy::new(|| Mutex::new(None));
-/// Порт, который игра открыла для сети. 0 — мир ещё не открыт.
-static GAME_PORT: AtomicU16 = AtomicU16::new(0);
 /// Поколение комнаты.
 static ROOM_GEN: AtomicU64 = AtomicU64::new(0);
 /// Кто подключён к нашей комнате (только у хозяина).
@@ -289,7 +292,7 @@ async fn kick_peer(slot: u64) {
 
 /// Принимающий: каждое входящее соединение обслуживаем в своём потоке,
 /// а каждый входящий поток — это одно TCP-подключение к игре.
-async fn serve(endpoint: Endpoint) {
+async fn serve(endpoint: Endpoint, room:u64) {
     while let Some(incoming) = endpoint.accept().await {
         let Ok(accepting) = incoming.accept() else {
             continue;
@@ -297,12 +300,12 @@ async fn serve(endpoint: Endpoint) {
         let Ok(conn) = accepting.await else {
             continue;
         };
-        tokio::spawn(handle_conn(conn));
+        tokio::spawn(handle_conn(conn,room));
     }
 }
 
 /// Один гость: приветствие с токеном, список комнаты, команды и TCP-потоки.
-async fn handle_conn(conn: Connection) {
+async fn handle_conn(conn: Connection, room:u64) {
     let slot = SLOT.fetch_add(1, Ordering::Relaxed);
 
     // Здороваемся только с тем, кто знает актуальный код.
@@ -320,7 +323,7 @@ async fn handle_conn(conn: Connection) {
         return;
     };
     let token = TOKEN.lock().unwrap().clone();
-    if hello.token != token {
+    if !alive(room) || hello.token != token {
         // Старый код после «Новый код» больше не пускает.
         conn.close(0u32.into(), b"old code");
         return;
@@ -359,7 +362,7 @@ async fn handle_conn(conn: Connection) {
             break;
         };
         // Друг может зайти раньше, чем хозяин откроет мир: ждём порт.
-        let Some(port) = wait_game_port().await else {
+        let Some(port) = wait_game_port(room).await else {
             continue;
         };
         let Ok(tcp) = TcpStream::connect(("127.0.0.1", port)).await else {
@@ -377,55 +380,33 @@ async fn handle_conn(conn: Connection) {
 }
 
 /// Ждёт, пока в игре откроют мир для сети (до 20 секунд).
-async fn wait_game_port() -> Option<u16> {
+async fn wait_game_port(room:u64) -> Option<u16> {
     for _ in 0..40 {
-        let port = GAME_PORT.load(Ordering::Relaxed);
-        if port != 0 {
-            return Some(port);
+        {
+            let sessions=SESSION.lock().unwrap();
+            let s=sessions.as_ref().filter(|s|s.hosting && s.gen==room)?;
+            if let Some(port)=crate::net::live_port(s.profile.as_deref()?) {return Some(port);}
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     None
 }
 
-/// Следит за логами игры: как только мир открыт для сети — запоминаем порт,
-/// закрыт — забываем. Так комнату можно создать заранее, до запуска игры.
-fn watch_game(room: u64) {
-    tokio::spawn(async move {
-        let mine = |s: &Session| s.hosting && s.gen == room;
-        loop {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            let hosting = SESSION.lock().unwrap().as_ref().map(mine).unwrap_or(false);
-            if !hosting {
-                return;
-            }
-            let port = crate::net::lan_any().await.ok().flatten().unwrap_or(0);
-            // Порт из лога может быть от уже закрытого мира — проверяем, что он слушается.
-            let live = if port > 0 {
-                TcpStream::connect(("127.0.0.1", port)).await.is_ok()
-            } else {
-                false
-            };
-            GAME_PORT.store(if live { port } else { 0 }, Ordering::Relaxed);
-            if live {
-                if let Some(s) = SESSION.lock().unwrap().as_mut() {
-                    if s.gen == room {
-                        s.port = port;
-                        s.local = format!("127.0.0.1:{port}");
-                    }
-                }
-            }
-        }
-    });
+/// Under TRANSITION, opening or joining is not implicit consent to close
+/// a different room, including a Create that finished during navigation.
+fn require_room_vacant(occupied: bool) -> Res<()> {
+    if occupied { return err("Канал уже открыт. Сначала остановите его."); }
+    Ok(())
 }
 
 /// Принимающий: создаёт комнату и отдаёт код. `port` — если мир уже открыт;
 /// `None` — комната ждёт, пока в игре нажмут «Открыть для сети».
-pub async fn open(port: Option<u16>, me: String) -> Res<P2p> {
-    stop().await;
+async fn open(id:String, port: Option<u16>, me: String) -> Res<P2p> {
+    let _change=TRANSITION.lock().await;
+    require_room_vacant(SESSION.lock().unwrap().is_some())?;
+    stop_locked().await; // Reset bookkeeping only after confirming there is no session to stop.
     let me = clean_name(&me);
-    let port = port.unwrap_or(0);
-    GAME_PORT.store(port, Ordering::Relaxed);
+    let port = port.or_else(||crate::net::live_port(&id)).unwrap_or(0);
     let endpoint = bind().await?;
     // Код работает, только когда узел вышел в сеть и опубликовал свой адрес.
     let _ = tokio::time::timeout(ONLINE_WAIT, endpoint.online()).await;
@@ -437,12 +418,12 @@ pub async fn open(port: Option<u16>, me: String) -> Res<P2p> {
     } else {
         String::new()
     };
-    tokio::spawn(serve(endpoint.clone()));
     let room = gen();
-    watch_game(room);
+    let server = endpoint.clone();
     *SESSION.lock().unwrap() = Some(Session {
         endpoint,
         conn: None,
+        profile:Some(id.clone()),listener:None,
         code: code.clone(),
         local: local.clone(),
         port,
@@ -450,23 +431,26 @@ pub async fn open(port: Option<u16>, me: String) -> Res<P2p> {
         me,
         gen: room,
     });
+    tokio::spawn(serve(server,room));
     Ok(P2p {
         code,
         local,
         port,
         hosting: true,
+        profile_id: Some(id),
         waiting: port == 0,
     })
 }
 
 /// Принимающий: мир уже открыт на `port`.
-pub async fn host(port: u16, me: String) -> Res<P2p> {
-    open(Some(port), me).await
+pub async fn host(id:String, port: u16, me: String) -> Res<P2p> {
+    if crate::net::live_port(&id)!=Some(port) {return err("Этот мир профиля не открыт для сети");}
+    open(id, Some(port), me).await
 }
 
 /// Принимающий: комната заранее — код можно отдать друзьям до запуска игры.
-pub async fn room(me: String) -> Res<P2p> {
-    open(None, me).await
+pub async fn room(id:String, me: String) -> Res<P2p> {
+    open(id, None, me).await
 }
 
 /// Подключающийся: находит друга по коду и поднимает локальный порт для Minecraft.
@@ -481,11 +465,12 @@ pub async fn join(code: &str, me: String) -> Res<P2p> {
         _ => return err("Код устарел — попросите у друга новый"),
     };
     let id: EndpointId = id.parse().map_err(|e| msg("Код не распознан", e))?;
-    stop().await;
+    let _change=TRANSITION.lock().await;
+    require_room_vacant(SESSION.lock().unwrap().is_some())?;
+    stop_locked().await; // Reset bookkeeping only after confirming there is no session to stop.
     let endpoint = bind().await?;
-    let conn = endpoint
-        .connect(EndpointAddr::new(id), ALPN)
-        .await
+    let conn = tokio::time::timeout(JOIN_WAIT, endpoint.connect(EndpointAddr::new(id), ALPN))
+        .await.map_err(|_| AppError::Msg("Хозяин комнаты не отвечает".into()))?
         .map_err(|e| msg("Не удалось соединиться с другом", e))?;
 
     // Приветствие: токен комнаты и имя. Хозяин проверит код и пришлёт комнату.
@@ -513,13 +498,11 @@ pub async fn join(code: &str, me: String) -> Res<P2p> {
         let _ = endpoint.close().await;
         return err("Не удалось войти: код устарел или хозяин отклонил подключение");
     };
-    *GUEST.lock().unwrap() = Some(room);
-
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let room_gen = gen();
     let bridge_conn = conn.clone();
-    tokio::spawn(async move {
+    let listener_task = tokio::spawn(async move {
         loop {
             let Ok((tcp, _)) = listener.accept().await else {
                 break;
@@ -536,6 +519,19 @@ pub async fn join(code: &str, me: String) -> Res<P2p> {
 
     // Обновления комнаты от хозяина: список игроков, владелец, «тебя исключили».
     let state_conn = conn.clone();
+    *GUEST.lock().unwrap() = Some(room);
+    let local = format!("127.0.0.1:{port}");
+    *SESSION.lock().unwrap() = Some(Session {
+        endpoint,
+        conn: Some(conn),
+        listener:Some(listener_task),profile:None,
+        code: code.to_string(),
+        local: local.clone(),
+        port,
+        hosting: false,
+        me,
+        gen: room_gen,
+    });
     tokio::spawn(async move {
         loop {
             let Ok(mut recv) = state_conn.accept_uni().await else {
@@ -548,37 +544,23 @@ pub async fn join(code: &str, me: String) -> Res<P2p> {
                 continue;
             };
             if room.kicked {
-                if alive(room_gen) {
-                    *NOTICE.lock().unwrap() = Some("Вас исключили из комнаты".to_string());
-                    stop().await;
-                }
+                stop_if_current(room_gen,"Вас исключили из комнаты").await;
                 return;
             }
-            *GUEST.lock().unwrap() = Some(room);
+            let sessions=SESSION.lock().unwrap();
+            if !sessions.as_ref().is_some_and(|s|s.gen==room_gen){return;}
+            *GUEST.lock().unwrap()=Some(room);
         }
         // Связь оборвалась не по нашей воле — говорим об этом игроку.
-        if alive(room_gen) {
-            *NOTICE.lock().unwrap() = Some("Связь с комнатой потерялась".to_string());
-            stop().await;
-        }
+        stop_if_current(room_gen,"Связь с комнатой потерялась").await;
     });
 
-    let local = format!("127.0.0.1:{port}");
-    *SESSION.lock().unwrap() = Some(Session {
-        endpoint,
-        conn: Some(conn),
-        code: code.to_string(),
-        local: local.clone(),
-        port,
-        hosting: false,
-        me,
-        gen: room_gen,
-    });
     Ok(P2p {
         code: code.to_string(),
         local,
         port,
         hosting: false,
+        profile_id: None,
         waiting: false,
     })
 }
@@ -596,15 +578,32 @@ fn alive(room: u64) -> bool {
 
 /// Закрывает канал, если он был открыт.
 pub async fn stop() {
+    let _change=TRANSITION.lock().await;
+    stop_locked().await;
+}
+
+async fn stop_if_current(generation:u64, notice:&str){
+    let _change=TRANSITION.lock().await;
+    if alive(generation) {
+        *NOTICE.lock().unwrap()=Some(notice.into());
+        stop_locked().await;
+    }
+}
+
+async fn stop_listener(listener: Option<tokio::task::JoinHandle<()>>) {
+    if let Some(task)=listener {task.abort(); let _=task.await;}
+}
+
+async fn stop_locked() {
     // Наблюдатель логов прошлой комнаты должен выйти.
     gen();
-    GAME_PORT.store(0, Ordering::Relaxed);
     PEERS.lock().unwrap().clear();
     ADMIN.store(0, Ordering::Relaxed);
     TOKEN.lock().unwrap().clear();
     *GUEST.lock().unwrap() = None;
     let old = SESSION.lock().unwrap().take();
     if let Some(s) = old {
+        stop_listener(s.listener).await;
         s.endpoint.close().await;
     }
 }
@@ -699,19 +698,40 @@ pub fn active() -> Option<P2p> {
     let guard = SESSION.lock().unwrap();
     let s = guard.as_ref()?;
     let port = if s.hosting {
-        GAME_PORT.load(Ordering::Relaxed)
+        s.profile.as_deref().and_then(crate::net::live_port).unwrap_or(0)
     } else {
         s.port
     };
     Some(P2p {
         code: s.code.clone(),
-        local: if s.hosting && port > 0 {
-            format!("127.0.0.1:{port}")
+        local: if s.hosting {
+            if port > 0 {format!("127.0.0.1:{port}")} else {String::new()}
         } else {
             s.local.clone()
         },
         port,
         hosting: s.hosting,
+        profile_id: s.profile.clone(),
         waiting: s.hosting && port == 0,
     })
+}
+
+#[cfg(test)]
+mod listener_tests {
+    use super::*;
+    #[test]
+    fn opening_or_joining_requires_explicit_stop_of_an_existing_room() {
+        assert!(require_room_vacant(false).is_ok());
+        assert!(require_room_vacant(true).unwrap_err().to_string().contains("остановите"));
+    }
+
+    #[tokio::test]
+    async fn stop_releases_the_guest_port_before_returning() {
+        let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr=listener.local_addr().unwrap();
+        let task=tokio::spawn(async move {while let Ok((_client,_))=listener.accept().await {}});
+        assert!(TcpListener::bind(addr).await.is_err());
+        stop_listener(Some(task)).await;
+        let _reuse=TcpListener::bind(addr).await.expect("immediately reusable after Stop");
+    }
 }

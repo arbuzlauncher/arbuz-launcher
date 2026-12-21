@@ -1,10 +1,11 @@
 // Добавление и удаление пользовательских версий Minecraft.
-import { useState, type MouseEvent } from 'react';
+import { useRef, useState, type MouseEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { open as openFile } from '@tauri-apps/plugin-dialog';
 import { api, type McVersion } from '../lib/api';
 import { useT } from '../lib/i18n';
-import { useStore } from '../store';
+import { useDialogFocus } from '../lib/dialog-focus';
+import { askConfirm, flushPendingSaves, useStore } from '../store';
 
 export function CustomVersionModal({
   open,
@@ -22,6 +23,9 @@ export function CustomVersionModal({
   const [jarPath, setJarPath] = useState('');
   const [busy, setBusy] = useState(false);
 
+  const dialog = useRef<HTMLDivElement>(null);
+  const dismiss = () => { if (!busy) onClose(); };
+  useDialogFocus(dialog, open, dismiss);
   if (!open) return null;
 
   const toast = (m: string) => useStore.getState().toastMsg(m);
@@ -44,10 +48,6 @@ export function CustomVersionModal({
     }
   };
 
-  const refresh = async () => {
-    useStore.getState().set({ versions: await api.listMcVersions() });
-  };
-
   const add = async () => {
     const vid = id.trim();
     if (!vid) {
@@ -60,8 +60,10 @@ export function CustomVersionModal({
     }
     setBusy(true);
     try {
-      await api.addCustomVersion(vid, base, jsonPath || null, jarPath || null);
-      await refresh();
+      const key = await api.addCustomVersion(vid, base, jsonPath || null, jarPath || null);
+      const store = useStore.getState();
+      if (!store.versions.some((v) => v.id === key))
+        store.set({ versions: [{id:key, kind:'custom', releaseTime:''}, ...store.versions] });
       toast(t('Версия добавлена: {id}', { id: vid }));
       setId('');
       onClose();
@@ -75,8 +77,16 @@ export function CustomVersionModal({
   const remove = async (vid: string) => {
     setBusy(true);
     try {
+      if (!await askConfirm({
+        title: t('Удалить версию?'),
+        text: t('Версия {id} будет убрана из списка. Копия файлов останется в shared/removed-versions.', { id: vid }),
+        yes: t('Удалить'), danger: true,
+      })) return;
+      // The dependency check uses persisted profiles. Keep a just-selected version protected.
+      await flushPendingSaves();
       await api.removeCustomVersion(vid);
-      await refresh();
+      const store = useStore.getState();
+      store.set({ versions: store.versions.filter((v) => v.id !== vid) });
       toast(t('Версия удалена: {id}', { id: vid }));
     } catch (e) {
       toast(String(e));
@@ -86,7 +96,7 @@ export function CustomVersionModal({
   };
 
   const backdrop = (e: MouseEvent<HTMLDivElement>) => {
-    if (e.target === e.currentTarget) onClose();
+    if (e.target === e.currentTarget) dismiss();
   };
 
   const customs = versions.filter((v) => v.kind === 'custom');
@@ -94,7 +104,7 @@ export function CustomVersionModal({
 
   return createPortal(
     <div className="ov" onClick={backdrop}>
-      <div className="mod" style={{ width: 560 }}>
+      <div ref={dialog} role="dialog" aria-modal="true" aria-label={t('Своя версия')} tabIndex={-1} className="mod" style={{ width: 560 }}>
         <div className="r">
           <h2>{t('Своя версия')}</h2>
           <p className="hint" style={{ marginBottom: 14 }}>
@@ -144,7 +154,7 @@ export function CustomVersionModal({
             <button className="btn pr" disabled={busy} onClick={() => void add()}>
               {t('Добавить')}
             </button>
-            <button className="btn" onClick={onClose}>
+            <button className="btn" disabled={busy} onClick={dismiss}>
               {t('Отмена')}
             </button>
           </div>

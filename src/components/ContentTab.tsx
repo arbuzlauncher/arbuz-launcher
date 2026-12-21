@@ -1,12 +1,12 @@
 // Вкладка «Контент» профиля (vMods + cl из макета)
 import { convertFileSrc } from '@tauri-apps/api/core';
-import { memo, useCallback, useState, type CSSProperties } from 'react';
+import { memo, useCallback, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import { pi } from '../lib/art';
 import { api, type ContentItem, type Instance } from '../lib/api';
 import { fmtBytes } from '../lib/format';
 import { useT } from '../lib/i18n';
 import { LOADER_LABEL } from '../lib/labels';
-import { curAccount, askConfirm, iconUrl, loadProfileContent, useArtTheme, useStore } from '../store';
+import { curAccount, curInstance, askConfirm, answerConfirm, type ConfirmReq, iconUrl, loadProfileContent, useArtTheme, useStore } from '../store';
 import { Avatar, Toggle } from './Controls';
 import { ConflictsPanel } from './ConflictsPanel';
 import { ModListsPanel } from './ModListsPanel';
@@ -60,6 +60,7 @@ export function ContentTab({
   const cq = useStore((s) => s.cq);
   const flt = useStore((s) => s.flt);
   const items = useStore((s) => s.content);
+  const contentError = useStore((s) => s.contentError);
   const instances = useStore((s) => s.instances);
   const dataRoot = useStore((s) => s.dataRoot);
   const skins = useStore((s) => s.skins);
@@ -97,11 +98,25 @@ export function ContentTab({
   const toBrowse = () =>
     useStore.getState().set({ view: 'browse', tgt: inst.id, bt: flt === 'all' ? 'mod' : flt });
 
+  const depsRevision = useRef(0);
+  const ownConfirm = useRef<ConfirmReq | null>(null);
+  useLayoutEffect(() => () => {
+    ++depsRevision.current;
+    if (ownConfirm.current && useStore.getState().confirm === ownConfirm.current) answerConfirm(false);
+    ownConfirm.current = null;
+  }, []);
   const fixDeps = async () => {
+    const revision = ++depsRevision.current;
+    const current = () => {
+      const st = useStore.getState();
+      return revision === depsRevision.current && st.view === 'p' && st.sec === 'c' &&
+        curInstance(st)?.id === inst.id && curInstance(st)?.gameDir === inst.gameDir;
+    };
     setBusy(true);
     try {
       const plan = await api.aiDependencyPlan(inst.id);
-      const lines = [plan.note];
+      if (!current()) return;
+      const lines = [t('Профиль: {name}', { name: inst.name }), plan.note];
       if (plan.updates.length) {
         lines.push(
           ...plan.updates
@@ -117,24 +132,29 @@ export function ContentTab({
             .map((i) => `${i.severity === 'error' ? '✕' : '!'} ${i.title}`),
         );
       }
-      const ok = await askConfirm({
+      const pending = askConfirm({
         title: t('ИИ: исправить зависимости'),
         text: lines.join('\n'),
         yes: plan.updates.length ? t('Обновить всё совместимое') : t('Ок'),
         no: t('Отмена'),
       });
+      ownConfirm.current = useStore.getState().confirm;
+      const ok = await pending;
+      if (!current()) return;
+      ownConfirm.current = null;
       if (ok && plan.updates.length) {
         const n = await api.applyUpdates(
           inst.id,
-          plan.updates.map((u) => u.file),
+          plan.updates,
         );
+        if (!current()) return;
         await reload();
-        useStore.getState().toastMsg(t('Обновлено файлов: {n}', { n }));
+        if (current()) useStore.getState().toastMsg(t('Обновлено файлов: {n}', { n }));
       }
     } catch (e) {
-      useStore.getState().toastMsg(String(e));
+      if (current()) useStore.getState().toastMsg(String(e));
     } finally {
-      setBusy(false);
+      if (current()) setBusy(false);
     }
   };
 
@@ -228,7 +248,7 @@ export function ContentTab({
       {showConflicts && <ConflictsPanel inst={inst} onApplied={reload} revision={items} />}
       {showLists && <ModListsPanel inst={inst} onInstalled={reload} />}
       <div className="panel">
-        {shown.length > 0 ? (
+        {contentError ? <div role="alert">{t('Не удалось загрузить контент')}: {contentError} <button type="button" className="btn sm" onClick={() => void reload()}>{t('Повторить')}</button></div> : shown.length > 0 ? (
           <table>
             <thead>
               <tr>
@@ -242,7 +262,7 @@ export function ContentTab({
             </thead>
             <tbody>
               {shown.map((m, n) => (
-                <tr key={m.file} style={{ '--i': n } as CSSProperties}>
+                <tr key={JSON.stringify([m.file, m.enabled])} style={{ '--i': n } as CSSProperties}>
                   <td>
                     <Toggle label={m.name} on={m.enabled} onClick={() => void run(() => api.toggleContent(inst.id, m.file, !m.enabled))} />
                   </td>
@@ -279,7 +299,7 @@ export function ContentTab({
                           {m.isolated ? t('Изолирован') : t('Изолировать')}
                         </button>
                       )}
-                      <button className="btn sm" disabled={busy} onClick={() => void run(() => api.removeContent(inst.id, m.file))}>
+                      <button className="btn sm" disabled={busy} onClick={() => void run(() => api.removeContent(inst.id, m.file, m.enabled))}>
                         {t('Удалить')}
                       </button>
                     </div>

@@ -3,8 +3,10 @@ import { convertFileSrc } from '@tauri-apps/api/core';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { api, type Config } from '../lib/api';
 import { onProgress } from '../lib/events';
+import { refreshLauncherUpdate } from '../lib/launcherUpdates';
 import { LANG_EN, LANGS, normLang, useT } from '../lib/i18n';
-import { flushConfig, setConfigLive, useStore } from '../store';
+import { isSignatureStyle } from '../lib/theme';
+import { flushConfig, importGlobalSettings, refreshInstalledJava, setConfigLive, useStore } from '../store';
 import { AiSettings } from './AiSettings';
 import { AnimSettings } from './AnimSettings';
 import { ColorPicker, PRESET_COLORS } from './ColorPicker';
@@ -57,9 +59,8 @@ export function AppSettings() {
     setJavaPct(0);
     try {
       await api.installJava(major);
-      const list = await api.detectJavas();
-      useStore.getState().set({ javas: list });
       useStore.getState().toastMsg(t('Java {v} установлена', { v: major }));
+      await refreshInstalledJava().catch(() => { /* The list shows the read error. */ });
     } catch (e) {
       useStore.getState().toastMsg(String(e));
     } finally {
@@ -69,10 +70,10 @@ export function AppSettings() {
 
   const findJavas = async () => {
     try {
-      const list = await api.detectJavas();
-      const st = useStore.getState();
-      st.set({ javas: list });
-      st.toastMsg(list.length ? t('Найдено установок Java: {n}', { n: list.length }) : t('Java не найдена'));
+      const list = await refreshInstalledJava();
+      if (list !== null) useStore.getState().toastMsg(
+        list.length ? t('Найдено установок Java: {n}', { n: list.length }) : t('Java не найдена'),
+      );
     } catch (e) {
       useStore.getState().toastMsg(String(e));
     }
@@ -80,6 +81,9 @@ export function AppSettings() {
 
   /** Сохраняет настройки (тема, язык, Java, изоляция…) в JSON-файл. */
   const exportSettings = async () => {
+    const st = useStore.getState();
+    if (st.configFileBusy) return;
+    st.set({ configFileBusy: 'export' });
     try {
       const dest = await save({
         defaultPath: 'arbuz-launcher-settings.json',
@@ -91,11 +95,14 @@ export function AppSettings() {
       useStore.getState().toastMsg(t('Настройки сохранены в файл'));
     } catch (e) {
       useStore.getState().toastMsg(String(e));
-    }
+    } finally { st.set({ configFileBusy: null }); }
   };
 
   /** Читает JSON-файл настроек и сразу применяет его. */
   const importSettings = async () => {
+    const st = useStore.getState();
+    if (st.configFileBusy) return;
+    st.set({ configFileBusy: 'import' });
     try {
       const p = await open({
         multiple: false,
@@ -103,14 +110,11 @@ export function AppSettings() {
         filters: [{ name: 'JSON', extensions: ['json'] }],
       });
       if (typeof p !== 'string') return;
-      await flushConfig();
-      const cfg = await api.importSettings(p);
-      // The backend already persisted the imported configuration.
-      useStore.getState().set({ config: cfg });
+      await importGlobalSettings(p);
       useStore.getState().toastMsg(t('Настройки импортированы'));
     } catch (e) {
       useStore.getState().toastMsg(String(e));
-    }
+    } finally { st.set({ configFileBusy: null }); }
   };
 
   const pickHomeWallpaper = async () => {
@@ -153,9 +157,7 @@ export function AppSettings() {
 
   const checkUpd = async () => {
     try {
-      const u = await api.checkLauncherUpdate();
-      if (u) useStore.getState().set({ appUpdate: u });
-      else s.toastMsg(t('У вас последняя версия лаунчера.'));
+      if (await refreshLauncherUpdate('manual') === 'current') s.toastMsg(t('У вас последняя версия лаунчера.'));
     } catch (e) {
       s.toastMsg(String(e));
     }
@@ -179,8 +181,14 @@ export function AppSettings() {
       <div className="pg">
         <div className="app-settings-columns">
           <div>
+            <ThemePicker />
+
             <h2>{t('Акцентный цвет')}</h2>
-            <div className="panel" style={{ padding: 20 }}>
+            {isSignatureStyle(c.style) ? (
+              <div className="panel appearance-help">
+                {t('У этой темы своя палитра. Акцент отдельного профиля можно изменить на главной.')}
+              </div>
+            ) : <div className="panel" style={{ padding: 20 }}>
               <div className="accent-row">
                 <ColorPicker value={c.accent} onChange={setAccent} title={t('Акцентный цвет')} size={46} />
                 <div className="accent-meta">
@@ -223,7 +231,7 @@ export function AppSettings() {
                   <i />
                 </div>
               </div>
-            </div>
+            </div>}
 
             <h2>{t('Обои главной')}</h2>
             <div className="panel" style={{ padding: 16 }}>
@@ -247,18 +255,22 @@ export function AppSettings() {
               </div>
             </div>
 
-            {c.experimentalThemes && <ThemePicker />}
-
             <h2>{t('Java по умолчанию')}</h2>
             <div className="panel">
+              <button className="btn sm" type="button" aria-pressed={!c.defaultJavaPath}
+                onClick={() => set({defaultJavaPath: null})}>{t('Автоматически')}</button>
               {s.javas.map((j, n) => (
                 <div
                   className="lr"
                   key={j.path}
                   style={{ cursor: 'pointer', alignItems: 'center', '--i': n } as CSSProperties}
-                  onClick={() => set({ defaultJava: j.major })}
+                  role="radio" aria-checked={c.defaultJavaPath === j.path} tabIndex={0}
+                  onKeyDown={(e) => {
+                    if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); set({ defaultJava: j.major, defaultJavaPath: j.path }); }
+                  }}
+                  onClick={() => set({ defaultJava: j.major, defaultJavaPath: j.path })}
                 >
-                  <div className={'ck' + (c.defaultJava === j.major ? ' on' : '')} style={{ padding: 0 }}>
+                  <div className={'ck' + (c.defaultJavaPath === j.path ? ' on' : '')} style={{ padding: 0 }}>
                     <i style={{ borderRadius: '50%' }} />
                   </div>
                   <div className="d">
@@ -267,14 +279,18 @@ export function AppSettings() {
                   </div>
                 </div>
               ))}
-              {s.javas.length === 0 && (
+              {s.javaListStatus === 'loading' && <p className="hint" role="status">{t('Ищу Java…')}</p>}
+              {s.javaListStatus === 'error' && <p className="hint" role="alert">
+                {t('Не удалось прочитать список Java.')} {s.javaListError}
+              </p>}
+              {s.javaListStatus === 'ready' && s.javas.length === 0 && (
                 <div className="hint" style={{ padding: 16 }}>
                   {t('Java не найдена. Нажмите «Найти автоматически».')}
                 </div>
               )}
             </div>
             <div style={{ marginTop: 10 }}>
-              <button className="btn sm" onClick={() => void findJavas()}>
+              <button className="btn sm" disabled={javaBusy !== null} onClick={() => void findJavas()}>
                 {t('Найти автоматически')}
               </button>
             </div>
@@ -363,8 +379,8 @@ export function AppSettings() {
         <h2 style={{ marginTop: 28 }}>{t('Экспериментальные')}</h2>
         <div className="panel" style={{ padding: '6px 18px', maxWidth: 660 }}>
           <div className="sw">
-            <span>{t('Включить темы')}</span>
-            <Toggle label={t('Включить темы')} on={c.experimentalThemes} onClick={() => set({ experimentalThemes: !c.experimentalThemes, ...(c.experimentalThemes ? { style: 'flat' } : {}) })} />
+            <span>{t('Дополнительные темы')}</span>
+            <Toggle label={t('Дополнительные темы')} on={c.experimentalThemes} onClick={() => set({ experimentalThemes: !c.experimentalThemes })} />
           </div>
           <ThemeEnginePanel />
           <PluginsPanel />
@@ -556,10 +572,10 @@ export function AppSettings() {
             {t('Экспорт и импорт настроек: тема, язык, Java, изоляция и прочее. Аккаунты и профили не затрагиваются.')}
           </div>
           <div className="row g8" style={{ flexWrap: 'wrap' }}>
-            <button className="btn sm" onClick={() => void exportSettings()}>
+            <button className="btn sm" disabled={!!s.configFileBusy} aria-busy={s.configFileBusy === 'export'} onClick={() => void exportSettings()}>
               {t('Экспортировать настройки')}
             </button>
-            <button className="btn sm" onClick={() => void importSettings()}>
+            <button className="btn sm" disabled={!!s.configFileBusy} aria-busy={s.configFileBusy === 'import'} onClick={() => void importSettings()}>
               {t('Импортировать настройки')}
             </button>
           </div>

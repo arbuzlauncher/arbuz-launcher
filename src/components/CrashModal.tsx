@@ -2,7 +2,7 @@
 import { useEffect, useState } from 'react';
 import { api, type AiDiagnosis, type CrashDiagnosis } from '../lib/api';
 import { useT } from '../lib/i18n';
-import { useStore } from '../store';
+import { flushConfig, useStore } from '../store';
 
 /** Подпись категории падения. */
 const KIND_LABEL: Record<string, string> = {
@@ -18,38 +18,52 @@ const KIND_LABEL: Record<string, string> = {
   unknown: 'Ошибка',
 };
 
+/** Show only the origin of a custom service, not URL credentials or query values. */
+function recipientName(provider: string, base: string): string | null {
+  const builtins: Record<string, string> = { opencode: 'OpenCode Zen', openai: 'OpenAI', openrouter: 'OpenRouter', groq: 'Groq', deepseek: 'DeepSeek', gemini: 'Google Gemini', anthropic: 'Anthropic' };
+  if (provider !== 'custom') return builtins[provider] ?? null;
+  try {
+    const url = new URL(base);
+    return ['http:', 'https:'].includes(url.protocol) ? url.origin : null;
+  } catch { return null; }
+}
+
 export function CrashModal() {
   const crash = useStore((s) => s.crash);
   const inst = useStore((s) => s.instances.find((i) => i.id === crash?.id));
+  const provider = useStore(s => s.config.aiProvider || 'opencode');
+  const baseUrl = useStore(s => s.config.aiProvider === 'custom' ? s.config.aiBaseUrl : '');
+  const recipient = recipientName(provider, baseUrl);
   const t = useT();
   const [d, setD] = useState<CrashDiagnosis | null>(null);
   const [busy, setBusy] = useState(false);
+  const [diagnosisError, setDiagnosisError] = useState<string | null>(null);
+  const [diagnosisAttempt, retryDiagnosis] = useState(0);
   const [showLog, setShowLog] = useState(false);
   const [ai, setAi] = useState<AiDiagnosis | null>(null);
   const [aiBusy, setAiBusy] = useState(false);
   const [aiErr, setAiErr] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!crash) {
-      setD(null);
-      setShowLog(false);
-      setAi(null);
-      setAiErr(null);
-      return;
-    }
-    let alive = true;
-    setBusy(true);
-    setD(null);
-    setShowLog(false);
+    setAiBusy(false);
     setAi(null);
     setAiErr(null);
+  }, [crash]);
+
+  useEffect(() => {
+    setD(null);
+    setDiagnosisError(null);
+    setShowLog(false);
+    if (!crash) { setBusy(false); return; }
+    let alive = true;
+    setBusy(true);
     void api
       .diagnoseCrash(crash.id)
       .then((r) => {
         if (alive) setD(r);
       })
       .catch((e) => {
-        if (alive) useStore.getState().toastMsg(String(e));
+        if (alive) setDiagnosisError(String(e));
       })
       .finally(() => {
         if (alive) setBusy(false);
@@ -57,7 +71,7 @@ export function CrashModal() {
     return () => {
       alive = false;
     };
-  }, [crash]);
+  }, [crash, diagnosisAttempt]);
 
   if (!crash) return null;
 
@@ -71,18 +85,22 @@ export function CrashModal() {
   const hints = d?.hintKeys?.length ? d.hintKeys.map((k) => t(k, vars)) : (d?.hints ?? []);
 
   const askAi = async () => {
+    if (!recipient || aiBusy) return;
     setAiBusy(true);
     setAiErr(null);
     try {
+      await flushConfig();
       const st = useStore.getState();
+      if (st.crash !== crash) return;
       // Консоль лаунчера — это stdout/stderr процесса; в latest.log попадает
       // не всё, поэтому отдаём ИИ оба источника.
       const consoleText = (st.logs[crash.id] ?? []).slice(-600).join('\n');
-      setAi(await api.aiDiagnoseCrash(crash.id, st.config.lang, consoleText));
+      const result = await api.aiDiagnoseCrash(crash.id, st.config.lang, consoleText, provider, baseUrl);
+      if (useStore.getState().crash === crash) setAi(result);
     } catch (e) {
-      setAiErr(t('Не удалось получить ответ ИИ') + ': ' + String(e));
+      if (useStore.getState().crash === crash) setAiErr(t('Не удалось получить ответ ИИ') + ': ' + String(e));
     } finally {
-      setAiBusy(false);
+      if (useStore.getState().crash === crash) setAiBusy(false);
     }
   };
 
@@ -108,6 +126,11 @@ export function CrashModal() {
           </div>
 
           {busy && <div className="hint" style={{ marginTop: 12 }}>{t('Разбираю отчёт…')}</div>}
+          {!busy && diagnosisError !== null && <div className="panel" role="alert" style={{ marginTop: 12 }}>
+            <b>{t('Не удалось прочитать отчёт о сбое')}</b>
+            <div className="hint">{diagnosisError}</div>
+            <button type="button" className="btn sm" onClick={() => retryDiagnosis(n => n + 1)}>{t('Перепроверить')}</button>
+          </div>}
 
           {d && (
             <>
@@ -169,10 +192,10 @@ export function CrashModal() {
               <div style={{ minWidth: 0 }}>
                 <b>{t('ИИ-разбор')}</b>
                 <div className="hint">
-                  {t('Отправит отчёт и список модов в OpenCode Zen (бесплатная модель)')}
+                  {recipient ? t('Получатель: {provider}. Будут отправлены фрагменты отчёта, лога и консоли, имя профиля, версии игры и Java и список модов.', { provider: recipient }) : t('Укажите провайдера ИИ в настройках.')}
                 </div>
               </div>
-              <button type="button" className="btn pr" disabled={aiBusy} onClick={() => void askAi()}>
+              <button type="button" className="btn pr" disabled={aiBusy || !recipient} onClick={() => void askAi()}>
                 {aiBusy ? t('Читаю логи…') : ai ? t('Переспросить') : t('Помощь от ИИ')}
               </button>
             </div>

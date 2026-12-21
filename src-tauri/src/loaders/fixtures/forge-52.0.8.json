@@ -1,0 +1,39 @@
+{
+  "spec": 1,
+  "version": "1.21.1-forge-52.0.8",
+  "minecraft": "1.21.1",
+  "profile": "forge",
+  "data": {
+    "PATCHED": {
+      "client": "[net.minecraftforge:forge:1.21.1-52.0.8:client]",
+      "server": "[net.minecraftforge:forge:1.21.1-52.0.8:server]"
+    }
+  },
+  "processors": [
+    {
+      "args": [
+        "--clean",
+        "{MC_OFF}",
+        "--output",
+        "{PATCHED}",
+        "--apply",
+        "{BINPATCH}",
+        "--data",
+        "--unpatched"
+      ]
+    }
+  ],
+  "libraries": [
+    {
+      "name": "net.minecraftforge:forge:1.21.1-52.0.8:universal",
+      "downloads": {
+        "artifact": {
+          "path": "net/minecraftforge/forge/1.21.1-52.0.8/forge-1.21.1-52.0.8-universal.jar",
+          "url": "https://maven.minecraftforge.net/net/minecraftforge/forge/1.21.1-52.0.8/forge-1.21.1-52.0.8-universal.jar",
+          "sha1": "1003962f0fc34f4b0f8d50830d066b569060497a",
+          "size": 2449112
+        }
+      }
+    }
+  ]
+}

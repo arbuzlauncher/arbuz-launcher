@@ -68,7 +68,7 @@ pub async fn install_catalog_item(
 }
 
 #[tauri::command]
-pub async fn check_updates(state: State<'_, AppState>, id: String) -> Res<Vec<crate::catalog::UpdateInfo>> {
+pub async fn check_updates(state: State<'_, AppState>, id: String, detailed: Option<bool>) -> Res<serde_json::Value> {
     paths::validate_instance_id(&id)?;
     crate::plugins::hook(
         "catalog.updates.check.before",
@@ -77,9 +77,11 @@ pub async fn check_updates(state: State<'_, AppState>, id: String) -> Res<Vec<cr
     let list = crate::catalog::check_updates(&state, &id).await?;
     crate::plugins::hook(
         "catalog.updates.check.after",
-        serde_json::json!({ "id": id, "updates": &list }),
+        serde_json::json!({ "id": id, "updates": &list.updates, "errors": &list.errors }),
     );
-    Ok(list)
+    if detailed.unwrap_or(false) { return Ok(serde_json::to_value(list)?); }
+    if !list.errors.is_empty() { return crate::error::err(list.errors.join("; ")); }
+    Ok(serde_json::to_value(list.updates)?)
 }
 
 /// План исправления зависимостей: совместимые обновления + замечания сборки.
@@ -103,9 +105,8 @@ pub async fn ai_dependency_plan(
         serde_json::json!({ "instanceId": id }),
     );
     let inst = store::read_instance(&id).await?;
-    let updates = crate::catalog::check_updates(&state, &id)
-        .await
-        .unwrap_or_default();
+    let report = crate::catalog::check_updates(&state, &id).await?;
+    let updates = report.updates;
     let issues = crate::studio::validate(&id).await.unwrap_or_default();
     let hook = crate::plugins::call_hook(
         "ai.dependencies.plan",
@@ -133,6 +134,12 @@ pub async fn ai_dependency_plan(
                 "Найдены совместимые версии модов. Установить их автоматически?".to_string()
             }
         });
+    let note = if report.errors.is_empty() {
+        note
+    } else {
+        let skipped = format!("Не удалось проверить все обновления: {}.", report.errors.join("; "));
+        if updates.is_empty() { skipped } else { format!("{skipped} {note}") }
+    };
     crate::plugins::hook(
         "ai.dependencies.after",
         serde_json::json!({
@@ -155,15 +162,22 @@ pub async fn apply_updates(
     state: State<'_, AppState>,
     id: String,
     files: Vec<String>,
+    selected: Option<Vec<crate::catalog::UpdateChoice>>,
 ) -> Res<u32> {
     paths::validate_instance_id(&id)?;
+    let selected = selected.ok_or_else(|| crate::error::AppError::Msg(
+        "Не указаны подтверждённые версии. Проверьте обновления ещё раз.".into()
+    ))?;
+    if selected.iter().map(|s| &s.file).ne(files.iter()) {
+        return err("Подтверждённый список изменился. Проверьте обновления ещё раз.");
+    }
     if let Some(msg) = crate::plugins::hook_cancel(
         "catalog.updates.apply.before",
         serde_json::json!({ "id": id, "files": files }),
     ) {
         return err(&msg);
     }
-    let n = crate::catalog::apply_updates(&app, &state, &id, files.clone()).await?;
+    let n = crate::catalog::apply_updates(&app, &state, &id, selected).await?;
     crate::plugins::hook(
         "catalog.updates.apply.after",
         serde_json::json!({ "id": id, "files": files, "updated": n }),

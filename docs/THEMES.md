@@ -135,11 +135,18 @@ The same theme can be installed as `.arbtheme` or registered by a plugin.
 
 ## Built-in themes and the theme engine
 
-The launcher's own picker (**Settings → Theme**, shown when
-**Experimental → Enable themes** is on) ships six palettes: Flat, Monet,
-Catppuccin (Mocha/Latte), Dracula (Dracula/Alucard), AMOLED and a fully custom
-theme with color, size and CSS controls. They are compiled into the frontend
-and are not files on disk.
+The launcher's own picker (**Settings → Theme**) offers **Melon Ice**,
+**The End**, **Campfire**, and the two flat palettes without enabling experiments.
+Each signature theme has its own layout details and original bundled scene.
+**Experimental → Additional themes** reveals Monet, Catppuccin (Mocha/Latte),
+Dracula (Dracula/Alucard), AMOLED and the fully custom editor. Choosing a built-in
+theme does not overwrite your custom palette or uninstall theme packages.
+
+From **Home → Profile appearance**, choose a bundled cover and custom accent for
+the selected profile. These override the cover and accent on Home only,
+including the Play button while Home is open. The catalog and settings retain the
+selected launcher theme; each profile can be reset independently. Cover priority:
+profile choice, global Home wallpaper, legacy profile wallpaper, theme default.
 
 The theme engine described on this page is separate. It loads `.arbtheme`
 packages from `<data>/themes/` and from plugins with the `themes` permission.

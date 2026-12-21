@@ -108,7 +108,7 @@ pub async fn plugin_set_enabled(
 pub async fn plugin_reload(state: State<'_, AppState>) -> Res<()> {
     let enabled = state.config.lock().await.plugins_enabled;
     crate::plugins::hook("plugin.reload.before", serde_json::json!({}));
-    manager::reload(enabled);
+    manager::try_reload(enabled)?;
     runtime::emit("plugins.changed", serde_json::json!({ "action": "reload" }));
     crate::plugins::hook("plugin.reload.after", serde_json::json!({}));
     Ok(())
@@ -165,9 +165,10 @@ pub fn plugin_logs() -> Vec<Value> {
 }
 
 #[tauri::command]
-pub fn plugin_logs_clear() {
-    runtime::clear_logs();
+pub fn plugin_logs_clear() -> u64 {
+    let through = runtime::clear_logs();
     crate::plugins::hook("plugin.logs.clear", serde_json::json!({}));
+    through
 }
 
 /// SDK панели: чтение значения из storage.json плагина.
@@ -329,9 +330,9 @@ pub fn plugin_auth_providers() -> Vec<Value> {
 /// `{name, uuid?, token, note?}`; токен кладём в системное хранилище.
 #[tauri::command]
 pub async fn plugin_auth_login(
-    state: State<'_, AppState>,
     provider: String,
     credentials: Value,
+    expected_owner: String,
 ) -> Res<crate::models::Account> {
     let desc = runtime::auth_providers()
         .into_iter()
@@ -342,10 +343,11 @@ pub async fn plugin_auth_login(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    if plugin.is_empty() {
-        return err("У провайдера нет плагина");
+    if plugin.is_empty() || plugin != expected_owner || !runtime::has_permission(&plugin, "auth") {
+        return err("Провайдер входа изменился — откройте форму заново");
     }
-    let results = manager::call_hook(
+    let results = manager::call_owner(
+        &plugin,
         "auth.login",
         &json!({ "provider": provider.clone(), "credentials": credentials, "plugin": plugin }),
     );
@@ -389,6 +391,8 @@ pub async fn plugin_auth_login(
         id: id.clone(),
         kind: crate::models::AccountKind::Plugin,
         plugin_provider: Some(provider.clone()),
+        game_uuid: None,
+        plugin_owner: Some(plugin.clone()),
         name,
         note: result
             .get("note")
@@ -401,16 +405,11 @@ pub async fn plugin_auth_login(
                     .to_string()
             }),
     };
-    crate::accounts::secret_set(
-        &id,
-        &json!({ "provider": provider, "token": token, "plugin": plugin }),
-    )?;
-    crate::accounts::add(acc.clone()).await?;
-    crate::accounts::set_active(&id).await?;
-    {
-        let mut cfg = state.config.lock().await;
-        cfg.active_account = Some(id);
-    }
+    let acc = crate::accounts::save_login(
+        acc,
+        Some(&json!({ "provider": provider, "token": token, "plugin": plugin })),
+    )
+    .await?;
     let _ = manager::call_hook(
         "auth.login.after",
         &json!({ "provider": provider, "account": acc.clone() }),
@@ -437,10 +436,7 @@ pub fn plugin_panel_render(
     let mut result = Value::Null;
     let mut errors: Vec<String> = Vec::new();
     for event in [format!("panel.{panel}.render"), "panel.render".to_string()] {
-        for r in manager::call_hook(&event, &payload) {
-            if r.plugin != plugin {
-                continue;
-            }
+        for r in manager::call_targeted(&plugin, &event, &payload) {
             if let Some(e) = r.error {
                 errors.push(e);
                 continue;
@@ -476,7 +472,7 @@ pub fn plugin_panel_event(plugin: String, event: String, data: Option<Value>) ->
         "event": &event,
         "data": data.unwrap_or(Value::Null),
     });
-    let results = manager::call_hook(&format!("panel.event.{event}"), &payload);
+    let results = manager::call_targeted(&plugin, &format!("panel.event.{event}"), &payload);
     results
         .into_iter()
         .rev()
@@ -582,16 +578,16 @@ pub async fn theme_install(state: State<'_, AppState>, path: String) -> Res<Stri
 }
 
 #[tauri::command]
-pub fn theme_remove(id: String) -> Res<()> {
+pub fn theme_remove(id: String) -> Res<String> {
     if let Some(msg) = crate::plugins::hook_cancel(
         "theme.remove.before",
         serde_json::json!({ "id": id }),
     ) {
         return err(&msg);
     }
-    crate::themes::remove(&id)?;
+    let saved = crate::themes::remove(&id)?;
     crate::plugins::hook("theme.remove.after", serde_json::json!({ "id": id }));
-    Ok(())
+    Ok(saved.to_string_lossy().into_owned())
 }
 
 #[tauri::command]

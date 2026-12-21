@@ -1,8 +1,10 @@
 // Модалка добавления аккаунта (.mod из макета, функция modal())
-import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { api, type DeviceCode } from '../lib/api';
-import { onMsStep } from '../lib/events';
+import { refreshSavedAccounts, selectAccount } from '../lib/accountSelection';
+import { useDialogFocus } from '../lib/dialog-focus';
+import { onMsStep, onPluginEvent } from '../lib/events';
 import { useT } from '../lib/i18n';
 import { useStore } from '../store';
 
@@ -77,15 +79,87 @@ function newAttemptId(): string {
 export function AddAccountModal() {
   const modal = useStore((s) => s.modal);
   const t = useT();
+  const dialog = useRef<HTMLDivElement>(null);
+  const lastPicked = useRef('');
+  const close = useCallback(() => useStore.getState().set({ modal: null }), []);
+  const page = modal?.p === 'plug' ? 'plug:' + modal.provider + ':' + modal.owner : modal?.p;
+  useDialogFocus(dialog, !!modal, close, '#account-menu-trigger');
+  useLayoutEffect(() => {
+    if (!page) {
+      lastPicked.current = '';
+      return;
+    }
+    const root = dialog.current;
+    const target = root?.querySelector<HTMLElement>('[data-dialog-initial]')
+      ?? root?.querySelector<HTMLElement>('.acc-card')
+      ?? root;
+    target?.focus({ preventScroll: true });
+  }, [page]);
+  if (!modal) return null;
+  const choose = (next: NonNullable<typeof modal>, item: string) => {
+    lastPicked.current = item;
+    useStore.getState().set({ modal: next });
+  };
+  return (
+    <div className="ov" onClick={(event: MouseEvent<HTMLDivElement>) => {
+      if (event.target === event.currentTarget) close();
+    }}>
+      <div className="mod acc-mod" ref={dialog} tabIndex={-1} role="dialog" aria-modal="true" aria-label={t('Добавить аккаунт')}>
+        <div className="r">
+          <div className="row g8" style={{ alignItems: 'flex-start' }}>
+            {modal.p !== 'pick' && (
+              <button
+                type="button"
+                className="acc-back"
+                onClick={() => {
+                  lastPicked.current = modal.p === 'plug' ? 'plug:' + modal.provider : modal.p;
+                  useStore.getState().set({ modal: { p: 'pick' } });
+                }}
+              >
+                ← {t('Назад')}
+              </button>
+            )}
+            <button type="button" className="btn sm" style={{ marginInlineStart: 'auto' }} onClick={close}>
+              {t('Закрыть')}
+            </button>
+          </div>
+          <AccountForm key={page} picker={lastPicked.current} choose={choose} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function AccountForm({ picker, choose }: {
+  picker: string;
+  choose: (modal: NonNullable<ReturnType<typeof useStore.getState>['modal']>, item: string) => void;
+}) {
+  const modal = useStore((s) => s.modal);
+  const mounted = useRef(true);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const t = useT();
+  const localized = useRef(t);
+  useLayoutEffect(() => { localized.current = t; }, [t]);
   const [name, setName] = useState('');
   const [login, setLogin] = useState('');
   const [password, setPassword] = useState('');
+  const [characters, setCharacters] = useState<{id:string; name:string}[]>([]);
   const [dc, setDc] = useState<DeviceCode | null>(null);
   const [err, setErr] = useState('');
   const [step, setStep] = useState('');
   const [busy, setBusy] = useState(false);
   const [providers, setProviders] = useState<AuthProvider[]>([]);
+  const [providerStatus, setProviderStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [providerRefresh, retryProviders] = useState(0);
   const [cred, setCred] = useState<Record<string, string>>({});
+  const [savedId, setSavedId] = useState<string | null>(null);
+  const completionFocus = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (savedId && !busy) completionFocus.current?.focus({ preventScroll: true });
+  }, [savedId, busy]);
 
   // Every modal generation owns its own IPC lease and event stream.
   const msAttempt = useRef<string | null>(null);
@@ -93,31 +167,80 @@ export function AddAccountModal() {
 
   const kind: ModalKind | null = modal?.p ?? null;
   const providerId = modal?.p === 'plug' ? modal.provider : '';
-  const provider = providers.find((p) => p.id === providerId);
+  const candidate = providers.find((p) => p.id === providerId);
+  // A replacement registration with the same public name is not the former recipient.
+  const owner = modal?.p === 'plug' ? modal.owner : undefined;
+  useLayoutEffect(() => {
+    if (kind !== 'plug' || savedId) return;
+    if (!candidate) {
+      // A transient read cannot prove removal. An authoritative empty reply can.
+      if (providerStatus === 'ready') setCred({});
+      return;
+    }
+    if (owner !== candidate.plugin) {
+      setCred({});
+      useStore.getState().set({ modal: { p: 'pick' } });
+    }
+  }, [candidate, kind, owner, providerStatus, savedId]);
+  const provider = owner === candidate?.plugin ? candidate : undefined;
 
   useEffect(() => {
-    void api
-      .pluginAuthProviders()
-      .then((list) => setProviders(list as unknown as AuthProvider[]))
-      .catch(() => {});
-  }, []);
+    let live = true;
+    let generation = 0;
+    let unlisten: (() => void) | undefined;
+    const refresh = () => {
+      const current = ++generation;
+      setProviderStatus('loading');
+      void api.pluginAuthProviders().then(list => {
+        if (!live || current !== generation) return;
+        setProviders(list as unknown as AuthProvider[]);
+        setProviderStatus('ready');
+      }).catch(() => {
+        if (live && current === generation) setProviderStatus('error');
+      });
+    };
+    void onPluginEvent(p => {
+      if (p.event === 'plugins.changed' || p.event === 'auth.registered') refresh();
+    }).then(un => { if (!live) un(); else { unlisten = un; refresh(); } }).catch(() => {});
+    refresh();
+    return () => { live = false; unlisten?.(); };
+  }, [providerRefresh]);
 
-  /** Общий финал успешного входа: список аккаунтов, активный, закрытие. */
+  // Provider authentication has already committed the account. A failed
+  // follow-up read or selection must never send credentials to the provider again.
   const done = useCallback(async (id: string, accepts: () => boolean = () => true) => {
-    const list = await api.listAccounts();
-    if (!accepts()) return;
-    const st = useStore.getState();
-    st.set({
-      accounts: list,
-      config: { ...st.config, activeAccount: id },
-      modal: null,
-      menu: false,
-    });
-    st.toastMsg(t('Аккаунт добавлен'));
-    setName('');
-    setLogin('');
-    setPassword('');
-  }, [t]);
+    const current = () => mounted.current && useStore.getState().modal === modal && accepts();
+    if (current()) {
+      setSavedId(id);
+      setErr('');
+      setPassword('');
+      setCred({});
+    }
+    try {
+      // Also refresh a newly saved account if the user closed the old modal,
+      // but never let that old operation select it or close a newer modal.
+      await refreshSavedAccounts();
+      if (!current()) return;
+      if (!await selectAccount(id, current)) {
+        if (current()) setErr(localized.current('Не удалось выбрать сохранённый аккаунт'));
+        return;
+      }
+      const st = useStore.getState();
+      st.set({ modal: null, menu: false });
+      st.toastMsg(localized.current('Аккаунт добавлен'));
+    } catch (error) {
+      if (current()) setErr(String(error));
+    }
+  }, [modal]);
+  const retrySaved = async () => {
+    if (!savedId || busy) return;
+    setBusy(true);
+    try {
+      await done(savedId);
+    } finally {
+      if (mounted.current) setBusy(false);
+    }
+  };
 
   // Этапы входа приходят с бэкенда, чтобы пользователь видел, где именно
   // процесс остановился, а не просто «ничего не произошло».
@@ -125,7 +248,7 @@ export function AddAccountModal() {
     let un: (() => void) | null = null;
     let dead = false;
     void onMsStep((p) => {
-      if (!dead && p.attemptId === msAttempt.current) setStep(t(p.text));
+      if (!dead && p.attemptId === msAttempt.current) setStep(localized.current(p.text));
     }).then((f) => {
       if (dead) f();
       else un = f;
@@ -150,10 +273,10 @@ export function AddAccountModal() {
       await openUrl(linkOf(code));
     } catch {
       if (msAttempt.current === id) {
-        setStep(t('Откройте ссылку ниже в браузере и подтвердите вход'));
+        setStep(localized.current('Откройте ссылку ниже в браузере и подтвердите вход'));
       }
     }
-  }, [t]);
+  }, []);
 
   const startMs = useCallback(async () => {
     stopMs();
@@ -170,10 +293,10 @@ export function AddAccountModal() {
       const code = await api.msBegin(id);
       if (!accepts()) return;
       setDc(code);
-      setStep(t('Ожидание подтверждения в браузере'));
+      setStep(localized.current('Ожидание подтверждения в браузере'));
       void openMs(code, id);
       const account = await api.msPoll(id);
-      if (accepts()) await done(account.id, accepts);
+      await done(account.id, accepts);
     } catch (e) {
       if (!accepts()) return;
       setErr(String(e));
@@ -182,7 +305,7 @@ export function AddAccountModal() {
     } finally {
       if (accepts()) setBusy(false);
     }
-  }, [done, openMs, stopMs, t]);
+  }, [done, openMs, stopMs]);
 
   useEffect(() => {
     if (kind !== 'ms') { setBusy(false); return; }
@@ -190,36 +313,7 @@ export function AddAccountModal() {
     return stopMs;
   }, [kind, startMs, stopMs]);
 
-  const close = useCallback(() => {
-    stopMs();
-    useStore.getState().set({ modal: null });
-    setBusy(false);
-    setName('');
-    setLogin('');
-    setPassword('');
-    setCred({});
-    setErr('');
-    setStep('');
-    setDc(null);
-  }, [stopMs]);
-
-  useEffect(() => {
-    if (!kind) return;
-    const escape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        close();
-      }
-    };
-    document.addEventListener('keydown', escape);
-    return () => document.removeEventListener('keydown', escape);
-  }, [kind, close]);
-
   if (kind === null) return null;
-
-  const closeOnBackdrop = (e: MouseEvent<HTMLDivElement>) => {
-    if (e.target === e.currentTarget) close();
-  };
 
   const addOffline = async () => {
     const nick = name.trim();
@@ -227,48 +321,48 @@ export function AddAccountModal() {
       useStore.getState().toastMsg(t('Введите никнейм'));
       return;
     }
+    if (busy) return;
+    setBusy(true);
     try {
       const acc = await api.offlineAdd(nick);
       // Ник однозначно задаёт UUID, поэтому берём список с бэкэнда:
       // повторное добавление того же ника не создаёт дубликат в интерфейсе.
       await done(acc.id);
     } catch (e) {
-      useStore.getState().toastMsg(String(e));
-      try {
-        const list = await api.listAccounts();
-        useStore.getState().set({ accounts: list });
-      } catch (inner) {
-        useStore.getState().toastMsg(String(inner));
-      }
+      if (mounted.current) useStore.getState().toastMsg(String(e));
+    } finally {
+      if (mounted.current) setBusy(false);
     }
   };
 
-  const addPass = async (k: 'ely' | 'lsk') => {
+  const addPass = async (k: 'ely' | 'lsk', selected: string | null = null) => {
+    if (busy) return;
     if (!login.trim() || !password) {
       useStore.getState().toastMsg(t('Введите логин и пароль'));
       return;
     }
     setBusy(true);
     try {
-      const acc = k === 'ely' ? await api.elybyLogin(login.trim(), password) : await api.littleLogin(login.trim(), password);
+      const acc = k === 'ely' ? await api.elybyLogin(login.trim(), password) : await api.littleLogin(login.trim(), password, selected);
+      if ('profiles' in acc) { if (mounted.current) setCharacters(acc.profiles); return; }
       await done(acc.id);
     } catch (e) {
-      useStore.getState().toastMsg(String(e));
+      if (mounted.current) useStore.getState().toastMsg(String(e));
     } finally {
-      setBusy(false);
+      if (mounted.current) setBusy(false);
     }
   };
 
   const addPlugin = async () => {
-    if (!provider) return;
+    if (!provider || busy) return;
     setBusy(true);
     try {
-      const acc = await api.pluginAuthLogin(provider.id, cred);
+      const acc = await api.pluginAuthLogin(provider.id, cred, provider.plugin);
       await done(acc.id);
     } catch (e) {
-      useStore.getState().toastMsg(String(e));
+      if (mounted.current) useStore.getState().toastMsg(String(e));
     } finally {
-      setBusy(false);
+      if (mounted.current) setBusy(false);
     }
   };
 
@@ -277,20 +371,41 @@ export function AddAccountModal() {
   };
 
   let form = null;
-  if (kind === 'pick') {
+  if (savedId) {
+    form = (
+      <>
+        <h2>{t('Аккаунт сохранён')}</h2>
+        <p className="hint">{busy ? t('Выбираем сохранённый аккаунт…') : t('Повторно входить не нужно.')}</p>
+        {err && <p className="hint" role="alert">{err}</p>}
+        <button ref={completionFocus} className="btn pr" disabled={busy} onClick={() => void retrySaved()}>
+          {t('Повторить выбор аккаунта')}
+        </button>
+      </>
+    );
+  } else if (kind === 'pick') {
     form = (
       <>
         <h2>{t('Добавить аккаунт')}</h2>
         <p className="hint" style={{ marginBottom: 16 }}>
           {t('Выберите, как войти в игру')}
         </p>
+        {providerStatus === 'loading' && <p className="hint" role="status">{t('Проверяю…')}</p>}
+        {providerStatus === 'error' && (
+          <div className="row g8" style={{ flexWrap: 'wrap', marginBottom: 8 }}>
+            <span className="hint" role="alert">{t('Не удалось прочитать список способов входа')}</span>
+            <button type="button" className="btn sm" onClick={() => retryProviders(value => value + 1)}>
+              {t('Повторить проверку')}
+            </button>
+          </div>
+        )}
         <div className="acc-pick">
           {KINDS.map(([k, label]) => (
             <button
               key={k}
               type="button"
               className="acc-card"
-              onClick={() => useStore.getState().set({ modal: { p: k } })}
+              data-dialog-initial={picker === k || (!picker && k === KINDS[0][0]) ? '' : undefined}
+              onClick={() => choose({ p: k }, k)}
             >
               <span className={'acc-ic ' + k}>{KIND_ICON[k]}</span>
               <span className="acc-tx">
@@ -305,10 +420,8 @@ export function AddAccountModal() {
               key={p.id}
               type="button"
               className="acc-card"
-              onClick={() => {
-                setCred({});
-                useStore.getState().set({ modal: { p: 'plug', provider: p.id } });
-              }}
+              data-dialog-initial={picker === 'plug:' + p.id ? '' : undefined}
+              onClick={() => choose({ p: 'plug', provider: p.id, owner: p.plugin }, 'plug:' + p.id)}
             >
               <span className="acc-ic off">🔌</span>
               <span className="acc-tx">
@@ -324,7 +437,7 @@ export function AddAccountModal() {
   } else if (kind === 'ms') {
     form = (
       <>
-        <h2>{t('Вход через Microsoft')}</h2>
+        <h2 tabIndex={-1} data-dialog-initial>{t('Вход через Microsoft')}</h2>
         <p className="hint" style={{ marginBottom: 14 }}>
           {t('Страница входа откроется в браузере, код подставится сам. Лаунчер получит токены Xbox и Minecraft.')}
         </p>
@@ -362,6 +475,10 @@ export function AddAccountModal() {
         )}
       </>
     );
+  } else if (kind === 'lsk' && characters.length > 0) {
+    form = <><h2>{t('Выберите персонажа LittleSkin')}</h2>
+      {characters.map((p, index) => <button key={p.id} className="btn" data-dialog-initial={index === 0 ? '' : undefined} disabled={busy} onClick={() => void addPass('lsk', p.id)}>{p.name}</button>)}
+    </>;
   } else if (kind === 'ely' || kind === 'lsk') {
     form = (
       <>
@@ -369,6 +486,7 @@ export function AddAccountModal() {
         <label className="l">{t('Логин или e-mail')}</label>
         <input
           type="text"
+          data-dialog-initial
           value={login}
           onChange={(e) => setLogin(e.target.value)}
           placeholder="Steve"
@@ -392,6 +510,26 @@ export function AddAccountModal() {
         </button>
       </>
     );
+  } else if (kind === 'plug' && !provider) {
+    form = (
+      <>
+        <h2>{t('Вход через плагин')}</h2>
+        {providerStatus === 'loading' ? (
+          <p className="hint" role="status">{t('Проверяю…')}</p>
+        ) : (
+          <>
+            <p className="hint" role="alert">
+              {t(providerStatus === 'error'
+                ? 'Не удалось прочитать список способов входа'
+                : 'Этот способ входа больше недоступен. Выберите другой или повторите проверку.')}
+            </p>
+            <button type="button" className="btn sm" onClick={() => retryProviders(value => value + 1)}>
+              {t('Повторить проверку')}
+            </button>
+          </>
+        )}
+      </>
+    );
   } else if (kind === 'plug') {
     const fields = provider?.fields?.length
       ? provider.fields
@@ -405,11 +543,12 @@ export function AddAccountModal() {
         <p className="hint" style={{ marginBottom: 14 }}>
           {provider?.hint || provider?.description || t('Этот способ входа добавлен плагином.')}
         </p>
-        {fields.map((f) => (
+        {fields.map((f, index) => (
           <div key={f.key}>
             <label className="l">{f.label || f.key}</label>
             <input
               type={f.type || 'text'}
+              data-dialog-initial={index === 0 ? '' : undefined}
               value={cred[f.key] ?? ''}
               placeholder={f.placeholder}
               onChange={(e) => setCred((c) => ({ ...c, [f.key]: e.target.value }))}
@@ -433,6 +572,7 @@ export function AddAccountModal() {
         <label className="l">{t('Никнейм')}</label>
         <input
           type="text"
+          data-dialog-initial
           maxLength={16}
           placeholder="Steve"
           value={name}
@@ -441,34 +581,12 @@ export function AddAccountModal() {
         <p className="hint" style={{ margin: '8px 0 16px' }}>
           {t('От 3 до 16 символов. Аккаунт не нужен: можно играть на серверах, но скина не будет.')}
         </p>
-        <button className="btn pr" onClick={() => void addOffline()}>
+        <button className="btn pr" disabled={busy} onClick={() => void addOffline()}>
           {t('Добавить')}
         </button>
       </>
     );
   }
 
-  return (
-    <div className="ov" onClick={closeOnBackdrop}>
-      <div className="mod acc-mod" role="dialog" aria-modal="true" aria-label={t('Добавить аккаунт')}>
-        <div className="r">
-          <div className="row g8" style={{ alignItems: 'flex-start' }}>
-            {kind !== 'pick' && (
-              <button
-                type="button"
-                className="acc-back"
-                onClick={() => useStore.getState().set({ modal: { p: 'pick' } })}
-              >
-                ← {t('Назад')}
-              </button>
-            )}
-            <button type="button" className="btn sm" style={{ marginInlineStart: 'auto' }} onClick={close}>
-              {t('Закрыть')}
-            </button>
-          </div>
-          {form}
-        </div>
-      </div>
-    </div>
-  );
+  return form;
 }

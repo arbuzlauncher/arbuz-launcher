@@ -11,6 +11,26 @@ use crate::models::Instance;
 use crate::{paths, store};
 use std::path::{Path, PathBuf};
 
+/// Reads may treat a new, unbound game's missing folder as empty, but not a
+/// missing external binding (including a dangling link or junction).
+pub(crate) fn require_readable_game_binding(game: &Path, external: Option<&str>) -> Res<()> {
+    use std::io::ErrorKind::NotFound;
+    match std::fs::metadata(game) {
+        Ok(meta) if meta.is_dir() => return Ok(()),
+        Err(e) if e.kind() == NotFound && external.is_none() => {
+            if std::fs::symlink_metadata(game).is_err_and(|e| e.kind() == NotFound) {
+                return Ok(());
+            }
+        }
+        _ => {}
+    }
+    let display = external.map(Path::new).unwrap_or(game).display();
+    if external.is_some() {
+        return err(format!("Внешняя папка игры недоступна: {display}. Подключите диск или выберите папку в настройках профиля."));
+    }
+    err(format!("Папка игры недоступна: {display}. Проверьте путь в настройках профиля."))
+}
+
 /// Привязывает папку игры к профилю.
 pub async fn attach(link: &Path, target: &Path) -> Res<()> {
     if let Some(parent) = link.parent() {
@@ -25,10 +45,63 @@ pub async fn attach(link: &Path, target: &Path) -> Res<()> {
     Ok(())
 }
 
+/// Preserve the launcher-owned external-folder binding itself during migration.
+pub(crate) fn clone_legacy_binding(
+    from: &Path,
+    to: &Path,
+    configured: &Path,
+    protected_roots: [&Path; 2],
+) -> std::io::Result<()> {
+    use std::{fs, io, path::Component};
+    fn normal_uri(path: &Path) -> PathBuf {
+        #[cfg(windows)]
+        {
+            let text = path.to_string_lossy();
+            let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+            return PathBuf::from(text.to_lowercase());
+        }
+        #[cfg(not(windows))]
+        path.to_owned()
+    }
+    let unsupported = || io::Error::other("Не удалось подтвердить внешнюю папку игры при миграции");
+    let target = fs::read_link(from)?;
+    if [target.as_path(), configured].iter().any(|path| {
+        !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir))
+    }) {
+        return Err(unsupported());
+    }
+    let normalized = normal_uri(&target);
+    // Windows stores a canonical junction target; the saved picker path may
+    // have used an alias. Comparing metadata only never copies target bytes.
+    let canonical_target = fs::canonicalize(&target).ok().map(|p| normal_uri(&p));
+    let consistent = normal_uri(configured) == normalized
+        || fs::canonicalize(configured).ok().is_some_and(|p| normal_uri(&p) == normalized);
+    if !consistent || protected_roots.into_iter().any(|root| {
+        let root = normal_uri(root);
+        let overlaps = |path: &Path| path.starts_with(&root) || root.starts_with(path);
+        overlaps(&normalized) || canonical_target.as_deref().is_some_and(overlaps)
+    }) {
+        return Err(unsupported());
+    }
+    #[cfg(windows)]
+    {
+        attach_absolute_junction(to, &target).map_err(|e| io::Error::other(e.to_string()))
+    }
+    #[cfg(not(windows))]
+    {
+        std::os::unix::fs::symlink(target, to)
+    }
+}
+
 /// Windows mount-point reparse data. Use filesystem APIs instead of passing
 /// user-facing folder names through cmd.exe.
 #[cfg(windows)]
 fn attach_junction(link: &Path, target: &Path) -> Res<()> {
+    attach_absolute_junction(link, &std::fs::canonicalize(target)?)
+}
+
+#[cfg(windows)]
+fn attach_absolute_junction(link: &Path, target: &Path) -> Res<()> {
     use std::{
         ffi::c_void,
         os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
@@ -46,7 +119,6 @@ fn attach_junction(link: &Path, target: &Path) -> Res<()> {
             overlapped: *mut c_void,
         ) -> i32;
     }
-    let target = std::fs::canonicalize(target)?;
     let wide: Vec<u16> = target.as_os_str().encode_wide().collect();
     let raw = wide
         .strip_prefix(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16])
@@ -168,22 +240,120 @@ fn is_link(meta: &std::fs::Metadata) -> bool {
     }
 }
 
-/// Check the actual filesystem, not potentially stale config. Never recurse
-/// through a linked external folder when deleting a launcher profile.
-pub async fn detach(inst: &Instance) -> Res<()> {
-    let link = paths::instance_minecraft_dir(&inst.id);
-    match tokio::fs::symlink_metadata(&link).await {
-        Ok(m) if is_link(&m) => unlink(&link).await?,
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+/// A failed rename leaves *all* live profile files and the external link
+/// intact. Once renamed, deletion is committed: cleanup failures are surfaced
+/// as pending cleanup, never as a rejected deletion of a still-active profile.
+pub(crate) async fn remove_profile_dir(dir: &Path) -> Res<Option<String>> {
+    match tokio::fs::symlink_metadata(dir).await {
+        Ok(m) if m.is_dir() && !is_link(&m) => {}
+        Ok(_) => return err("Путь профиля не является обычной папкой"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     }
-    Ok(())
+    let removed = dir
+        .parent()
+        .ok_or_else(|| std::io::Error::other("Нет папки профилей"))?
+        .join(".arbuz-removed");
+    match tokio::fs::create_dir(&removed).await {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
+    }
+    let meta = tokio::fs::symlink_metadata(&removed).await?;
+    if !meta.is_dir() || is_link(&meta) {
+        return err("Папка очистки профилей недоступна");
+    }
+    let hidden = removed.join(uuid::Uuid::new_v4().simple().to_string());
+    tokio::fs::rename(dir, &hidden).await?;
+    let result: Res<()> = async {
+        let link = hidden.join("minecraft");
+        match tokio::fs::symlink_metadata(&link).await {
+            Ok(m) if is_link(&m) => unlink(&link).await?,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        tokio::fs::remove_dir_all(&hidden).await?;
+        Ok(())
+    }.await;
+    Ok(result.err().map(|e| {
+        format!("Профиль удалён. Очистка оставшихся файлов не завершена: {} ({e})", hidden.display())
+    }))
+}
+
+const EXTERNAL_MARKER: &str = ".arbuz-game-binding-v1";
+
+fn read_external_binding(game: &Path) -> Res<Option<String>> {
+    let path = game.join(EXTERNAL_MARKER);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if !meta.is_file() || is_link(&meta) || meta.len() != 32 => {
+            return err("Не удалось прочитать метку выбранной папки игры");
+        }
+        Ok(_) => {},
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let marker = std::fs::read_to_string(path)?;
+    if marker.len() == 32 && marker.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(Some(marker))
+    } else {
+        err("Не удалось прочитать метку выбранной папки игры")
+    }
+}
+
+// Create the proof only at explicit folder selection, not while launching into
+// a place that might now be the empty mountpoint of a disconnected volume.
+fn confirm_external_binding(game: &Path) -> Res<String> {
+    use std::io::Write;
+    if let Some(marker) = read_external_binding(game)? {
+        return Ok(marker);
+    }
+    let marker = uuid::Uuid::new_v4().simple().to_string();
+    let mut stage = tempfile::Builder::new().prefix(".arbuz-game-binding-").tempfile_in(game)?;
+    stage.write_all(marker.as_bytes())?;
+    stage.as_file().sync_all()?;
+    match stage.persist_noclobber(game.join(EXTERNAL_MARKER)) {
+        Ok(_) => Ok(marker),
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            read_external_binding(game)?.ok_or_else(|| {
+                crate::error::AppError::Msg("Не удалось подтвердить выбранную папку игры".into())
+            })
+        }
+        Err(e) => Err(e.error.into()),
+    }
+}
+
+pub(crate) fn require_bound_game_directory(
+    dir: &Path,
+    external: Option<&str>,
+    binding: Option<&str>,
+) -> Res<()> {
+    let Some(external) = external else {
+        return if dir.is_dir() {
+            Ok(())
+        } else {
+            err(format!("Папка игры недоступна: {}. Проверьте путь в настройках профиля.", dir.display()))
+        };
+    };
+    let correct = dir.is_dir() && same_existing_dir(dir, Path::new(external)) && match binding {
+        Some(expected) => matches!(read_external_binding(dir), Ok(Some(actual)) if actual == expected),
+        // Existing populated folders predate this proof. For an empty/unset
+        // mountpoint we cannot distinguish a disconnected drive from an
+        // unused folder, so ask the owner to confirm it once.
+        None => !is_empty_profile(dir),
+    };
+    if correct {
+        return Ok(());
+    }
+    err(format!("Внешняя папка игры недоступна или изменилась: {external}. Подключите диск или снова выберите папку в настройках профиля."))
 }
 
 /// A switch changes both the live link and metadata or restores the previous
 /// layout. Directories with user data are kept at recoverable paths on errors.
-pub async fn switch(inst: &mut Instance, path: Option<&str>) -> Res<()> {
+pub async fn switch(inst: &mut Instance, path: Option<&str>, fresh_local: bool) -> Res<()> {
+    // Two switches for different profiles must not both reserve the same external target.
+    static SWITCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _switch = SWITCH.lock().await;
     let own = paths::instance_dir(&inst.id);
     let link = paths::instance_minecraft_dir(&inst.id);
     let current = match std::fs::symlink_metadata(&link) {
@@ -206,9 +376,30 @@ pub async fn switch(inst: &mut Instance, path: Option<&str>) -> Res<()> {
             return err("Укажите полный путь к папке игры без переходов в родительский каталог");
         }
         if same_existing_dir(&link, target) {
-            // Picker can return the configured external target. This is a
-            // no-op; explicit reset is a different action.
+            // Re-selecting the external folder explicitly can confirm a
+            // legacy binding or a deliberate move to a new disk at this path.
+            if was_external && inst.game_dir.is_some() {
+                let marker = confirm_external_binding(target)?;
+                if inst.game_dir_binding.as_deref() != Some(&marker) {
+                    let mut next = inst.clone();
+                    next.game_dir_binding = Some(marker);
+                    store::write_instance(&next).await?;
+                    *inst = next;
+                }
+            }
             return Ok(());
+        }
+        let registry=std::fs::canonicalize(paths::instances_dir())?;
+        if overlaps_profile(&registry, target)? {
+            return err("Папка игры пересекается с каталогом профилей лаунчера");
+        }
+        for entry in std::fs::read_dir(&registry)? {
+            let other=entry?.path();
+            if other.file_name() == own.file_name() { continue; }
+            let game=other.join("minecraft");
+            if let Ok(actual)=std::fs::canonicalize(game) {
+                if overlaps_profile(&actual,target)? { return err("Эта папка игры пересекается с папкой другого профиля"); }
+            }
         }
         let own_full = std::fs::canonicalize(&own)?;
         if overlaps_profile(&own_full, target)? {
@@ -225,6 +416,7 @@ pub async fn switch(inst: &mut Instance, path: Option<&str>) -> Res<()> {
         if inst.game_dir.is_some() {
             let mut next = inst.clone();
             next.game_dir = None;
+            next.game_dir_binding = None;
             store::write_instance(&next).await?;
             *inst = next;
         }
@@ -232,11 +424,13 @@ pub async fn switch(inst: &mut Instance, path: Option<&str>) -> Res<()> {
     }
 
     let staging = paths::TempDir::new_in(&own, "game-layout")?;
-    let pending = staging.path().join("new");
+    let local_backup = own.join("minecraft.previous");
+    let restoring = if target.is_none() && !fresh_local { previous_local(&own)? } else { None };
+    let pending = restoring.clone().unwrap_or_else(|| staging.path().join("new"));
     let metadata = staging.path().join("instance.json.next");
     let mut next = inst.clone();
     next.game_dir = target.as_ref().map(|p| p.to_string_lossy().into_owned());
-    tokio::fs::write(&metadata, serde_json::to_vec_pretty(&next)?).await?;
+    next.game_dir_binding = None;
     let mut prepared_transfer = None;
     if let Some(target) = &target {
         // Preflight the link before moving any active files. For an empty
@@ -259,17 +453,26 @@ pub async fn switch(inst: &mut Instance, path: Option<&str>) -> Res<()> {
             .await??;
             prepared_transfer = Some((stage, copy, target.clone()));
         }
-    } else {
+    } else if restoring.is_none() {
         make_profile_tree(&pending)?;
     }
 
+    let keep_local = current.is_some() && !was_external && !is_empty_profile(&link);
+    if keep_local && local_backup.exists() {
+        return err(format!("Предыдущая копия профиля уже существует: {}. Уберите её в безопасное место перед переключением.",local_backup.display()));
+    }
+    if let Some(target) = &target {
+        let marker_root = prepared_transfer.as_ref().map(|(_, copy, _)| copy).unwrap_or(target);
+        next.game_dir_binding = Some(confirm_external_binding(marker_root)?);
+    }
+    tokio::fs::write(&metadata, serde_json::to_vec_pretty(&next)?).await?;
     // Keep the link + metadata commit free of awaits. An aborted command can
-    // only leave a private stage before this point, or a committed layout.
+    // leave a private stage (or a harmless marker in the explicitly chosen
+    // folder) before this point, or an active binding after it.
     let transfer = prepared_transfer
         .map(|(stage, copy, target)| TargetSwap::prepare(stage, copy, target))
         .transpose()?;
-    let migrated = transfer.is_some();
-    let backup = own.join(format!("minecraft.old-{}", uuid::Uuid::new_v4().simple()));
+    let backup = if keep_local {local_backup} else {own.join(format!("minecraft.old-{}", uuid::Uuid::new_v4().simple()))};
     let moved_old = match std::fs::rename(&link, &backup) {
         Ok(()) => true,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
@@ -311,6 +514,10 @@ pub async fn switch(inst: &mut Instance, path: Option<&str>) -> Res<()> {
         let failure = restore_target(transfer, failure);
         if target.is_some() {
             let _ = unlink(&rejected).await;
+        } else if let Some(previous)=&restoring {
+            if let Err(e)=std::fs::rename(&rejected,previous) {
+                return err(format!("{failure}. Локальная папка сохранена в {}: {e}",rejected.display()));
+            }
         } else {
             let _ = std::fs::remove_dir_all(&rejected);
         }
@@ -322,12 +529,31 @@ pub async fn switch(inst: &mut Instance, path: Option<&str>) -> Res<()> {
     }
     if moved_old && was_external {
         let _ = unlink(&backup).await;
-    } else if moved_old && (migrated || is_empty_profile(&backup)) {
+    } else if moved_old && !keep_local && is_empty_profile(&backup) {
         let _ = std::fs::remove_dir_all(&backup);
     }
     // A previous populated local layout is kept as a recoverable backup, e.g.
     // if the selected destination already contained its own mods or worlds.
     Ok(())
+}
+
+fn previous_local(own: &Path) -> Res<Option<PathBuf>> {
+    let preferred = own.join("minecraft.previous");
+    if let Ok(meta) = std::fs::symlink_metadata(&preferred) {
+        if !is_link(&meta) && meta.is_dir() { return Ok(Some(preferred)); }
+        return err("Некорректная сохранённая локальная папка");
+    }
+    let mut old = None;
+    for entry in std::fs::read_dir(own)? {
+        let entry=entry?;
+        let name=entry.file_name();
+        let name=name.to_string_lossy();
+        if !name.strip_prefix("minecraft.old-").is_some_and(|s|s.len()==32 && s.bytes().all(|b|b.is_ascii_hexdigit())) {continue;}
+        let meta=std::fs::symlink_metadata(entry.path())?;
+        if is_link(&meta) || !meta.is_dir(){continue;}
+        if old.replace(entry.path()).is_some() {return err(format!("Несколько локальных копий: {}. Выберите нужную копию вручную.",own.display()));}
+    }
+    Ok(old)
 }
 
 fn is_empty_dir(dir: &Path) -> std::io::Result<bool> {
@@ -480,6 +706,87 @@ fn restore_target(
 mod tests {
     use super::*;
 
+    fn test_instance() -> Instance {
+        serde_json::from_value(serde_json::json!({"id":uuid::Uuid::new_v4().simple().to_string(),
+            "name":"layout-test","mcVersion":"1.21.1","loader":"vanilla","biome":"plains",
+            "ramMinMb":1024,"ramMaxMb":4096,"javaMajor":21,"jvmArgs":"","width":640,"height":480,
+            "fullscreen":false,"playtimeSec":0,"playtimeDays":{},"created":0})).unwrap()
+    }
+    #[tokio::test]
+    async fn switch_restores_local_world_and_rejects_other_profile_roots() {
+        let temp=paths::TempDir::new_in(&std::env::temp_dir(),"layout-roundtrip").unwrap();
+        let outside=temp.path().join("external");std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("options.txt"),"external").unwrap();
+        let mut a=test_instance();let mut b=test_instance();
+        let local=paths::instance_minecraft_dir(&a.id);
+        for inst in [&a,&b] { make_profile_tree(&paths::instance_minecraft_dir(&inst.id)).unwrap(); store::write_instance(inst).await.unwrap(); }
+        std::fs::write(local.join("saves/fixture"),"original world").unwrap();
+        switch(&mut a,outside.to_str(),false).await.unwrap();
+        assert_eq!(std::fs::read_to_string(local.join("options.txt")).unwrap(),"external");
+        assert!(switch(&mut b,outside.to_str(),false).await.is_err());
+        assert!(switch(&mut b,local.to_str(),false).await.is_err());
+        switch(&mut a,None,false).await.unwrap();
+        assert_eq!(std::fs::read_to_string(local.join("saves/fixture")).unwrap(),"original world");
+        assert_eq!(std::fs::read_to_string(outside.join("options.txt")).unwrap(),"external");
+        switch(&mut a,outside.to_str(),false).await.unwrap();
+        switch(&mut a,None,true).await.unwrap();
+        assert!(!local.join("saves/fixture").exists());
+        assert!(paths::instance_dir(&a.id).join("minecraft.previous/saves/fixture").is_file());
+        for inst in [&a,&b] {std::fs::remove_dir_all(paths::instance_dir(&inst.id)).unwrap();}
+    }
+
+    #[tokio::test]
+    async fn external_binding_rejects_replaced_mountpoint_until_explicitly_confirmed() {
+        let temp = tempfile::tempdir().unwrap();
+        let outside = temp.path().join("mounted");
+        let retired = temp.path().join("old-drive");
+        let blank = temp.path().join("deliberately-empty");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::create_dir(&blank).unwrap();
+        let mut inst = test_instance();
+        let profile = paths::instance_minecraft_dir(&inst.id);
+        make_profile_tree(&profile).unwrap();
+        std::fs::write(profile.join("saves/fixture"), b"world fixture").unwrap();
+        store::write_instance(&inst).await.unwrap();
+
+        // Copy to a deliberately empty destination: the confirmation must
+        // travel with the staged copy and survive publication.
+        switch(&mut inst, outside.to_str(), false).await.unwrap();
+        let proof = inst.game_dir_binding.clone().unwrap();
+        let check = |inst: &Instance| require_bound_game_directory(
+            &profile, inst.game_dir.as_deref(), inst.game_dir_binding.as_deref());
+        assert_eq!(store::read_instance(&inst.id).await.unwrap().game_dir_binding.as_deref(), Some(proof.as_str()));
+        assert!(check(&inst).is_ok());
+        assert_eq!(std::fs::read(outside.join("saves/fixture")).unwrap(), b"world fixture");
+
+        std::fs::rename(&outside, &retired).unwrap();
+        assert!(check(&inst).is_err()); // dangling
+        std::fs::create_dir(&outside).unwrap();
+        assert!(check(&inst).is_err()); // old path reopened as empty
+        assert!(require_bound_game_directory(&profile, outside.to_str(), None).is_err()); // legacy fallback
+        std::fs::write(outside.join("other-data"), b"unrelated fixture").unwrap();
+        assert!(check(&inst).is_err()); // even a nonempty wrong folder is not the bound one
+        assert!(!outside.join(EXTERNAL_MARKER).exists());
+        std::fs::rename(&outside, temp.path().join("wrong-drive")).unwrap();
+        std::fs::rename(&retired, &outside).unwrap();
+        assert!(check(&inst).is_ok());
+
+        switch(&mut inst, blank.to_str(), false).await.unwrap();
+        assert_ne!(inst.game_dir_binding.as_deref(), Some(proof.as_str()));
+        assert!(check(&inst).is_ok()); // a deliberately selected blank folder is valid
+        let mut legacy = inst.clone();
+        legacy.game_dir_binding = None;
+        store::write_instance(&legacy).await.unwrap();
+        switch(&mut legacy, blank.to_str(), false).await.unwrap();
+        assert_eq!(legacy.game_dir_binding, inst.game_dir_binding);
+        switch(&mut inst, None, false).await.unwrap();
+        assert!(inst.game_dir_binding.is_none());
+        assert!(check(&inst).is_ok());
+        assert_eq!(std::fs::read(profile.join("saves/fixture")).unwrap(), b"world fixture");
+        assert_eq!(std::fs::read(outside.join("saves/fixture")).unwrap(), b"world fixture");
+        std::fs::remove_dir_all(paths::instance_dir(&inst.id)).unwrap();
+    }
+
     #[test]
     fn missing_paths_are_not_the_same_folder() {
         let base = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
@@ -546,5 +853,46 @@ mod tests {
         assert!(!link.exists());
         assert!(target.join("world.dat").exists());
         tokio::fs::remove_dir_all(&dir).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn profile_delete_distinguishes_unmodified_failure_from_pending_cleanup() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let stage = tempfile::tempdir().unwrap();
+        let profile = stage.path().join("profile");
+        let outside = stage.path().join("game-data");
+        let hidden = stage.path().join(".arbuz-removed");
+        fs::create_dir(&profile).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("world.dat"), b"external world").unwrap();
+        fs::write(profile.join("instance.json"), b"profile metadata").unwrap();
+        attach(&profile.join("minecraft"), &outside).await.unwrap();
+
+        fs::write(&hidden, b"cannot create cleanup folder here").unwrap();
+        assert!(remove_profile_dir(&profile).await.is_err());
+        assert_eq!(fs::read(profile.join("instance.json")).unwrap(), b"profile metadata");
+        assert_eq!(fs::read_link(profile.join("minecraft")).unwrap(), outside);
+        assert_eq!(fs::read(outside.join("world.dat")).unwrap(), b"external world");
+        fs::remove_file(&hidden).unwrap();
+
+        let denied = profile.join("read-only-content");
+        fs::create_dir(&denied).unwrap();
+        fs::write(denied.join("fixture"), b"local data").unwrap();
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o500)).unwrap();
+        let blocked = fs::write(denied.join("probe"), b"").is_err();
+        let notice = remove_profile_dir(&profile).await.unwrap();
+        assert!(!profile.exists());
+        assert_eq!(fs::read(outside.join("world.dat")).unwrap(), b"external world");
+        if blocked {
+            assert!(notice.unwrap().contains("Очистка"));
+            let remaining = fs::read_dir(&hidden).unwrap().next().unwrap().unwrap().path();
+            assert!(!remaining.join("minecraft").exists(), "cleanup must not follow the external link");
+            let protected = remaining.join("read-only-content");
+            assert_eq!(fs::read(protected.join("fixture")).unwrap(), b"local data");
+            fs::set_permissions(&protected, fs::Permissions::from_mode(0o700)).unwrap();
+        } else {
+            assert!(notice.is_none(), "elevated test runner was able to finish cleanup");
+        }
     }
 }

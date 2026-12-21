@@ -48,18 +48,18 @@ pub async fn toggle_content(state: State<'_, AppState>, id: String, file: String
 }
 
 #[tauri::command]
-pub async fn remove_content(state: State<'_, AppState>, id: String, file: String) -> Res<()> {
+pub async fn remove_content(state: State<'_, AppState>, id: String, file: String, enabled: Option<bool>) -> Res<()> {
     let _operation = lock_content(&state, &id).await?;
     if let Some(msg) = crate::plugins::hook_cancel(
         "content.remove.before",
-        serde_json::json!({ "id": id, "file": file }),
+        serde_json::json!({ "id": id, "file": file, "enabled": enabled }),
     ) {
         return err(&msg);
     }
-    crate::content::remove(&id, &file).await?;
+    crate::content::remove(&id, &file, enabled).await?;
     crate::plugins::hook(
         "content.remove.after",
-        serde_json::json!({ "id": id, "file": file }),
+        serde_json::json!({ "id": id, "file": file, "enabled": enabled }),
     );
     Ok(())
 }

@@ -34,9 +34,16 @@ pub struct PackRef {
     pub version_id: String,
     #[serde(default)]
     pub version_name: String,
-    /// Файлы, скачанные сборкой (пути от gameDir) — чтобы убрать лишние при обновлении.
+    /// Distribution inventory (paths from gameDir); used for completeness checks.
     #[serde(default)]
     pub files: Vec<String>,
+    /// In modern receipts hashes, not the distribution inventory, describe ownership.
+    /// The flag distinguishes a deliberately empty ownership set from a legacy receipt.
+    #[serde(default)]
+    pub ownership_recorded: bool,
+    /// Original owned bytes, including overrides; absent on legacy profiles.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hashes: BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -72,6 +79,9 @@ pub struct Instance {    pub id: String,
     /// Своя папка игры (`.minecraft`); `None` — `instances/<id>/minecraft`.
     #[serde(default)]
     pub game_dir: Option<String>,
+    /// Portable proof of a specifically confirmed external game folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) game_dir_binding: Option<String>,
     /// Режим сканера модов для этого профиля: "normal" | "strict" | "paranoid".
     /// `None`/пусто — использовать глобальный режим.
     #[serde(default)]
@@ -92,13 +102,23 @@ pub enum AccountKind {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Account {
-    pub id: String, // uuid профиля без дефисов
+    pub id: String, // локальный идентификатор записи
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_owner: Option<String>,
     pub kind: AccountKind,
     pub name: String,
     pub note: String, // e-mail / "ely.by" / "без интернета"
     /// Non-secret provider identifier, used to reopen the same plugin login form.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin_provider: Option<String>,
+}
+
+impl Account {
+    pub fn game_uuid(&self) -> &str {
+        self.game_uuid.as_deref().unwrap_or(&self.id)
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -334,23 +354,47 @@ where
     })
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct HomeAppearance {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub cover: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub accent: String,
+}
+
+fn de_home_profiles<'de, D>(deserializer: D) -> Result<BTreeMap<String, HomeAppearance>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // One damaged optional appearance must not invalidate the user's main config.
+    let fields = serde_json::Value::deserialize(deserializer)?;
+    Ok(fields.as_object().into_iter().flatten().filter_map(|(id, field)| {
+        serde_json::from_value(field.clone()).ok().map(|appearance| (id.clone(), appearance))
+    }).collect())
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Config {
     pub accent: String, // "#5fb339"
     pub dark: bool,
-    pub style: String, // "flat" | "monet" | "amoled" | "catppuccin" | "dracula" | "custom"
+    pub style: String, // built-in palette ID or "custom"
     pub lang: String, // "ru" | "en" | "pl" | "uk" | "eo"
-    /// Показывать выбор тем (экспериментально). По умолчанию только flat.
+    /// Показывать дополнительные темы и разрешать движок внешних тем.
     pub experimental_themes: bool,
     /// Свои обои главной: имя файла в `<data>/wallpapers`.
     pub home_wallpaper: Option<String>,
+    /// Optional per-profile cover ID and accent shown only on Home.
+    #[serde(default, deserialize_with = "de_home_profiles")]
+    pub home_profiles: BTreeMap<String, HomeAppearance>,
     /// Визард первого запуска пройден. В старых конфигах поля нет —
     /// поэтому значение по умолчанию `true`, а «первый запуск» определяется
     /// отсутствием файла config.json (см. state::load_config).
     pub onboarded: bool,
     pub active_account: Option<String>,
     pub default_java: u8,
+    pub default_java_path: Option<String>,
     pub close_on_launch: bool, // сворачивать лаунчер при запуске игры
     pub show_console: bool,
     /// Проверять обновления самого лаунчера на GitHub.
@@ -438,9 +482,11 @@ impl Default for Config {
             lang: "ru".into(),
             experimental_themes: false,
             home_wallpaper: None,
+            home_profiles: BTreeMap::new(),
             onboarded: true,
             active_account: None,
             default_java: 21,
+            default_java_path: None,
             close_on_launch: false,
             show_console: true,
             check_launcher_updates: true,
@@ -489,10 +535,57 @@ impl Config {
     pub fn sanitize(&mut self) {
         self.anim.sanitize();
         self.custom.sanitize();
+        self.home_profiles.retain(|id, appearance| {
+            if crate::paths::validate_instance_id(id).is_err() {
+                return false;
+            }
+            // Artwork IDs are presentation tokens, not paths. The UI resolves
+            // only IDs in its bundled registry (which excludes imported files).
+            if appearance.cover.len() > 96
+                || !appearance.cover.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                appearance.cover.clear();
+            }
+            if appearance.accent.len() != 7
+                || !appearance.accent.starts_with('#')
+                || !appearance.accent.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
+            {
+                appearance.accent.clear();
+            } else {
+                appearance.accent.make_ascii_lowercase();
+            }
+            !appearance.cover.is_empty() || !appearance.accent.is_empty()
+        });
         if !matches!(
             self.lang.as_str(),
-            "ru" | "en" | "pl" | "uk" | "eo" | "zh" | "et" | "fi" | "fr" | "de" | "be"
-                | "sr" | "sk" | "ja" | "tg" | "uz" | "ky" | "lt" | "lv" | "iu" | "kk" | "olb" | "ka"
+            "ru" | "en"
+                | "pl"
+                | "uk"
+                | "eo"
+                | "zh"
+                | "et"
+                | "fi"
+                | "fr"
+                | "de"
+                | "be"
+                | "sr"
+                | "sk"
+                | "ja"
+                | "tg"
+                | "uz"
+                | "ky"
+                | "lt"
+                | "lv"
+                | "iu"
+                | "kk"
+                | "olb"
+                | "ka"
+                | "ar"
+                | "az"
+                | "fa"
+                | "he"
+                | "hy"
+                | "pt"
         ) {
             self.lang = "ru".into();
         }
@@ -637,6 +730,31 @@ pub fn default_java(mc: &str) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_profiles_is_optional_and_validates_each_appearance_on_roundtrip() {
+        let old: Config = serde_json::from_str(r#"{"lang":"en","style":"custom"}"#).unwrap();
+        assert_eq!(old.style, "custom");
+        assert!(old.home_profiles.is_empty());
+
+        let a = "a".repeat(32);
+        let b = "b".repeat(32);
+        let c = "c".repeat(32);
+        let raw = serde_json::json!({"lang":"en","style":"melon-ice","dark":false,"homeProfiles":{
+            (&a):{"cover":"the-end","accent":"#AA1144"},
+            (&b):{"cover":"../a.png","accent":"#GGFF00"},
+            (&c):false,
+            "../":{"cover":"campfire"}
+        }});
+        let mut cfg: Config = serde_json::from_value(raw).unwrap();
+        cfg.sanitize();
+        assert_eq!(cfg.style, "melon-ice");
+        assert_eq!(cfg.lang, "en");
+        assert_eq!(cfg.home_profiles.len(), 1);
+        assert_eq!(cfg.home_profiles[&a].accent, "#aa1144");
+        let read_back: Config = serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap();
+        assert_eq!(read_back.home_profiles[&a].cover, "the-end");
+    }
 
     #[test]
     fn old_config_without_anim_uses_defaults() {

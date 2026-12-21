@@ -18,3 +18,29 @@
 командой `python scripts/test-frontend-ipc.py`. При использовании установленного
 Chromium передайте путь в переменной `FRONTEND_CHROMIUM`. Эта проверка также
 полностью подменяет команды Tauri, в том числе вход и запуск игры.
+
+
+Аудит профилей, настроек и диагностики: после `pnpm build` запустите
+`python scripts/test-ui-audit.py` (та же переменная `FRONTEND_CHROMIUM`).
+Сценарии открывают настоящий собранный интерфейс с локальными заглушками IPC.
+Проверяются позднее/неудачное чтение настроек и отчётов, смена профиля,
+история, обновление аватара, первый запуск, доступ с клавиатуры и получатель
+ИИ-отчёта. Никакие реальные аккаунты или внешние службы не используются.
+
+
+Полный локальный прогон совпадает с задачей Chromium в CI: запустите
+`pnpm dev` на порту 1420, соберите фронтенд (`pnpm build`), запустите
+`pnpm exec vite preview --port 4173` в отдельном терминале и выполните
+`python scripts/test-all-ui.py`. Можно задать `FRONTEND_CHROMIUM`.
+Включены настройки запуска, аккаунты, миры, обновление и операции с профилями.
+Обычная сборка Rust также проверяется отдельно от `cfg(test)`:
+`cargo check --locked --manifest-path src-tauri/Cargo.toml`.
+
+### Built-in themes and Home appearance
+
+After `pnpm build`, run `python3 scripts/test-theme-ui.py` with the same
+Chromium/Playwright setup as the other production tests. Add
+`--screenshots /path/to/output` for screenshots of all three themes at
+1440 × 850 using local fixture data. The test also covers 960 × 600 layout,
+theme/reload and profile appearance persistence, scope outside Home,
+custom-palette preservation, and an appearance-save retry.

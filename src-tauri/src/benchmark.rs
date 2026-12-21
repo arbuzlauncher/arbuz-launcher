@@ -29,6 +29,7 @@ struct Run {
     id: String,
     world: Option<String>,
     started: Instant,
+    spawned: Option<Instant>,
     pid: u32,
     /// Время до готовности (меню/атласы), если маркер уже видели.
     loaded_ms: Option<u64>,
@@ -60,6 +61,8 @@ pub struct BenchRun {
     pub world: Option<String>,
     /// 0 — маркер готовности не увидели.
     pub load_ms: u64,
+    pub preparation_ms: u64,
+    pub measurement_version: u32,
     pub ram_avg_mb: u64,
     pub ram_peak_mb: u64,
     pub cpu_avg: f32,
@@ -68,7 +71,7 @@ pub struct BenchRun {
 }
 
 #[derive(Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase")]
 struct BenchFile {
     runs: Vec<BenchRun>,
 }
@@ -86,6 +89,7 @@ pub fn start(id: &str, world: Option<&str>) -> Res<u64> {
         id: id.to_string(),
         world: world.map(str::to_string),
         started: Instant::now(),
+        spawned: None,
         pid: 0,
         loaded_ms: None,
         samples: Vec::new(),
@@ -114,7 +118,8 @@ pub fn is_running(id: &str) -> bool {
 pub fn on_pid(id: &str, pid: u32) {
     let mut guard = RUN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(r) = guard.as_mut() {
-        if r.id == id {
+        if r.id == id && r.spawned.is_none() && pid != 0 {
+            r.spawned = Some(Instant::now());
             r.pid = pid;
         }
     }
@@ -124,10 +129,24 @@ pub fn on_pid(id: &str, pid: u32) {
 pub fn on_log(id: &str, line: &str) {
     let mut guard = RUN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(r) = guard.as_mut() {
-        if r.id == id && r.loaded_ms.is_none() && LOAD_MARKERS.iter().any(|m| line.contains(m)) {
-            r.loaded_ms = Some(r.started.elapsed().as_millis() as u64);
-        }
+        if r.id != id || r.loaded_ms.is_some() { return; }
+        let Some(spawned) = r.spawned else { return; };
+        let ready = if r.world.is_some() {
+            world_ready(line)
+        } else {
+            !line.contains("[CHAT]") && LOAD_MARKERS.iter().any(|m| line.contains(m))
+        };
+        if ready { r.loaded_ms = Some((spawned.elapsed().as_millis() as u64).max(1)); }
     }
+}
+
+fn world_ready(line: &str) -> bool {
+    if !line.split_once("/INFO]").is_some_and(|(header, _)| header.rsplit('[').next() == Some("Server thread")) {
+        return false;
+    }
+    crate::net::game_message(line)
+        .and_then(|msg| msg.strip_suffix(" joined the game"))
+        .is_some_and(|name| !name.is_empty() && name.len() <= 16 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
 }
 
 /// Один тик сэмплера (вызывается из задачи с интервалом).
@@ -171,6 +190,8 @@ fn summarize(r: &Run, mods: u32) -> BenchRun {
         mods,
         world: r.world.clone(),
         load_ms: r.loaded_ms.unwrap_or(0),
+        preparation_ms: r.spawned.map_or(0, |t| (t-r.started).as_millis() as u64),
+        measurement_version: 2,
         ram_avg_mb: ram_avg,
         ram_peak_mb: ram_peak,
         cpu_avg,
@@ -180,36 +201,43 @@ fn summarize(r: &Run, mods: u32) -> BenchRun {
 }
 
 /// Завершает прогон: считает итоги, дописывает в benchmarks.json профиля.
-pub fn finish(id: &str, mc_version: &str, loader: &str, mods: u32) -> Option<BenchRun> {
+pub fn finish(id: &str, mc_version: &str, loader: &str, mods: u32) -> Res<Option<BenchRun>> {
     let mut guard = RUN.lock().unwrap_or_else(|e| e.into_inner());
-    let run = guard.take()?;
+    let Some(run) = guard.take() else { return Ok(None) };
     if run.id != id {
         // Чужой game-exit: вернём прогон обратно.
         *guard = Some(run);
-        return None;
+        return Ok(None);
     }
     let mut bench = summarize(&run, mods);
     bench.mc_version = mc_version.to_string();
     bench.loader = loader.to_string();
-    // Ошибки записи не роняем: бенчмарк не критичен.
-    let _ = save_run(id, &bench);
-    Some(bench)
+    save_run(id, &bench)?;
+    Ok(Some(bench))
 }
 
 fn benchmarks_json(id: &str) -> PathBuf {
     paths::instance_dir(id).join("benchmarks.json")
 }
 
+fn read_history(path: &std::path::Path) -> Res<BenchFile> {
+    match std::fs::read(path) {
+        Ok(data) => Ok(serde_json::from_slice(&data)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BenchFile::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 fn save_run(id: &str, run: &BenchRun) -> Res<()> {
+    use std::io::Write;
     let path = benchmarks_json(id);
-    let mut file: BenchFile = std::fs::read(&path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let mut file = read_history(&path)?;
     file.runs.push(run.clone());
     retain_latest(&mut file.runs, 100);
-    let data = serde_json::to_vec_pretty(&file)?;
-    std::fs::write(&path, data)?;
+    let mut staged = tempfile::NamedTempFile::new_in(paths::instance_dir(id))?;
+    staged.write_all(&serde_json::to_vec_pretty(&file)?)?;
+    staged.as_file().sync_all()?;
+    staged.persist(&path).map_err(|e| e.error)?;
     Ok(())
 }
 
@@ -221,10 +249,7 @@ fn retain_latest<T>(runs: &mut Vec<T>, count: usize) {
 /// Прошлые прогоны профиля, свежие сверху.
 pub fn list(id: &str) -> Res<Vec<BenchRun>> {
     let path = benchmarks_json(id);
-    let file: BenchFile = std::fs::read(&path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let file = read_history(&path)?;
     let mut runs = file.runs;
     runs.reverse();
     Ok(runs)
@@ -254,6 +279,20 @@ mod tests {
     }
 
     #[test]
+    fn world_benchmark_accepts_vanilla_and_logger_bearing_forge_join_lines() {
+        for line in [
+            "[17:21:40] [Server thread/INFO]: Fixture_1 joined the game",
+            "[17:21:40] [Server thread/INFO] [minecraft/MinecraftServer]: Fixture_1 joined the game",
+        ] { assert!(world_ready(line)); }
+        for line in [
+            "[Server thread/INFO]: [CHAT] Fixture_1 joined the game",
+            "[Render thread/INFO]: Fixture_1 joined the game",
+            "[Server thread/WARN] [minecraft/MinecraftServer]: Fixture_1 joined the game",
+            "[Server thread/INFO]: Fixture_1 lost connection",
+        ] { assert!(!world_ready(line)); }
+    }
+
+    #[test]
     fn stats_average_and_peaks() {
         let s: Vec<(u64, f32)> = vec![(1000, 10.0), (2000, 30.0), (3000, 20.0)];
         let (ram_avg, ram_peak, cpu_avg, cpu_peak) = stats(&s);
@@ -280,8 +319,10 @@ mod tests {
         on_log(id, "[Render thread/INFO]: Sound engine started");
         on_log(id, "[Render thread/INFO]: Sound engine started");
 
+        assert!(RUN.lock().unwrap().as_ref().unwrap().loaded_ms.is_none(), "sound engine is not world readiness");
+        on_log(id, "[Server thread/INFO] [minecraft/MinecraftServer]: Alex joined the game");
         let done = finish(id, "1.21.1", "fabric", 12);
-        let run = done.expect("run finished");
+        let run = done.unwrap().expect("run finished");
         assert_eq!(run.mc_version, "1.21.1");
         assert_eq!(run.mods, 12);
         assert!(run.load_ms >= 2, "маркер загрузки учтён: {}", run.load_ms);
@@ -290,6 +331,22 @@ mod tests {
         let listed = list(id).expect("list");
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].loader, "fabric");
+
+        let path = benchmarks_json(id);
+        for damaged in [b"{\"runs\":[".as_slice(), b"{}".as_slice()] {
+            std::fs::write(&path, damaged).unwrap();
+            assert!(list(id).is_err());
+            assert!(start(id, None).is_ok());
+            assert!(finish(id, "1.21.1", "fabric", 12).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), damaged);
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(start(id, None).is_ok());
+        assert!(finish(id, "1.21.1", "fabric", 12).is_err());
+        assert!(path.is_dir(), "do not replace an inaccessible history");
+        std::fs::remove_dir(&path).unwrap();
+        assert!(list(id).unwrap().is_empty());
 
         // После завершения можно стартовать снова; отмена чистит состояние.
         assert!(start(id, None).is_ok());

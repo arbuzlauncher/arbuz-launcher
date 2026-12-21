@@ -9,7 +9,7 @@ import { open } from '@tauri-apps/plugin-dialog';
 import { api, type Config } from '../lib/api';
 import { onProgress } from '../lib/events';
 import { LANG_EN, LANGS, normLang, useT } from '../lib/i18n';
-import { setConfigLive, useStore } from '../store';
+import { refreshInstalledJava, setConfigLive, useStore } from '../store';
 import { ColorPicker, PRESET_COLORS } from './ColorPicker';
 
 /** Шаги визарда по порядку. */
@@ -109,9 +109,8 @@ export function Onboarding() {
     setJavaPct(0);
     try {
       await api.installJava(major);
-      const list = await api.detectJavas();
-      useStore.getState().set({ javas: list });
       useStore.getState().toastMsg(t('Java {v} установлена', { v: major }));
+      await refreshInstalledJava().catch(() => { /* The list shows the read error. */ });
     } catch (e) {
       useStore.getState().toastMsg(String(e));
     } finally {
@@ -121,10 +120,10 @@ export function Onboarding() {
 
   const findJavas = async () => {
     try {
-      const list = await api.detectJavas();
-      const st = useStore.getState();
-      st.set({ javas: list });
-      st.toastMsg(list.length ? t('Найдено установок Java: {n}', { n: list.length }) : t('Java не найдена'));
+      const list = await refreshInstalledJava();
+      if (list !== null) useStore.getState().toastMsg(
+        list.length ? t('Найдено установок Java: {n}', { n: list.length }) : t('Java не найдена'),
+      );
     } catch (e) {
       useStore.getState().toastMsg(String(e));
     }
@@ -215,7 +214,11 @@ export function Onboarding() {
                     </div>
                   </div>
                 ))}
-                {s.javas.length === 0 && (
+                {s.javaListStatus === 'loading' && <p className="hint" role="status">{t('Ищу Java…')}</p>}
+                {s.javaListStatus === 'error' && <p className="hint" role="alert">
+                  {t('Не удалось прочитать список Java.')} {s.javaListError}
+                </p>}
+                {s.javaListStatus === 'ready' && s.javas.length === 0 && (
                   <div className="hint" style={{ padding: 16 }}>
                     {t('Java пока не найдена — скачайте её ниже.')}
                   </div>

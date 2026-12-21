@@ -1,0 +1,19 @@
+{
+  "id": "fabric-loader-0.16.14-1.8.9",
+  "libraries": [
+    {
+      "name": "org.lwjgl.lwjgl:lwjgl-platform:2.9.4+legacyfabric.18",
+      "url": "https://maven.legacyfabric.net/",
+      "extract": {
+        "exclude": [
+          "META-INF/"
+        ]
+      },
+      "natives": {
+        "linux": "natives-linux",
+        "osx": "natives-osx",
+        "windows": "natives-windows"
+      }
+    }
+  ]
+}

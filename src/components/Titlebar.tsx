@@ -25,7 +25,7 @@ export function Titlebar() {
                 : t('Настройки');
 
   return (
-    <div id="tb" data-plugin-el="titlebar" data-tauri-drag-region>
+    <div id="tb" data-plugin-el="titlebar" data-tauri-drag-region="deep">
       <div className="tb-brand">
         <img src="/launcher.png" alt="" />
         <b>Arbuz Launcher</b>

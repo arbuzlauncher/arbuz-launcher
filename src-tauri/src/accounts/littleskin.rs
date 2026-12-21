@@ -5,8 +5,8 @@ use serde_json::json;
 const AUTH: &str = "https://littleskin.cn/api/yggdrasil/authserver";
 pub const INJECTOR_URL: &str = "https://littleskin.cn/api/yggdrasil";
 
-#[derive(serde::Deserialize)]
-struct Profile {
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+pub struct Profile {
     id: String,
     name: String,
 }
@@ -19,6 +19,8 @@ struct AuthResponse {
     client_token: Option<String>,
     #[serde(rename = "selectedProfile")]
     selected_profile: Option<Profile>,
+    #[serde(default, rename = "availableProfiles")]
+    available_profiles: Vec<Profile>,
 }
 
 fn failure(status: reqwest::StatusCode, body: &serde_json::Value) -> AppError {
@@ -37,7 +39,19 @@ fn failure(status: reqwest::StatusCode, body: &serde_json::Value) -> AppError {
     }
 }
 
-pub async fn login(http: &reqwest::Client, login: &str, password: &str) -> Res<Account> {
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub enum LoginResult {
+    Account(Account),
+    Choose { profiles: Vec<Profile> },
+}
+
+pub async fn login(
+    http: &reqwest::Client,
+    login: &str,
+    password: &str,
+    selected: Option<&str>,
+) -> Res<LoginResult> {
     let client_token = uuid::Uuid::new_v4().simple().to_string();
     let r = http
         .post(format!("{AUTH}/authenticate"))
@@ -58,18 +72,40 @@ pub async fn login(http: &reqwest::Client, login: &str, password: &str) -> Res<A
         return Err(failure(status, &body));
     }
 
-    let resp: AuthResponse = serde_json::from_value(body)?;
-    let profile = resp
-        .selected_profile
-        .ok_or_else(|| AppError::Msg("LittleSkin не вернул игровой профиль".into()))?;
+    let mut resp: AuthResponse = serde_json::from_value(body)?;
+    let profile = if let Some(profile) = resp.selected_profile.take() {
+        if selected.is_some_and(|s| s != profile.id) {
+            return err("LittleSkin вернул другого персонажа");
+        }
+        profile
+    } else {
+        if selected.is_none() && resp.available_profiles.len() > 1 {
+            // Return names and public UUIDs only. No token is exposed to the UI.
+            return Ok(LoginResult::Choose {
+                profiles: resp.available_profiles,
+            });
+        }
+        let profile = match selected {
+            Some(id) => resp.available_profiles.iter().find(|p| p.id == id),
+            None => resp.available_profiles.first(),
+        }
+        .ok_or_else(|| AppError::Msg("В LittleSkin не найден выбранный персонаж".into()))?;
+        let expected = profile.id.clone();
+        let reply = http.post(format!("{AUTH}/refresh")).json(&json!({
+            "accessToken": &resp.access_token, "clientToken": resp.client_token.as_ref().unwrap_or(&client_token),
+            "selectedProfile": profile, "requestUser": true
+        })).send().await?.error_for_status()?;
+        resp = reply.json().await?;
+        resp.selected_profile
+            .take()
+            .filter(|p| p.id == expected)
+            .ok_or_else(|| AppError::Msg("LittleSkin не подтвердил выбранного персонажа".into()))?
+    };
 
-    super::secret_set(
-        &profile.id,
-        &json!({
-            "accessToken": resp.access_token,
-            "clientToken": resp.client_token.unwrap_or(client_token)
-        }),
-    )?;
+    let secret = json!({
+        "accessToken": resp.access_token,
+        "clientToken": resp.client_token.unwrap_or(client_token)
+    });
 
     let acc = Account {
         id: profile.id,
@@ -77,15 +113,16 @@ pub async fn login(http: &reqwest::Client, login: &str, password: &str) -> Res<A
         name: profile.name,
         note: "littleskin.cn".to_string(),
         plugin_provider: None,
+        game_uuid: None,
+        plugin_owner: None,
     };
-    if super::list().await?.iter().all(|a| a.id != acc.id) {
-        super::add(acc.clone()).await?;
-    }
-    super::set_active(&acc.id).await?;
-    Ok(acc)
+    Ok(LoginResult::Account(
+        super::save_login(acc, Some(&secret)).await?,
+    ))
 }
 
 pub async fn token(http: &reqwest::Client, acc: &Account) -> Res<String> {
+    let _identity = super::lock_live(acc).await?;
     let secret = super::secret_get_checked(&acc.id)?
         .ok_or_else(|| AppError::AuthExpired("Нет данных входа LittleSkin — войдите заново".into()))?;
 

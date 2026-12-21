@@ -3,7 +3,7 @@
 //! last (atomic) metadata write succeeds.
 use crate::error::{err, AppError, Res};
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -98,6 +98,55 @@ struct Applied {
     dest: PathBuf,
     backup: Option<PathBuf>,
     installed: bool,
+    checked: bool,
+    prior_digest: Option<String>,
+    published: Option<(PathBuf, String)>,
+}
+
+/// Track both physical forms, including absent paths, so newly encountered
+/// outside edits cannot become owned or be hidden by a full-pack update.
+#[derive(Debug, Default)]
+pub(crate) struct ObservedFiles(BTreeMap<String, Option<String>>);
+
+impl ObservedFiles {
+    pub(crate) fn observe(&mut self, game: &Path, rel: &str) -> Res<()> {
+        if !self.0.contains_key(rel) {
+            let path = checked_destination(game, rel)?;
+            self.0.insert(rel.to_owned(), current_digest(&path)?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn get(&self, rel: &str) -> Option<&String> {
+        self.0.get(rel).and_then(Option::as_ref)
+    }
+
+    fn verify(&self, game: &Path, except: &BTreeSet<String>) -> Res<()> {
+        for (rel, digest) in &self.0 {
+            if !except.contains(rel) {
+                verify_digest(&checked_destination(game, rel)?, digest.as_deref())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn current_digest(path: &Path) -> Res<Option<String>> {
+    super::existing_file(path)?.then(|| super::file_sha1(path)).transpose()
+}
+
+fn verify_digest(path: &Path, expected: Option<&str>) -> Res<()> {
+    if current_digest(path)?.as_deref() != expected {
+        return err(format!("Файл {} изменился во время обновления. Обновление не применено.", path.display()));
+    }
+    Ok(())
+}
+
+fn move_noclobber(from: &Path, dest: &Path) -> std::io::Result<()> {
+    let mut temporary = tempfile::TempPath::try_from_path(from)?;
+    // A failed move must never use TempPath's default removal of its source.
+    temporary.disable_cleanup(true);
+    temporary.persist_noclobber(dest).map_err(|e| e.error)
 }
 
 impl Transaction {
@@ -118,10 +167,30 @@ impl Transaction {
     }
 
     pub(crate) fn commit<T: Serialize>(
+        self,
+        remove: BTreeSet<String>,
+        metadata: &Path,
+        value: &T,
+    ) -> Res<()> {
+        self.commit_inner(remove, metadata, value, None)
+    }
+
+    pub(crate) fn commit_checked<T: Serialize>(
+        self,
+        remove: BTreeSet<String>,
+        metadata: &Path,
+        value: &T,
+        observed: &ObservedFiles,
+    ) -> Res<()> {
+        self.commit_inner(remove, metadata, value, Some(observed))
+    }
+
+    fn commit_inner<T: Serialize>(
         mut self,
         remove: BTreeSet<String>,
         metadata: &Path,
         value: &T,
+        observed: Option<&ObservedFiles>,
     ) -> Res<()> {
         let mut files = BTreeSet::new();
         for entry in walkdir::WalkDir::new(&self.staged) {
@@ -152,6 +221,13 @@ impl Transaction {
                     ))
                 })
                 .collect::<Res<_>>()?;
+            let changed: BTreeSet<_> = remove.union(&files).cloned().collect();
+            if let Some(observed) = observed {
+                if changed.iter().any(|rel| !observed.0.contains_key(rel)) {
+                    return err("В обновлении есть непроверенный путь. Файлы профиля не изменены.");
+                }
+                observed.verify(&self.game, &BTreeSet::new())?;
+            }
             record_commit(self.work.path(), &files, &remove)?;
             for (rel, dest, backup) in paths {
                 let staged = if files.contains(rel) {
@@ -159,7 +235,20 @@ impl Transaction {
                 } else {
                     None
                 };
-                apply_one(dest, backup, staged, &mut applied)?;
+                if let Some(observed) = observed {
+                    apply_checked(dest, backup, staged, observed.get(rel).cloned(), &mut applied)?;
+                } else {
+                    apply_one(dest, backup, staged, &mut applied)?;
+                }
+            }
+            if let Some(observed) = observed {
+                observed.verify(&self.game, &changed)?;
+                for step in &applied {
+                    if let Some(backup) = &step.backup {
+                        verify_digest(backup, step.prior_digest.as_deref())?;
+                    }
+                    verify_digest(&step.dest, step.published.as_ref().map(|(_, hash)| hash.as_str()))?;
+                }
             }
             write_metadata(metadata, &data)
         })();
@@ -174,8 +263,8 @@ impl Transaction {
             if let Some(e) = rollback_error {
                 self.work.keep = true;
                 return err(format!(
-                    "Не удалось завершить операцию ({failure}) и полностью восстановить файлы ({e}). Резервные копии: {}",
-                    dir.display()
+                    "Не удалось завершить операцию ({failure}) и полностью восстановить файлы ({e}). Сохранённые файлы в папке операции: {}",
+                    self.work.path().display()
                 ));
             }
             let _ = fs::remove_file(self.work.path().join(PENDING_MARKER));
@@ -187,7 +276,7 @@ impl Transaction {
     }
 }
 
-fn checked_destination(game: &Path, rel: &str) -> Res<PathBuf> {
+pub(crate) fn checked_destination(game: &Path, rel: &str) -> Res<PathBuf> {
     let path =
         super::safe_rel(rel).ok_or_else(|| AppError::Msg("Недопустимый путь файла".into()))?;
     let mut walk = game.to_path_buf();
@@ -227,6 +316,9 @@ fn apply_one(
         dest,
         backup,
         installed: false,
+        checked: false,
+        prior_digest: None,
+        published: None,
     });
     if let Some(src) = staged {
         let step = applied.last_mut().expect("registered operation");
@@ -239,12 +331,76 @@ fn apply_one(
     Ok(())
 }
 
-fn rollback_one(step: Applied) -> std::io::Result<()> {
+fn apply_checked(
+    dest: PathBuf,
+    backup_path: PathBuf,
+    staged: Option<PathBuf>,
+    expected: Option<String>,
+    applied: &mut Vec<Applied>,
+) -> Res<()> {
+    verify_digest(&dest, expected.as_deref())?;
+    // Check staged data before moving anything on the live side.
+    let published = staged
+        .map(|from| super::file_sha1(&from).map(|hash| (from, hash)))
+        .transpose()?;
+    let backup = if expected.is_some() {
+        if let Some(parent) = backup_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::rename(&dest, &backup_path)?;
+        Some(backup_path)
+    } else {
+        None
+    };
+    applied.push(Applied {
+        dest,
+        backup,
+        installed: false,
+        checked: true,
+        prior_digest: expected,
+        published,
+    });
+    let step = applied.last_mut().expect("registered operation");
+    if let Some(backup) = &step.backup {
+        // An external editor may have won between validation and rename.
+        verify_digest(backup, step.prior_digest.as_deref())?;
+    }
+    if let Some((from, _)) = &step.published {
+        if let Some(parent) = step.dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        move_noclobber(from, &step.dest)?;
+        step.installed = true;
+    }
+    Ok(())
+}
+
+fn rollback_one(step: Applied) -> Res<()> {
+    if !step.checked {
+        if step.installed {
+            fs::remove_file(&step.dest)?;
+        }
+        if let Some(backup) = step.backup {
+            fs::rename(backup, &step.dest)?;
+        }
+        return Ok(());
+    }
+
     if step.installed {
-        fs::remove_file(&step.dest)?;
+        let (scratch, installed_digest) = step.published.as_ref().expect("published operation");
+        // Capture and inspect these bytes: do not unlink a user's edit made
+        // between a preflight digest and the filesystem operation.
+        verify_digest(&step.dest, Some(installed_digest))?;
+        move_noclobber(&step.dest, scratch)?;
+        if let Err(changed) = verify_digest(scratch, Some(installed_digest)) {
+            move_noclobber(scratch, &step.dest)?;
+            return Err(changed);
+        }
     }
     if let Some(backup) = step.backup {
-        fs::rename(backup, &step.dest)?;
+        // If an outside writer recreated the destination, keep both its
+        // live copy and our on-volume backup for explicit recovery.
+        move_noclobber(&backup, &step.dest)?;
     }
     Ok(())
 }
@@ -271,6 +427,48 @@ fn write_metadata(path: &Path, bytes: &[u8]) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_publication_rolls_back_after_metadata_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let game = temp.path().join("game");
+        let tx = Transaction::new(&game).unwrap();
+        fs::write(game.join("overwrite.txt"), b"original").unwrap();
+        fs::write(game.join("retire.txt"), b"retired original").unwrap();
+        let mut observed = ObservedFiles::default();
+        for rel in ["overwrite.txt", "retire.txt", "add.txt"] {
+            observed.observe(&game, rel).unwrap();
+        }
+        fs::write(tx.stage().join("overwrite.txt"), b"updated").unwrap();
+        fs::write(tx.stage().join("add.txt"), b"new").unwrap();
+        let missing = temp.path().join("missing/receipt.json");
+        assert!(tx.commit_checked(BTreeSet::from(["retire.txt".into()]), &missing, &"v2", &observed).is_err());
+        assert_eq!(fs::read(game.join("overwrite.txt")).unwrap(), b"original");
+        assert_eq!(fs::read(game.join("retire.txt")).unwrap(), b"retired original");
+        assert!(!game.join("add.txt").exists());
+        assert!(require_ready(&game).is_ok());
+    }
+
+    #[test]
+    fn checked_rollback_does_not_replace_an_independent_live_edit() {
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("live.txt");
+        let backup = temp.path().join("previous.txt");
+        let staged = temp.path().join("staged.txt");
+        fs::write(&dest, b"managed old").unwrap();
+        fs::write(&staged, b"managed new").unwrap();
+        let expected = current_digest(&dest).unwrap();
+        let mut steps = Vec::new();
+        apply_checked(dest.clone(), backup.clone(), Some(staged.clone()), expected, &mut steps).unwrap();
+        fs::write(&dest, b"independent edit").unwrap();
+        assert!(rollback_one(steps.pop().unwrap()).is_err());
+        assert_eq!(fs::read(&dest).unwrap(), b"independent edit");
+        assert_eq!(fs::read(&backup).unwrap(), b"managed old");
+        assert!(!staged.exists());
+        // A no-clobber move also preserves the only source copy on failure.
+        assert!(move_noclobber(&backup, &dest).is_err());
+        assert_eq!(fs::read(backup).unwrap(), b"managed old");
+    }
 
     #[test]
     fn interrupted_commit_is_reported_without_touching_backups() {

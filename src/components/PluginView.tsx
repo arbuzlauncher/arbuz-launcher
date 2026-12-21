@@ -12,6 +12,7 @@ export function PluginView() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
+  const close = useCallback(() => useStore.getState().set({ view: 'app' }), []);
   const load = useCallback(async () => {
     if (!item) return;
     setBusy(true);
@@ -53,7 +54,7 @@ export function PluginView() {
           <button className="btn sm" disabled={busy} onClick={() => void load()}>
             {t('Обновить')}
           </button>
-          <button className="btn sm" onClick={() => useStore.getState().set({ view: 'app' })}>
+          <button className="btn sm" onClick={close}>
             {t('Настройки')}
           </button>
         </div>
@@ -70,6 +71,7 @@ export function PluginView() {
           plugin={item.plugin}
           panel={panel}
           content={content}
+          onClose={close}
           title={item.title}
           className="plugin-frame plugin-frame-full"
           defaultHeight={content.height ?? 520}

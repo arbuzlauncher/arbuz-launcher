@@ -95,13 +95,15 @@ pub(crate) fn chat_text(v: &serde_json::Value) -> String {
 /// Разбирает тело Status Response: после id идёт строка JSON.
 pub(crate) fn parse_status_payload(body: &[u8]) -> Option<serde_json::Value> {
     let mut pos = 0usize;
-    let _id = read_varint(body, &mut pos)?;
+    if read_varint(body, &mut pos)? != 0 { return None; }
     let len = read_varint(body, &mut pos)? as usize;
     if len > MAX_STATUS_BYTES {
         return None;
     }
-    let json = body.get(pos..pos + len)?;
-    serde_json::from_slice(json).ok()
+    let json = body.get(pos..)?;
+    if json.len() != len { return None; }
+    let value: serde_json::Value = serde_json::from_slice(json).ok()?;
+    value.is_object().then_some(value)
 }
 
 // ---------------------------------------------------------------------------
@@ -122,32 +124,78 @@ pub struct PingInfo {
     pub motd: String,
 }
 
-/// «host» или «host:port». Порт по умолчанию 25565.
+const DEFAULT_PORT: u16 = 25565;
+
+/// A bare IPv6 literal is a complete host; only brackets introduce its port.
 pub(crate) fn split_addr(raw: &str) -> Res<(String, u16)> {
+    use std::net::Ipv6Addr;
     let raw = raw.trim();
-    if raw.is_empty() || raw.len() > 253 + 6 {
-        return err("Некорректный адрес сервера");
+    let invalid = || crate::error::AppError::Msg("Некорректный адрес сервера".into());
+    let parse_port = |p: &str| {
+        if p.is_empty() || !p.bytes().all(|c| c.is_ascii_digit()) { return Err(invalid()); }
+        p.parse::<u16>().ok().filter(|n| *n != 0).ok_or_else(invalid)
+    };
+    if raw.is_empty() || raw.len() > 259 || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(invalid());
     }
-    // IPv6 в квадратных скобках: [::1]:25565
     if let Some(rest) = raw.strip_prefix('[') {
-        let (host, tail) = rest.split_once(']').ok_or_else(|| crate::error::AppError::Msg("Некорректный адрес сервера".into()))?;
-        let port = tail
-            .strip_prefix(':')
-            .and_then(|p| p.parse::<u16>().ok())
-            .unwrap_or(25565);
-        return Ok((host.to_string(), port));
+        let (host, tail) = rest.split_once(']').ok_or_else(invalid)?;
+        host.parse::<Ipv6Addr>().map_err(|_| invalid())?;
+        let port = if tail.is_empty() { DEFAULT_PORT } else {
+            parse_port(tail.strip_prefix(':').ok_or_else(invalid)?)?
+        };
+        return Ok((host.into(), port));
     }
-    match raw.rsplit_once(':') {
-        Some((h, p)) => {
-            let port = p.parse::<u16>().map_err(|_| crate::error::AppError::Msg("Некорректный адрес сервера".into()))?;
-            Ok((h.to_string(), port))
-        }
-        None => Ok((raw.to_string(), 25565)),
-    }
+    if raw.contains(['[', ']']) { return Err(invalid()); }
+    if raw.parse::<Ipv6Addr>().is_ok() { return Ok((raw.into(), DEFAULT_PORT)); }
+    let (host, port) = match raw.split_once(':') {
+        Some((host, port)) => (host, parse_port(port)?),
+        None => (raw, DEFAULT_PORT),
+    };
+    if host.is_empty() || host == "." { return Err(invalid()); }
+    use idna::uts46::{AsciiDenyList, DnsLength, Hyphens, Uts46};
+    let ascii = Uts46::new().to_ascii(host.as_bytes(), AsciiDenyList::URL, Hyphens::Allow,
+        DnsLength::VerifyAllowRootDot).map_err(|_| invalid())?;
+    Ok((ascii.into_owned(), port))
 }
 
-/// Один Server List Ping. Ошибки не бросаем: `online=false` в ответе.
-pub async fn ping(raw: &str) -> PingInfo {
+/// Only SRV is queried through the configured system nameservers. Ordinary
+/// address resolution still uses the OS (including hosts files and split DNS).
+/// Do not silently use a public resolver for names entered by the player.
+async fn system_srv(name: String) -> Vec<n0_dns_resolver::SrvRecordData> {
+    n0_dns_resolver::DnsResolver::builder().use_system_config().build()
+        .lookup_srv(name).await.unwrap_or_default()
+}
+
+fn srv_destinations(mut records: Vec<n0_dns_resolver::SrvRecordData>) -> Vec<(String, u16)> {
+    // A root target advertises that the service isn't available. It must not
+    // be replaced with a connection to the A record on port 25565.
+    records.retain(|r| r.port != 0 && !r.target.trim_end_matches('.').is_empty());
+    records.sort_by_key(|r| r.priority);
+    let mut addrs = Vec::new();
+    while !records.is_empty() && addrs.len() < 8 {
+        let group = records.partition_point(|r| r.priority == records[0].priority);
+        let total: u64 = records[..group].iter().map(|r| u64::from(r.weight)).sum();
+        let seed = uuid::Uuid::new_v4().as_u128() as u64;
+        let index = if total == 0 { (seed % group as u64) as usize } else {
+            let pick = seed % total;
+            let mut sum = 0;
+            records[..group].iter().position(|r| { sum += u64::from(r.weight); sum > pick }).unwrap_or(0)
+        };
+        let r = records.remove(index);
+        let target = r.target.trim_end_matches('.');
+        let target = if target.parse::<std::net::IpAddr>().is_ok() { target.to_owned() }
+            else { format!("{target}.") };
+        addrs.push((target, r.port));
+    }
+    addrs
+}
+
+/// Один Server List Ping. Ошибки не бросаем: online=false в ответе.
+pub async fn ping(raw: &str) -> PingInfo { ping_using(raw, system_srv).await }
+
+async fn ping_using<F, Fut>(raw: &str, lookup: F) -> PingInfo
+where F: FnOnce(String) -> Fut, Fut: std::future::Future<Output = Vec<n0_dns_resolver::SrvRecordData>> {
     let (host, port) = match split_addr(raw) {
         Ok(v) => v,
         Err(e) => {
@@ -166,12 +214,25 @@ pub async fn ping(raw: &str) -> PingInfo {
         port,
         ..PingInfo::default()
     };
-    let addr = format!("{host}:{port}");
-    let stream = match tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect(&addr)).await
-    {
-        Ok(Ok(s)) => s,
-        _ => return info,
-    };
+    let mut destinations = vec![(host.clone(), port)];
+    if port == DEFAULT_PORT && host.parse::<std::net::IpAddr>().is_err() {
+        let name = format!("_minecraft._tcp.{}.", host.trim_end_matches('.'));
+        if let Ok(records) = tokio::time::timeout(Duration::from_secs(2), lookup(name)).await {
+            if !records.is_empty() { destinations = srv_destinations(records); }
+        }
+    }
+    let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+    let mut stream = None;
+    for (i, (name, p)) in destinations.iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() { break; }
+        let budget = remaining / (destinations.len() - i) as u32;
+        if let Ok(Ok(s)) = tokio::time::timeout(budget, tokio::net::TcpStream::connect((name.as_str(), *p))).await {
+            stream = Some(s); break;
+        }
+    }
+    let Some(stream) = stream else { return info; };
+    // Handshake the originally requested virtual host, not the SRV target.
     let _ = stream.set_nodelay(true);
     let (mut rd, mut wr) = stream.into_split();
 
@@ -193,11 +254,11 @@ pub async fn ping(raw: &str) -> PingInfo {
         // Пакет уже полный?
         let mut pos = 0usize;
         if let Some(len) = read_varint(&buf, &mut pos) {
-            let total = pos + len as usize;
+            let Some(total) = pos.checked_add(len as usize) else { return info; };
             if total <= MAX_STATUS_BYTES && buf.len() >= total {
                 info.latency_ms = started.elapsed().as_millis() as u64;
-                info.online = true;
-                if let Some(v) = parse_status_payload(&buf[..total]) {
+                if let Some(v) = parse_status_payload(&buf[pos..total]) {
+                    info.online = true;
                     info.version = v
                         .pointer("/version/name")
                         .and_then(|x| x.as_str())
@@ -296,8 +357,8 @@ pub async fn catalog(http: &reqwest::Client, url: &str, refresh: bool) -> Res<Ve
     let mut servers = servers;
     servers.retain(|s| !s.name.is_empty() && !s.ip.is_empty() && s.name.len() <= 100 && s.ip.len() <= 260);
     for s in &mut servers {
-        s.version.truncate(30);
-        s.mode.truncate(30);
+        s.version = s.version.chars().take(30).collect();
+        s.mode = s.mode.chars().take(30).collect();
     }
     servers.truncate(500);
     let file = CatalogFile {
@@ -317,14 +378,11 @@ struct DatServer {
     pub name: String,
     pub ip: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub icon: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden: Option<i8>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 struct DatRoot {
-    #[serde(default)]
     servers: Vec<DatServer>,
 }
 
@@ -336,53 +394,104 @@ pub struct ServerEntry {
     pub ip: String,
 }
 
-/// Читает servers.dat и возвращает список серверов. Нет файла или он битый —
-/// пустой список: лаунчер ничего не создаёт и не меняет.
-pub(crate) fn read_servers_dat(path: &Path) -> Vec<ServerEntry> {
-    let root: DatRoot = std::fs::read(path)
-        .ok()
-        .and_then(|b| fastnbt::from_bytes(&b).ok())
-        .unwrap_or_default();
-    root.servers
-        .into_iter()
-        .filter(|s| !s.ip.trim().is_empty())
-        .map(|s| ServerEntry {
-            name: s.name,
-            ip: s.ip,
-        })
-        .collect()
+/// Missing is a valid empty list. A damaged or unreadable file is not.
+fn read_dat(path: &Path) -> Res<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
-/// Список серверов профиля из servers.dat (только чтение).
+fn dat_error(e: fastnbt::error::Error) -> crate::error::AppError {
+    crate::error::AppError::Msg(format!("Не удалось прочитать servers.dat: {e}"))
+}
+
+/// Keep wire types (a compound is not a positional tuple). Never copy a
+/// partially parsed root or reconstruct a synced file from our display DTO.
+fn decode_dat(bytes: &[u8]) -> Res<std::collections::HashMap<String, fastnbt::Value>> {
+    use fastnbt::Value as Nbt;
+    let mut input = std::io::Cursor::new(bytes);
+    // No well-formed list in this document can have more elements than the
+    // file has bytes; cap lengths before allocating from incomplete metadata.
+    let opts = fastnbt::DeOpts::new().max_seq_len(bytes.len().min(1_048_576));
+    let root: std::collections::HashMap<String, Nbt> =
+        fastnbt::from_reader_with_opts(&mut input, opts).map_err(dat_error)?;
+    if input.position() != bytes.len() as u64 {
+        return err("Некорректный servers.dat: данные после конца документа.");
+    }
+    let Some(Nbt::List(entries)) = root.get("servers") else {
+        return err("Некорректный servers.dat: отсутствует список серверов.");
+    };
+    for entry in entries {
+        let Nbt::Compound(fields) = entry else {
+            return err("Некорректная запись servers.dat: ожидался NBT-компаунд.");
+        };
+        if !matches!(fields.get("name"), Some(Nbt::String(_))) ||
+            !matches!(fields.get("ip"), Some(Nbt::String(_))) ||
+            !matches!(fields.get("hidden"), None | Some(Nbt::Byte(_))) {
+            return err("Некорректные поля записи в servers.dat.");
+        }
+    }
+    Ok(root)
+}
+
+pub(crate) fn validate_servers_bytes(bytes: &[u8]) -> Res<()> {
+    decode_dat(bytes).map(|_| ())
+}
+
+pub(crate) fn read_servers_dat(path: &Path) -> Res<Vec<ServerEntry>> {
+    let Some(bytes) = read_dat(path)? else {return Ok(Vec::new());};
+    let document = fastnbt::Value::Compound(decode_dat(&bytes)?);
+    let root: DatRoot = fastnbt::from_value(&document).map_err(dat_error)?;
+    Ok(root.servers.into_iter()
+        .filter(|s| s.hidden.unwrap_or(0) == 0 && !s.ip.trim().is_empty())
+        .map(|s| ServerEntry { name: s.name, ip: s.ip })
+        .collect())
+}
+
 pub async fn list_servers(id: &str) -> Res<Vec<ServerEntry>> {
-    crate::paths::validate_instance_id(id)?;
-    let path = paths::instance_minecraft_dir(id).join("servers.dat");
-    Ok(read_servers_dat(&path))
+    let profile = store::read_instance(id).await?;
+    let game = paths::instance_minecraft_dir(id);
+    tokio::task::spawn_blocking(move || {
+        crate::gamedir::require_readable_game_binding(&game, profile.game_dir.as_deref())?;
+        read_servers_dat(&game.join("servers.dat"))
+    }).await?
 }
 
-/// Собирает обновлённое содержимое servers.dat: существующий с таким же
-/// адресом обновляется, а не дублируется. Нет файла — создаётся.
+/// Edit the actual NBT document, not the small DTO used to display it. This
+/// keeps unknown version-specific root and server fields, including NBT arrays.
 pub(crate) fn build_servers_dat(path: &Path, name: &str, ip: &str) -> Res<Vec<u8>> {
-    if name.is_empty() || ip.is_empty() || name.len() > 100 || ip.len() > 260 {
+    use fastnbt::Value as Nbt;
+    use std::collections::HashMap;
+    if name.trim().is_empty() || ip.trim().is_empty() || name.len() > 100 || ip.len() > 260 {
         return err("Некорректные имя или адрес сервера");
     }
-    let mut root: DatRoot = std::fs::read(path)
-        .ok()
-        .and_then(|b| fastnbt::from_bytes(&b).ok())
-        .unwrap_or_default();
-    if let Some(existing) = root.servers.iter_mut().find(|s| s.ip == ip) {
-        existing.name = name.to_string();
-    } else {
-        root.servers.push(DatServer {
-            name: name.to_string(),
-            ip: ip.to_string(),
-            icon: None,
-            hidden: None,
-        });
+    let mut root: HashMap<String, Nbt> = match read_dat(path)? {
+        Some(bytes) => decode_dat(&bytes)?,
+        None => HashMap::from([("servers".into(), Nbt::List(Vec::new()))]),
+    };
+    let Some(Nbt::List(items)) = root.get_mut("servers") else {
+        return err("Некорректный servers.dat: отсутствует список серверов. Файл не изменён.");
+    };
+    let mut found = false;
+    for item in items.iter_mut() {
+        let Nbt::Compound(server) = item else {return err("Некорректная запись servers.dat. Файл не изменён.");};
+        if !found && matches!(server.get("ip"), Some(Nbt::String(address)) if address == ip) {
+            server.insert("name".into(), Nbt::String(name.into()));
+            // Adding a formerly hidden entry explicitly makes it visible.
+            if matches!(server.get("hidden"),Some(Nbt::Byte(flag)) if *flag != 0) {
+                server.insert("hidden".into(), Nbt::Byte(0));
+            }
+            found = true;
+        }
     }
-    let mut bytes = Vec::new();
-    fastnbt::to_writer(&mut bytes, &root).map_err(|e| crate::error::AppError::Msg(format!("NBT: {e}")))?;
-    Ok(bytes)
+    if !found {
+        items.push(Nbt::Compound(HashMap::from([
+            ("name".into(), Nbt::String(name.into())), ("ip".into(), Nbt::String(ip.into())),
+        ])));
+    }
+    fastnbt::to_bytes(&root).map_err(|e| crate::error::AppError::Msg(format!("NBT: {e}")))
 }
 
 /// Добавляет сервер в servers.dat профиля.
@@ -445,6 +554,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn servers_dat_keeps_hidden_and_unknown_fields_without_replacing_corruption() {
+        use fastnbt::Value as N;
+        use std::collections::HashMap;
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("servers.dat");
+        let entry = |ip: &str, hidden: i8| N::Compound(HashMap::from([
+            ("ip".into(),N::String(ip.into())), ("name".into(),N::String("fixture".into())),
+            ("hidden".into(),N::Byte(hidden)), ("acceptedCodeOfConduct".into(),N::Long(123)),
+        ]));
+        let hidden = entry("hidden.invalid",1);
+        let doc = HashMap::from([("future".to_string(),N::Int(7)), ("servers".to_string(), N::List(vec![
+            hidden.clone(), entry("shown.invalid",0),
+        ]))]);
+        std::fs::write(&path, fastnbt::to_bytes(&doc).unwrap()).unwrap();
+        let list = read_servers_dat(&path).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].ip,"shown.invalid");
+        let updated: HashMap<String,N> = fastnbt::from_bytes(&build_servers_dat(&path,"new","shown.invalid").unwrap()).unwrap();
+        assert_eq!(updated["future"], N::Int(7));
+        let N::List(items) = &updated["servers"] else {panic!()};
+        assert_eq!(items[0],hidden);
+        let N::Compound(item) = &items[1] else { panic!() };
+        assert_eq!(item["acceptedCodeOfConduct"],N::Long(123));
+        assert_eq!(item["name"],N::String("new".into()));
+        std::fs::write(&path,b"broken").unwrap();
+        assert!(build_servers_dat(&path,"new","new.invalid").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(),b"broken");
+        assert!(read_servers_dat(&path).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn varint_round_trip() {
         for v in [0u32, 1, 127, 128, 255, 25565, 0xFFFF, u32::MAX - 5] {
             let mut out = Vec::new();
@@ -480,6 +621,28 @@ mod tests {
         assert_eq!(motd, "Привет мир");
     }
 
+    #[tokio::test]
+    async fn framed_local_status_is_parsed_through_ping() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr=listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let handshake = handshake_packet("127.0.0.1", addr.port());
+            let mut input=vec![0;handshake.len()+2];
+            client.read_exact(&mut input).await.unwrap();
+            assert_eq!(input[..handshake.len()],handshake);
+            let json = serde_json::to_vec(&serde_json::json!({"version":{"name":"Fixture"},"players":{"online":2,"max":7},"description":{"text":"Привет".repeat(36)}})).unwrap();
+            let mut body=vec![0]; write_varint(&mut body,json.len() as u32);body.extend(json);
+            let mut frame=vec![]; write_varint(&mut frame,body.len() as u32);frame.extend(body);
+            client.write_all(&frame).await.unwrap();
+        });
+        let result=ping_using(&addr.to_string(), |_| async { panic!("IP literals do not query SRV") }).await;
+        task.await.unwrap();
+        assert!(result.online);
+        assert_eq!((result.version.as_str(),result.players_online,result.players_max),("Fixture",2,7));
+        assert!(result.motd.starts_with("Привет"));
+    }
+
     #[test]
     fn chat_text_accepts_plain_string() {
         let v: serde_json::Value = serde_json::from_str("\"просто motd\"").unwrap();
@@ -495,6 +658,81 @@ mod tests {
         assert_eq!(split_addr("  spaced.ru  ").unwrap(), ("spaced.ru".into(), 25565));
         assert!(split_addr("host:порт").is_err());
         assert!(split_addr("").is_err());
+    }
+
+    #[test]
+    fn ipv6_literal_is_not_a_port_and_explicit_ports_are_strict() {
+        for ip in ["::1", "2001:db8::1", "2001:db8::255", "::ffff:192.0.2.1"] {
+            assert_eq!(split_addr(ip).unwrap(), (ip.to_owned(), DEFAULT_PORT));
+            assert_eq!(split_addr(&format!("[{ip}]")).unwrap(), (ip.to_owned(), DEFAULT_PORT));
+            assert_eq!(split_addr(&format!("[{ip}]:1234")).unwrap(), (ip.to_owned(), 1234));
+        }
+        assert_eq!(split_addr("mc.example.").unwrap(), ("mc.example.".into(), DEFAULT_PORT));
+        assert_eq!(split_addr("tést.example").unwrap(), ("xn--tst-bma.example".into(), DEFAULT_PORT));
+        for bad in ["[::1]:wrong", "[::1]:", "[::1]x", "[::1]:0", "[host]:123", "host:1:2", ":1", "host:65536"] {
+            assert!(split_addr(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn srv_redirect_reaches_loopback_while_handshake_keeps_virtual_host() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let handshake = handshake_packet("virtual.example.invalid", DEFAULT_PORT);
+            let mut input = vec![0; handshake.len() + 2];
+            client.read_exact(&mut input).await.unwrap();
+            assert_eq!(&input[..handshake.len()], handshake);
+            assert_eq!(&input[handshake.len()..], status_request_packet());
+            let json = br#"{"version":{"name":"SRV fixture"}}"#;
+            let mut body = vec![0]; write_varint(&mut body, json.len() as u32); body.extend(json);
+            let mut frame = vec![]; write_varint(&mut frame, body.len() as u32); frame.extend(body);
+            client.write_all(&frame).await.unwrap();
+        });
+        // A separate loopback UDP fixture exercises the actual SRV resolver,
+        // not an assumed textual record format or the machine's public DNS.
+        use n0_dns_resolver::{DnsProtocol, DnsResolver, Nameserver};
+        use simple_dns::{rdata::{RData, SRV}, Name, Packet, PacketFlag, ResourceRecord, CLASS};
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ns = udp.local_addr().unwrap();
+        let dns = tokio::spawn(async move {
+            let mut buf = [0; 1024];
+            let (n, src) = udp.recv_from(&mut buf).await.unwrap();
+            let q = Packet::parse(&buf[..n]).unwrap();
+            let owner = &q.questions[0].qname;
+            assert_eq!(owner.to_string(), "_minecraft._tcp.virtual.example.invalid");
+            let mut answer = Packet::new_reply(q.id());
+            answer.set_flags(PacketFlag::RECURSION_AVAILABLE);
+            answer.questions = q.questions.clone();
+            answer.answers.push(ResourceRecord::new(owner.clone(), CLASS::IN, 15, RData::SRV(SRV {
+                priority: 1, weight: 0, port, target: Name::new("127.0.0.1").unwrap(),
+            })));
+            udp.send_to(&answer.build_bytes_vec().unwrap(), src).await.unwrap();
+        });
+        let resolver = DnsResolver::builder().nameserver(Nameserver::new(ns, DnsProtocol::Udp)).build();
+        let result = ping_using("virtual.example.invalid", |query| async move {
+            resolver.lookup_srv(query).await.unwrap()
+        }).await;
+        assert!(result.online);
+        assert_eq!((result.host.as_str(), result.port, result.version.as_str()), ("virtual.example.invalid", DEFAULT_PORT, "SRV fixture"));
+        dns.await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn srv_not_queried_for_nondefault_ports_or_ip_literals_and_root_means_no_service() {
+        // A loopback server accepts then closes without a status payload.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("localhost:{}", listener.local_addr().unwrap().port());
+        let client = tokio::spawn(async move { let _ = listener.accept().await.unwrap(); });
+        assert!(!ping_using(&addr, |_| async { panic!("unexpected SRV query") }).await.online);
+        client.await.unwrap();
+        // No real connection or DNS for an explicitly unavailable service.
+        let result = ping_using("unavailable.invalid", |_| async {
+            vec![n0_dns_resolver::SrvRecordData {priority:0,weight:0,port:0,target:".".into()}]
+        }).await;
+        assert!(!result.online);
     }
 
     #[test]
@@ -516,7 +754,7 @@ mod tests {
         assert_eq!(root.servers[0].name, "Первый (обновлён)");
         assert_eq!(root.servers[1].ip, "two.example.net:25577");
 
-        let list = read_servers_dat(&path);
+        let list = read_servers_dat(&path).unwrap();
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].name, "Первый (обновлён)");
         assert_eq!(list[1].ip, "two.example.net:25577");

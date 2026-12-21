@@ -1,9 +1,8 @@
 // Вкладка «Серверы» в настройках профиля: только чтение servers.dat.
 // Серверы добавляются в самой игре — лаунчер их не создаёт и не меняет.
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, type Instance, type PingInfo, type ServerEntry } from '../lib/api';
 import { useT } from '../lib/i18n';
-import { useStore } from '../store';
 
 /** Параллельных пингов. */
 const PING_CONCURRENCY = 6;
@@ -18,52 +17,82 @@ function pingColor(ms: number): string | undefined {
 export function ServersTab({ inst }: { inst: Instance }) {
   const t = useT();
   const [list, setList] = useState<ServerEntry[] | null>(null);
-  const [pings, setPings] = useState<Record<string, PingInfo>>({});
+  const [readError, setReadError] = useState<string | null>(null);
+  const [pings, setPings] = useState<Record<string, PingInfo | null>>({});
+  const [shown, setShown] = useState(80);
+  const completed = useRef(new Set<string>());
+  const shownRef = useRef(shown);
+  const resumePings = useRef<(() => void) | null>(null);
+  const generation = useRef(0);
   const [busy, setBusy] = useState(false);
 
   const load = useCallback(async () => {
+    const mine = ++generation.current;
     setBusy(true);
+    setList(null);
+    setReadError(null);
+    setShown(80);
+    completed.current.clear();
     try {
       const servers = await api.serversDatList(inst.id);
+      if (mine !== generation.current) return;
       setPings({});
       setList(servers);
     } catch (e) {
-      setList([]);
-      useStore.getState().toastMsg(String(e));
+      if (mine !== generation.current) return;
+      setReadError(String(e));
     } finally {
-      setBusy(false);
+      if (mine === generation.current) setBusy(false);
     }
   }, [inst.id]);
 
   useEffect(() => {
     void load();
+    return () => { ++generation.current; };
   }, [load]);
 
-  // Пинг добавленных серверов волнами, чтобы не забить сеть.
+  // The list generation owns a single worker. Increasing the visible range
+  // extends its queue instead of restarting in-flight requests.
   useEffect(() => {
-    if (!list || list.length === 0) return;
+    if (!list?.length) return;
     let alive = true;
-    const targets = list.slice(0, 80).map((sv) => sv.ip);
-    (async () => {
-      for (let i = 0; i < targets.length; i += PING_CONCURRENCY) {
-        if (!alive) return;
-        const batch = targets.slice(i, i + PING_CONCURRENCY);
-        const results = await Promise.all(batch.map((ip) => api.serverPing(ip).catch(() => null)));
-        if (!alive) return;
-        setPings((prev) => {
-          const next = { ...prev };
-          batch.forEach((ip, j) => {
-            const r = results[j];
-            if (r) next[ip] = r;
+    let working = false;
+    const mine = generation.current;
+    const current = () => alive && mine === generation.current;
+    const run = async () => {
+      if (working) return;
+      working = true;
+      try {
+        while (current()) {
+          const batch = [...new Set(list.slice(0, shownRef.current).map(sv => sv.ip))]
+            .filter(ip => !completed.current.has(ip))
+            .slice(0, PING_CONCURRENCY);
+          if (!batch.length) break;
+          const results = await Promise.all(batch.map(ip => api.serverPing(ip).catch(() => null)));
+          if (!current()) break;
+          batch.forEach(ip => completed.current.add(ip));
+          setPings(prev => {
+            const next = { ...prev };
+            batch.forEach((ip, index) => { next[ip] = results[index]; });
+            return next;
           });
-          return next;
-        });
+        }
+      } finally {
+        working = false;
       }
-    })();
+    };
+    resumePings.current = () => void run();
+    resumePings.current();
     return () => {
       alive = false;
+      resumePings.current = null;
     };
   }, [list]);
+
+  useEffect(() => {
+    shownRef.current = shown;
+    resumePings.current?.();
+  }, [shown]);
 
   return (
     <>
@@ -76,7 +105,13 @@ export function ServersTab({ inst }: { inst: Instance }) {
         </button>
       </div>
 
-      {list === null && <div className="hint">{t('Загрузка…')}</div>}
+      {readError !== null ? (
+        <div className="panel" role="alert" style={{ padding: 18 }}>
+          <b>{t('Не удалось прочитать список серверов')}</b>
+          <div className="hint" style={{ margin: '6px 0' }}>{readError}</div>
+          <button className="btn sm" onClick={() => void load()}>{t('Повторить')}</button>
+        </div>
+      ) : list === null && <div className="hint" role="status">{t('Загрузка…')}</div>}
 
       {list !== null && list.length === 0 && (
         <div className="panel" style={{ padding: 18 }}>
@@ -87,10 +122,10 @@ export function ServersTab({ inst }: { inst: Instance }) {
         </div>
       )}
 
-      {(list ?? []).map((sv) => {
+      {(list ?? []).slice(0, shown).map((sv, i) => {
         const p = pings[sv.ip];
         return (
-          <div key={sv.ip} className="panel" style={{ padding: 14, marginBottom: 10 }}>
+          <div key={sv.ip + ":" + i} className="panel" style={{ padding: 14, marginBottom: 10 }}>
             <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
               <div style={{ minWidth: 0 }}>
                 <b style={{ fontWeight: 600 }}>{sv.name || sv.ip}</b>{' '}
@@ -102,7 +137,7 @@ export function ServersTab({ inst }: { inst: Instance }) {
                     ? `${t('онлайн {a}/{b}', { a: p.playersOnline, b: p.playersMax })}${p.version ? ` · ${p.version}` : ''}`
                     : p
                       ? t('не отвечает')
-                      : t('проверяю…')}
+                      : p === null ? t('не удалось проверить') : t('проверяю…')}
                 </div>
                 {p?.online && p.motd && (
                   <div style={{ fontSize: 12.5, marginTop: 4, opacity: 0.85 }}>{p.motd}</div>
@@ -117,6 +152,7 @@ export function ServersTab({ inst }: { inst: Instance }) {
           </div>
         );
       })}
+      {list && list.length > shown && <button className="btn sm" onClick={() => setShown(n => n + 80)}>{t('Ещё серверы')}</button>}
     </>
   );
 }

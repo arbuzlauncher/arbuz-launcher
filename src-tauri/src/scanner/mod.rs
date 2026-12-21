@@ -104,6 +104,8 @@ pub struct ModReport {
     pub incomplete: bool,
     /// Для пользователя: блокировка из-за неполной проверки, а не найденной угрозы.
     pub unverified: bool,
+    /// Требуется подтверждение происхождения, а не найдены опасные признаки.
+    pub origin_review_only: bool,
     /// Файл в ручных исключениях профиля: гейт его не блокирует.
     pub allowed: bool,
 }
@@ -297,10 +299,20 @@ fn incomplete_finding(f: &FindingDto) -> bool {
 
 fn archive_coverage(findings: &[FindingDto], known: bool, mode: ScanMode, cfg: &ScannerConfig) -> (bool, bool) {
     if !findings.iter().any(incomplete_finding) {
-        return (false, false);
+        let partial = findings.iter().any(|f| matches!(f.code.as_str(), "r6_broken" | "r6_partial"));
+        return (partial, false);
     }
     let scored: Vec<_> = findings.iter().filter(|f| !incomplete_finding(f)).cloned().collect();
     (true, score(&scored, known, mode, cfg).1 != Level::Danger)
+}
+
+fn origin_review_only(
+    findings: &[FindingDto], known: bool, incomplete: bool, mode: ScanMode, cfg: &ScannerConfig,
+) -> bool {
+    mode == ScanMode::Paranoid
+        && !known
+        && !incomplete
+        && score(findings, true, mode, cfg).1 == Level::Ok
 }
 
 /// Сканирует архивы перечисленных папок и возвращает отчёты под режим.
@@ -339,12 +351,17 @@ async fn scan_dirs(
     //    разбора. Тяжёлое — в blocking-потоке, по одному файлу за раз.
     let mut scanned: Vec<Scanned> = Vec::new();
     let analysis_key = cache::analysis_key(cfg, db);
+    let denied_hashes = std::sync::Arc::new(db.hashes.iter().filter_map(|value| {
+        let mut bytes = [0; 32];
+        hex::decode_to_slice(value, &mut bytes).ok().map(|_| bytes)
+    }).collect::<std::collections::HashSet<_>>());
     for (rel, path) in &files {
         let lim = cfg.limits;
         let p = path.clone();
         let rel2 = rel.clone();
         let db2 = db.clone();
         let cfg2 = cfg.clone();
+        let denied_hashes = denied_hashes.clone();
         let cache_dir2 = cache_dir.to_path_buf();
         let analysis_key = analysis_key.clone();
         let done = tokio::task::spawn_blocking(move || -> Scanned {
@@ -384,7 +401,7 @@ async fn scan_dirs(
                     neighbor_findings: Vec::new(),
                 };
             }
-            let ev = evidence::evidence_from_bytes(&bytes, &lim);
+            let ev = evidence::evidence_with_denylist(&bytes, &lim, &denied_hashes);
             let ctx = ScanContext {
                 malware_indicators: db2.indicators.clone(),
                 known_malware: db2.hashes.iter().any(|h| h.eq_ignore_ascii_case(&sha256)),
@@ -519,6 +536,7 @@ async fn scan_dirs(
                 .trim_end_matches(".jar")
                 .trim_end_matches(".zip")
                 .to_string();
+            let origin_review_only = origin_review_only(&findings, known, incomplete, mode, cfg);
             ModReport {
                 file: s.entry.file.clone(),
                 name,
@@ -531,6 +549,7 @@ async fn scan_dirs(
                 offline_lookup: s.offline || s.entry.lookup_offline,
                 incomplete,
                 unverified,
+                origin_review_only,
                 allowed: false,
             }
         })
@@ -647,6 +666,8 @@ pub async fn launch_gate(state: &crate::state::AppState, id: &str, scan_override
         .iter()
         .map(|b| if b.unverified {
             format!("{} — архив не удалось проверить", b.name)
+        } else if b.origin_review_only {
+            format!("{} — происхождение файла требует подтверждения", b.name)
         } else {
             format!("{} — {}, score {}", b.name, b.level.label(), b.score)
         })
@@ -670,7 +691,7 @@ pub async fn launch_gate(state: &crate::state::AppState, id: &str, scan_override
 
 pub async fn quarantine_list(id: &str) -> Res<Vec<String>> {
     paths::validate_instance_id(id)?;
-    Ok(quarantine::list(&paths::instance_quarantine_dir(id)))
+    quarantine::list(&paths::instance_quarantine_dir(id))
 }
 
 pub async fn quarantine_restore(id: &str, name: &str) -> Res<()> {
@@ -718,7 +739,7 @@ pub async fn ai_note_for(
         .iter()
         .find(|r| r.file == file)
         .ok_or_else(|| AppError::Msg("Файл не найден в отчёте сканера".into()))?;
-    if r.level == Level::Ok {
+    if r.level == Level::Ok || r.unverified || r.origin_review_only {
         return err("ИИ-заметка доступна только для подозрительных файлов");
     }
     let findings: Vec<(String, String, i32, String)> = r
@@ -988,6 +1009,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // Empty-method class fixtures. The denylist is seeded only inside this test;
+    // no actual malware, code execution, network or credentials are involved.
+    #[tokio::test]
+    async fn local_denylist_covers_bundled_jars_and_cache() {
+        let tmp = crate::content::transaction::ScratchDir::new(&std::env::temp_dir(), "scanner-denylist").unwrap();
+        let mods = tmp.path().join("mods");
+        std::fs::create_dir(&mods).unwrap();
+        let sample = jar(&[("a/A.class".into(), ClassBuilder::new("a/A").string("ARBUZ_INERT_SAMPLE").build())]);
+        let control = jar(&[("b/B.class".into(), ClassBuilder::new("b/B").string("ARBUZ_INERT_CONTROL").build())]);
+        let bundle = |data: Vec<u8>| jar(&[
+            ("fabric.mod.json".into(), br#"{"id":"fixture","version":"1","description":"Inert scanner fixture"}"#.to_vec()),
+            ("META-INF/jars/library.jar".into(), data),
+        ]);
+        let db = MalwareDb { hashes: vec![cache::hashes(&sample).0.to_ascii_uppercase()], ..Default::default() };
+        std::fs::write(mods.join("bundled.jar"), bundle(sample.clone())).unwrap();
+        std::fs::write(mods.join("clean.jar"), bundle(control)).unwrap();
+        std::fs::write(mods.join("renamed.jar"), sample).unwrap();
+
+        let http = reqwest::Client::new();
+        let cfg = ScannerConfig::with_default_whitelist();
+        let cache_dir = tmp.path().join("cache");
+        for mode in [ScanMode::Normal, ScanMode::Strict, ScanMode::Paranoid] {
+            let reports = scan_dirs(&http, tmp.path(), &[mods.clone()], &cfg, &db, None,
+                &cache_dir, mode, false).await.unwrap();
+            assert_eq!(reports.len(), 3);
+            for name in ["bundled", "renamed"] {
+                let report = reports.iter().find(|r| r.name == name).unwrap();
+                assert_eq!(report.level, Level::Danger, "{name} in {mode:?}");
+                assert!(report.findings.iter().any(|f| f.code == "r11_hash"));
+            }
+            let control = reports.iter().find(|r| r.name == "clean").unwrap();
+            assert_ne!(control.level, Level::Danger);
+            assert!(!control.incomplete);
+            assert!(!control.findings.iter().any(|f| f.code == "r11_hash"));
+        }
+    }
+
     /// Изменившийся jar меняет sha256 -> кэш не попадает.
     #[tokio::test]
     async fn changed_jar_is_rescanned() {
@@ -1013,12 +1071,34 @@ mod tests {
     }
 
     #[test]
+    fn only_origin_is_not_described_as_malware() {
+        let cfg = ScannerConfig::with_default_whitelist();
+        let minor = [dto("R6", "r6_jij", 20, false)];
+        assert!(origin_review_only(&minor, false, false, ScanMode::Paranoid, &cfg));
+        assert_eq!(score(&minor, false, ScanMode::Paranoid, &cfg).1, Level::Suspicious);
+        assert!(!origin_review_only(&minor, false, true, ScanMode::Paranoid, &cfg));
+        assert!(!origin_review_only(&minor, true, false, ScanMode::Paranoid, &cfg));
+        let confirmed = [dto("R11", "r11_hash", 100, true)];
+        assert!(!origin_review_only(&confirmed, false, false, ScanMode::Paranoid, &cfg));
+    }
+
+    #[test]
     fn scan_write_block_remains_when_archive_cannot_be_read() {
         let cfg = ScannerConfig::with_default_whitelist();
         let finding = dto("R6", "r6_unreadable", 100, true);
         let findings = [finding];
         assert_eq!(score(&findings, false, ScanMode::Normal, &cfg).1, Level::Danger);
         assert_eq!(archive_coverage(&findings, false, ScanMode::Normal, &cfg), (true, true));
+    }
+
+    #[test]
+    fn partial_archive_coverage_does_not_change_launch_severity() {
+        let cfg = ScannerConfig::with_default_whitelist();
+        for code in ["r6_broken", "r6_partial"] {
+            let findings = vec![dto("R6", code, 12, false)];
+            assert_eq!(archive_coverage(&findings, true, ScanMode::Normal, &cfg), (true, false));
+            assert_eq!(score(&findings, true, ScanMode::Normal, &cfg).1, Level::Ok);
+        }
     }
 
     #[tokio::test]

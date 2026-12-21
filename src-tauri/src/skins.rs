@@ -59,22 +59,24 @@ fn remember(id: &str, v: &Option<Skin>) {
 
 /// Скин аккаунта (или `None`, если его нет — тогда рисуется Стив).
 pub async fn account_skin(state: &AppState, id: &str) -> Res<Option<Skin>> {
-    if let Some(hit) = cached(id) {
-        return Ok(hit);
-    }
-
-    let acc = crate::accounts::list().await?.into_iter().find(|a| a.id == id);
+    let acc = crate::accounts::list()
+        .await?
+        .into_iter()
+        .find(|a| a.id == id);
     let Some(acc) = acc else {
-        remember(id, &None);
         return Ok(None);
     };
 
+    let key = format!("{}:{:?}:{}", id, acc.kind, acc.name);
+    if let Some(hit) = cached(&key) {
+        return Ok(hit);
+    }
     let url = skin_url(state, &acc).await;
     let skin = match url {
         Some(u) => fetch(state, &u).await,
         None => None,
     };
-    remember(id, &skin);
+    remember(&key, &skin);
     Ok(skin)
 }
 
@@ -83,7 +85,7 @@ async fn skin_url(state: &AppState, acc: &Account) -> Option<String> {
     let nick = acc.name.trim();
     match acc.kind {
         // Лицензия: точный скин берётся по UUID профиля, а не по нику.
-        AccountKind::Microsoft => mojang_texture(state, &acc.id).await,
+        AccountKind::Microsoft => mojang_texture(state, acc.game_uuid()).await,
         // Ely.by: только сервис Ely.by, чужой скин сюда не подставляется.
         AccountKind::Elyby => {
             if nick.is_empty() {
@@ -91,7 +93,7 @@ async fn skin_url(state: &AppState, acc: &Account) -> Option<String> {
             }
             Some(format!("{ELY_SKIN}/{}.png", urlencoding::encode(nick)))
         }
-        AccountKind::Littleskin => littleskin_skin(state, &acc.id).await,
+        AccountKind::Littleskin => littleskin_skin(state, acc.game_uuid()).await,
         // Пиратка: ник ищем в Mojang; нет такого ника — нет скина (Стив).
         AccountKind::Offline => {
             if nick.is_empty() {
@@ -101,19 +103,18 @@ async fn skin_url(state: &AppState, acc: &Account) -> Option<String> {
             mojang_texture(state, &uuid).await
         }
         AccountKind::Plugin => {
-            let results = crate::plugins::call_hook(
-                "auth.skin",
-                &serde_json::json!({ "accountId": acc.id, "name": acc.name }),
-            );
-            results.into_iter().rev().find_map(|r| {
-                r.result
-                    .get("url")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| s.starts_with("https://"))
-                    .map(|s| s.to_string())
-            })
+            let (owner, provider) = crate::accounts::plugin_binding(&acc.id).ok()?;
+            plugin_skin_url(&owner, &provider, &acc.id, &acc.name)
         }
     }
+}
+
+/// Keep the documented auth.skin payload bound to the account's original owner.
+pub(crate) fn plugin_skin_url(owner: &str, provider: &str, id: &str, name: &str) -> Option<String> {
+    crate::plugins::manager::call_owner(
+        owner, "auth.skin", &serde_json::json!({ "provider": provider, "accountId": id, "name": name }),
+    ).into_iter().rev().find_map(|r| r.result.get("url")?.as_str()
+        .filter(|s| s.starts_with("https://")).map(str::to_string))
 }
 
 /// Скин LittleSkin: профиль Yggdrasil содержит base64-свойство textures.
@@ -344,6 +345,8 @@ mod tests {
             name: name.to_string(),
             note: String::new(),
             plugin_provider: None,
+            game_uuid: None,
+            plugin_owner: None,
         }
     }
 

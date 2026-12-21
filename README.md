@@ -40,17 +40,25 @@ No telemetry, no account required for offline play, and no forced mod updates.
 
 Releases: https://github.com/arbuzlauncher/arbuz-launcher/releases
 
-- **Windows** — `Arbuz-Launcher-<version>-windows-x64-setup-v2.exe` or
+- **Windows** — `Arbuz-Launcher-<version>-windows-x64-setup-v3.exe` or
   `...-windows-x64-portable.zip`. For portable use, extract the **whole** archive
   to a folder, then run `arbuz-launcher.exe` next to its DLLs and Python runtime.
   The per-user installer defaults to `%USERPROFILE%\arbuz-launcher`. An all-users
-  setup needs administrator approval; its updater links to the manual installer
-  rather than silently switching modes. Uninstall preserves launcher data.
+  setup needs administrator approval, keeps launcher data in each user's home
+  (even for custom writable install directories), and links to the manual
+  installer when updating. Setup requires the [Microsoft WebView2 Evergreen
+  Runtime](https://developer.microsoft.com/microsoft-edge/webview2/); in
+  all-users mode the runtime must be installed machine-wide. Uninstall
+  preserves launcher data.
 - **macOS** — `...-macos-universal.dmg`, works on Apple Silicon and Intel.
 - **Linux** — `...-linux-x86_64.AppImage`, `...-linux-amd64.deb`,
   `...-linux-x86_64.rpm` or `...-linux-x86_64.tar.xz` (extract the whole runtime).
   The binaries target Ubuntu 22.04-compatible systems. The release packages
   include the Python runtime; distribution WebKit/GTK requirements still apply.
+  Run the tarball's extracted binary directly. AppImage auto-update requires
+  a writable parent directory; otherwise replace the file manually. Native DEB
+  and RPM versions use an epoch and a prerelease ordering that promotes an RC
+  to the corresponding stable package, including from old epoch-0 packages.
 
 Launcher data (profiles, plugins, themes, configs) is stored in the platform data
 directory by default. The portable build keeps everything next to the executable.
@@ -125,8 +133,25 @@ set a version (for example `1.0.11-dev.rc1`). The output ZIPs are in **Actions �
 Artifacts**, not GitHub Releases. CI uses the same version for filenames and
 binaries, runs an import smoke test from the packaged binaries, and does not
 write tags in this mode. PRs also build without publishing. For publishing
-manually, select **publish** from main/master only; prereleases are marked as
-such and tags are written after packaging succeeds.
+manually, select **publish** from main/master or dev (prereleases only on dev).
+Tags are written only after the required tests and packaging succeed.
+
+#### Publish verified dev packages without rebuilding
+
+Use a separate numeric identifier for new candidates, e.g. `1.0.11-dev.rc.3`. Published tags such as `v1.0.11-dev.rc2` keep their spelling. Users of older clients may need to download the first dotted RC manually; stable releases are still offered normally.
+
+1. Set the intended prerelease version with `node scripts/set-version.mjs <version>`
+   and push that commit to `dev`.
+2. Wait for its **Build** push run to succeed. Take the run ID from the last
+   segment of the run's URL.
+3. Dispatch **Build** on `dev` with **publish** checked, bump **none**, and
+   **source_run_id** set to that ID. Leave the version blank or enter the
+   checked-in version exactly.
+
+This path verifies the current dev commit, successful platform and test jobs,
+and all seven packages before publishing. The original build artifacts must
+still be available. If dev has advanced, or the artifacts have expired, use a
+fresh successful push build or dispatch without **source_run_id** to rebuild. If a new release is interrupted after its tag is created, re-run the failed publication job in the **same** workflow run to reuse those immutable artifacts. It verifies the tag, source and checksums, and supplies only missing files. A Build triggered by pushing a tag likewise supplies only missing verified files and refuses to replace different bytes. Do not delete the tag or republish different binaries under it.
 
 ## Documentation
 

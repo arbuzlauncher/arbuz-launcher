@@ -50,7 +50,7 @@ pub async fn search(c: &reqwest::Client, a: &SearchArgs) -> Res<SearchResult> {
         );
     }
     if let Some(v) = &a.mc_version {
-        if !v.is_empty() && !super::any_version(&a.kind) {
+        if !v.is_empty() {
             facets.push(vec![format!("versions:{v}")]);
         }
     }
@@ -99,51 +99,39 @@ pub async fn search(c: &reqwest::Client, a: &SearchArgs) -> Res<SearchResult> {
     Ok(SearchResult { hits, total })
 }
 
-/// Версии проекта, отфильтрованные по загрузчику и версии игры профиля.
-async fn versions(c: &reqwest::Client, project_id: &str, kind: &str, inst: &Instance) -> Res<Vec<Value>> {
-    let mut q: Vec<String> = Vec::new();
-    // Для rp/dp/sh параметр `loaders` не передаём (ТЗ §10.1, п. 1).
-    if kind == "mod" || kind == "pk" {
-        if let Some(l) = loader_slug(inst.loader) {
-            q.push(format!(
-                "loaders={}",
-                urlencoding::encode(&serde_json::to_string(&[l])?)
-            ));
-        }
-    }
-    // Ресурс-паки и шейдеры от версии игры не зависят — фильтр не ставим.
-    if !super::any_version(kind) {
-        q.push(format!(
-            "game_versions={}",
-            urlencoding::encode(&serde_json::to_string(&[inst.mc_version.clone()])?)
-        ));
-    }
-    let url = format!("{API}/project/{project_id}/version?{}", q.join("&"));
+// A datapack is an artifact type, not the profile's mod loader. Hybrid projects
+// publish independent mod JARs and datapack ZIPs under the same project ID.
+fn required_loader<'a>(kind: &str, profile: Option<&'a str>) -> Option<&'a str> {
+    match kind { "dp" => Some("datapack"), "mod" | "pk" => profile, _ => None }
+}
 
-    let v: Value = c.get(&url).send().await?.error_for_status()?.json().await?;
+fn versions_url(project_id: &str, kind: &str, profile: Option<&str>, mc: &str) -> Res<String> {
+    let mut q = Vec::new();
+    if let Some(loader) = required_loader(kind, profile) {
+        q.push(format!("loaders={}", urlencoding::encode(&serde_json::to_string(&[loader])?)));
+    }
+    if !mc.is_empty() {
+        q.push(format!("game_versions={}", urlencoding::encode(&serde_json::to_string(&[mc])?)));
+    }
+    Ok(format!("{API}/project/{}/version?{}", urlencoding::encode(project_id), q.join("&")))
+}
+
+async fn versions(c: &reqwest::Client, project_id: &str, kind: &str, inst: &Instance) -> Res<Vec<Value>> {
+    let url = versions_url(project_id, kind, loader_slug(inst.loader), &inst.mc_version)?;
+    let v: Value = c.get(url).send().await?.error_for_status()?.json().await?;
     Ok(v.as_array().cloned().unwrap_or_default())
 }
 
-/// Совместима ли версия с профилем: та же версия игры и тот же загрузчик.
+fn matches_filters(v: &Value, kind: &str, profile: Option<&str>, mc: &str) -> bool {
+    (mc.is_empty() || str_arr(v, "game_versions").iter().any(|g| g == mc))
+        && required_loader(kind, profile).is_none_or(|l| str_arr(v, "loaders").iter().any(|g| g == l))
+        && (kind != "dp" || primary_file(v, kind).is_some())
+}
+
 fn compatible(v: &Value, kind: &str, inst: &Instance) -> bool {
-    // Текстуры и шейдеры подходят к любой версии игры.
-    if super::any_version(kind) {
-        return true;
-    }
-    let games = str_arr(v, "game_versions");
-    if !games.iter().any(|g| g == &inst.mc_version) {
-        return false;
-    }
-    if kind == "mod" || kind == "pk" {
-        let Some(l) = loader_slug(inst.loader) else {
-            return false;
-        };
-        let loaders = str_arr(v, "loaders");
-        if !loaders.iter().any(|x| x == l) {
-            return false;
-        }
-    }
-    true
+    let loader = loader_slug(inst.loader);
+    (!matches!(kind, "mod" | "pk") || loader.is_some())
+        && matches_filters(v, kind, loader, &inst.mc_version)
 }
 
 /// Первая release-версия, иначе первая доступная — среди совместимых.
@@ -163,41 +151,29 @@ pub async fn has_file(
     loader: &str,
     mc: &str,
 ) -> Res<bool> {
-    let mut q: Vec<String> = Vec::new();
-    if (kind == "mod" || kind == "pk") && !loader.is_empty() {
-        q.push(format!(
-            "loaders={}",
-            urlencoding::encode(&serde_json::to_string(&[loader])?)
-        ));
-    }
-    if !super::any_version(kind) && !mc.is_empty() {
-        q.push(format!(
-            "game_versions={}",
-            urlencoding::encode(&serde_json::to_string(&[mc])?)
-        ));
-    }
-    let url = format!("{API}/project/{project_id}/version?{}", q.join("&"));
-    let v: Value = c.get(&url).send().await?.error_for_status()?.json().await?;
-    let list = v.as_array().cloned().unwrap_or_default();
-    Ok(list.iter().any(|v| {
-        v.get("files")
-            .and_then(|f| f.as_array())
-            .map(|a| !a.is_empty())
-            .unwrap_or(false)
-    }))
+    let loader = (!loader.is_empty()).then_some(loader);
+    let url = versions_url(project_id, kind, loader, mc)?;
+    let v: Value = c.get(url).send().await?.error_for_status()?.json().await?;
+    Ok(v.as_array().is_some_and(|versions| versions.iter().any(|v|
+        matches_filters(v, kind, loader, mc) && primary_file(v, kind).is_some())))
 }
 
-/// Основной файл версии: с `primary == true`, иначе первый.
-fn primary_file(v: &Value) -> Option<&Value> {
+/// Select an installable file of the requested kind; do not rename a mod JAR
+/// to make it look like a world datapack.
+fn primary_file<'a>(v: &'a Value, kind: &str) -> Option<&'a Value> {
     let files = v.get("files")?.as_array()?;
-    files
-        .iter()
-        .find(|f| f.get("primary").and_then(|x| x.as_bool()).unwrap_or(false))
-        .or_else(|| files.first())
+    let hybrid = kind == "mod" && str_arr(v, "loaders").iter().any(|l| l == "datapack");
+    let eligible = |f: &&Value| match (kind,hybrid) {
+        ("dp",_) => f["filename"].as_str().is_some_and(|n| n.to_ascii_lowercase().ends_with(".zip")),
+        ("mod",true) => f["filename"].as_str().is_some_and(|n| n.to_ascii_lowercase().ends_with(".jar")),
+        _ => true,
+    };
+    files.iter().filter(eligible).find(|f| f["primary"].as_bool() == Some(true))
+        .or_else(|| files.iter().find(eligible))
 }
 
-fn new_file(v: &Value) -> Option<NewFile> {
-    let f = primary_file(v)?;
+fn new_file(v: &Value, kind: &str) -> Option<NewFile> {
+    let f = primary_file(v, kind)?;
     let url = str_of(f, "url");
     let filename = str_of(f, "filename");
     if url.is_empty() || filename.is_empty() {
@@ -217,6 +193,42 @@ fn new_file(v: &Value) -> Option<NewFile> {
     })
 }
 
+/// Resolve the dependency's own type; it need not be the parent's type.
+pub(super) async fn dependency_identity(c: &reqwest::Client, dep: &Dependency, parent_kind: &str) -> Res<(String,String)> {
+    let release = if let Some(id) = &dep.version {
+        let v: Value = c.get(format!("{API}/version/{}",urlencoding::encode(id))).send().await?.error_for_status()?.json().await?;
+        if v["id"].as_str() != Some(id.as_str()) || (!dep.project.is_empty() && v["project_id"].as_str() != Some(dep.project.as_str())) {
+            return err("Ответ Modrinth указывает другую версию или проект зависимости");
+        }
+        Some(v)
+    } else { None };
+    let pid = release.as_ref().and_then(|v| v["project_id"].as_str()).unwrap_or(&dep.project);
+    if pid.is_empty() { return err("Неизвестный проект зависимости"); }
+    let project:Value = c.get(format!("{API}/project/{}",urlencoding::encode(pid))).send().await?.error_for_status()?.json().await?;
+    dependency_project(pid, &project, release.as_ref(), parent_kind)
+}
+
+pub(super) fn dependency_project(pid: &str, project: &Value, pinned: Option<&Value>, parent_kind: &str) -> Res<(String, String)> {
+    if project["id"].as_str() != Some(pid) {
+        return err("Modrinth вернул другой проект зависимости");
+    }
+    let loaders = str_arr(pinned.unwrap_or(project), "loaders");
+    let dp = loaders.iter().any(|l| l == "datapack");
+    // On v2 datapacks are commonly projects of type "mod". Use the loaders
+    // of the exact release, not the union of every release of the project.
+    let world_format = dp && (loaders.len() == 1 || parent_kind == "dp")
+        && pinned.is_none_or(|v| primary_file(v, "dp").is_some());
+    let kind = match project["project_type"].as_str() {
+        Some("mod") if world_format => "dp",
+        Some("mod") => "mod",
+        Some("datapack") => "dp",
+        Some("resourcepack") => "rp",
+        Some("shader") => "sh",
+        _ => return err(format!("Неподдерживаемый тип зависимости Modrinth: {pid}")),
+    };
+    Ok((pid.to_owned(), kind.to_owned()))
+}
+
 /// Разрешаем конкретный релиз и его зависимости до скачивания файлов.
 pub(super) async fn resolve_install(
     c: &reqwest::Client,
@@ -224,12 +236,14 @@ pub(super) async fn resolve_install(
     project: &str,
     kind: &str,
     version: Option<&str>,
+    existing: bool, // metadata only for an exact release that is already on disk
 ) -> Res<ProviderFile> {
     let candidate = match version {
         Some(id) => {
             let url = format!("{API}/version/{}", urlencoding::encode(id));
             let v: Value = c.get(url).send().await?.error_for_status()?.json().await?;
-            if !compatible(&v, kind, inst) {
+            if (!existing && !compatible(&v, kind, inst))
+                || (kind == "dp" && !matches_filters(&v, kind, None, "")) {
                 return err(format!("Версия Modrinth {id} несовместима с этим профилем"));
             }
             if v.get("id").and_then(Value::as_str) != Some(id)
@@ -249,7 +263,7 @@ pub(super) async fn resolve_install(
         }
     };
     let pid = str_of(&candidate, "project_id");
-    let Some(file) = new_file(&candidate).filter(|f| !f.version_id.is_empty() && !pid.is_empty()) else {
+    let Some(file) = new_file(&candidate, kind).filter(|f| !f.version_id.is_empty() && !pid.is_empty()) else {
         return err("У версии Modrinth нет файла для скачивания");
     };
     Ok(ProviderFile { project: pid, file, deps: read_dependencies(&candidate)? })
@@ -273,7 +287,7 @@ fn read_dependencies(version: &Value) -> Res<Vec<Dependency>> {
                 }
                 continue;
             }
-            out.push(Dependency { project, version, required });
+            out.push(Dependency { project, version, required, kind: String::new() });
         }
     }
     Ok(out)
@@ -311,53 +325,42 @@ pub async fn project_icons(c: &reqwest::Client, ids: &[String]) -> HashMap<Strin
     out
 }
 
+fn update_loaders(kind:&str, loader:crate::models::Loader)->Vec<&'static str>{
+    match kind {"mod"=>loader_slug(loader).into_iter().collect(),"rp"=>vec!["minecraft"],"dp"=>vec!["datapack"],_=>vec![]}
+}
+
 /// Файлы, для которых вышла новая версия (только записи Modrinth).
 pub async fn resolve_updates(
     state: &AppState,
     inst: &Instance,
     meta: &ContentMeta,
+    errors: &mut Vec<String>,
 ) -> Res<Vec<(String, NewFile)>> {
-    let hashes: Vec<String> = meta
-        .files
-        .values()
-        .filter(|e| e.source == "modrinth" && !e.sha1.is_empty())
-        .map(|e| e.sha1.clone())
-        .collect();
-    if hashes.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut body = json!({ "hashes": hashes, "algorithm": "sha1" });
-    if let Some(l) = loader_slug(inst.loader) {
-        body["loaders"] = json!([l]);
-    }
-    body["game_versions"] = json!([inst.mc_version]);
-
-    let v: Value = state
-        .http
-        .post(format!("{API}/version_files/update"))
-        .json(&body)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-
-    let mut out = Vec::new();
-    for (file, entry) in &meta.files {
-        if entry.source != "modrinth" || entry.sha1.is_empty() {
-            continue;
+    let mut groups:std::collections::BTreeMap<String,Vec<(&String,&crate::content::Entry)>>=std::collections::BTreeMap::new();
+    for (rel,e) in &meta.files {
+        if e.source=="modrinth" && !e.sha1.is_empty() {
+            let (kind,_) = super::install::update_target(rel)?;
+            groups.entry(kind).or_default().push((rel,e));
         }
-        let Some(ver) = v.get(&entry.sha1) else {
-            continue;
-        };
-        let Some(new) = new_file(ver) else {
-            continue;
-        };
-        if new.sha1.is_empty() || new.sha1.eq_ignore_ascii_case(&entry.sha1) {
-            continue;
+    }
+    let mut out=Vec::new();
+    for (kind,entries) in groups {
+        for batch in entries.chunks(100) {
+            let hashes:Vec<_>=batch.iter().map(|(_,e)|&e.sha1).collect();
+            let mut body=json!({"hashes":hashes,"algorithm":"sha1","game_versions":[inst.mc_version]});
+            // Distinguish the content format (datapack or resourcepack) from the profile mod loader.
+            body["loaders"]=json!(update_loaders(&kind,inst.loader));
+            let response: Res<Value> = async { Ok(state.http.post(format!("{API}/version_files/update")).json(&body)
+                .send().await?.error_for_status()?.json().await?) }.await;
+            let response = match response { Ok(v) => v, Err(e) => { errors.push(format!("Modrinth ({kind}): {e}")); continue; } };
+            let Some(result) = response.as_object() else { errors.push(format!("Modrinth ({kind}): неполный ответ")); continue; };
+            for &(file,e) in batch {
+                let Some(v)=result.get(&e.sha1) else {continue;};
+                if v["project_id"].as_str()!=Some(e.project_id.as_str()) || !compatible(v,&kind,inst) {continue;}
+                let Some(new)=new_file(v, &kind) else {continue;};
+                if !new.sha1.is_empty() && !new.sha1.eq_ignore_ascii_case(&e.sha1) {out.push((file.to_owned(),new));}
+            }
         }
-        out.push((file.clone(), new));
     }
     Ok(out)
 }
@@ -398,6 +401,37 @@ mod dependency_tests {
     use super::*;
 
     #[test]
+    fn resourcepacks_choose_the_authors_compatible_file() {
+        let inst: Instance = serde_json::from_value(json!({"id":"fixture","name":"Fixture","mcVersion":"1.20.1","loader":"vanilla","biome":"plains","ramMinMb":128,"ramMaxMb":512,"javaMajor":17,"jvmArgs":"","width":640,"height":480,"fullscreen":false,"playtimeSec":0,"playtimeDays":{},"created":0})).unwrap();
+        let versions = vec![
+            json!({"id":"26-1","version_type":"release","game_versions":["26.1"]}),
+            json!({"id":"1-20","version_type":"release","game_versions":["1.20.1","1.20.2"]})
+        ];
+        assert_eq!(pick_version(&versions,"rp",&inst).unwrap()["id"], "1-20");
+        assert!(pick_version(&versions[..1],"rp",&inst).is_none());
+    }
+
+    #[test]
+    fn hybrid_datapack_uses_the_world_zip_not_the_loader_mod() {
+        let inst: Instance = serde_json::from_value(json!({"id":"fixture","name":"Fixture","mcVersion":"1.21.1","loader":"neoforge","biome":"plains","ramMinMb":128,"ramMaxMb":512,"javaMajor":21,"jvmArgs":"","width":640,"height":480,"fullscreen":false,"playtimeSec":0,"playtimeDays":{},"created":0})).unwrap();
+        let release = |id: &str, loader: &str, filename: &str| json!({"id":id,"version_type":"release","game_versions":["1.21.1"],"loaders":[loader],"files":[{"filename":filename,"url":"https://example.invalid/file","primary":true}]});
+        let candidates = [release("n","neoforge","worldgen.jar"),release("d","datapack","worldgen.zip")];
+        assert!(!compatible(&candidates[0], "dp", &inst));
+        assert_eq!(pick_version(&candidates, "dp", &inst).unwrap()["id"], "d");
+        assert!(compatible(&candidates[0], "mod", &inst));
+        assert!(!matches_filters(&release("x","datapack","wrong.jar"), "dp", None, "1.21.1"));
+        assert!(!matches_filters(&release("x","neoforge","misleading.zip"), "dp", None, ""));
+        assert!(versions_url("hybrid", "dp", Some("neoforge"), "1.21.1").unwrap().contains("loaders=%5B%22datapack%22%5D"));
+    }
+
+    #[test]
+    fn resolves_each_dependency_using_its_own_project_type() {
+        let project=json!({"id":"MdwFAVRL","project_type":"mod","loaders":["fabric","neoforge"]});
+        assert_eq!(dependency_project("MdwFAVRL",&project,None,"mod").unwrap().1,"mod");
+        assert!(dependency_project("unrelated",&project,None,"mod").is_err());
+    }
+
+    #[test]
     fn read_dependencies_retains_version_only_pins() {
         let version = serde_json::json!({"dependencies":[
             {"project_id":null,"version_id":"pinned","dependency_type":"required"},
@@ -412,4 +446,16 @@ mod dependency_tests {
         assert!(!links[2].required);
     }
 
+}
+
+
+#[cfg(test)]
+mod update_filter_tests {
+  use super::*;
+  use crate::models::Loader;
+  #[test]
+  fn fabric_profile_does_not_apply_fabric_to_all_content(){
+    assert_eq!(update_loaders("rp",Loader::Fabric),["minecraft"]);assert_eq!(update_loaders("mod",Loader::Fabric),["fabric"]);
+    assert_eq!(update_loaders("dp",Loader::Fabric),["datapack"]);assert!(update_loaders("sh",Loader::Fabric).is_empty());
+  }
 }

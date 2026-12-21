@@ -36,6 +36,7 @@ export function ScannerTab({ inst }: { inst: Instance }) {
   const [scanError, setScanError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [quarantine, setQuarantine] = useState<string[]>([]);
+  const [quarantineError, setQuarantineError] = useState<string | null>(null);
   const [openFile, setOpenFile] = useState<string | null>(null);
   const [aiNotes, setAiNotes] = useState<Record<string, AiNote | null>>({});
 
@@ -47,13 +48,26 @@ export function ScannerTab({ inst }: { inst: Instance }) {
     const request = ++scanSeq.current;
     setBusy(true);
     setScanError(null);
+    setQuarantineError(null);
+    setReports(null);
+    setQuarantine([]);
+    setOpenFile(null);
+    setAiNotes({});
     try {
       await Promise.all([flushConfig(), flushInstance(inst.id)]);
       if (request !== scanSeq.current) return;
-      const [list, q] = await Promise.all([api.scanMods(inst.id), api.scannerQuarantine(inst.id)]);
-      if (request !== scanSeq.current) return;
-      setReports(list);
-      setQuarantine(q);
+      // These are independent operations. A broken quarantine directory
+      // must not suppress a valid scan result, nor vice versa.
+      await Promise.all([
+        api.scanMods(inst.id).then(
+          (list) => { if (request === scanSeq.current) setReports(list); },
+          (error: unknown) => { if (request === scanSeq.current) setScanError(String(error)); },
+        ),
+        api.scannerQuarantine(inst.id).then(
+          (list) => { if (request === scanSeq.current) setQuarantine(list); },
+          (error: unknown) => { if (request === scanSeq.current) setQuarantineError(String(error)); },
+        ),
+      ]);
     } catch (e) {
       if (request === scanSeq.current) {
         setReports(null);
@@ -65,17 +79,14 @@ export function ScannerTab({ inst }: { inst: Instance }) {
   }, [inst.id]);
 
   useEffect(() => {
-    setReports(null);
-    setQuarantine([]);
-    setOpenFile(null);
-    setAiNotes({});
     void rescan();
     return () => { ++scanSeq.current; };
-  }, [rescan, mode]);
+  }, [rescan, mode, inst.gameDir]);
 
   const danger = reports?.filter((r) => r.level === 'danger' && !r.unverified) ?? [];
   const unverified = reports?.filter((r) => r.unverified) ?? [];
-  const suspicious = reports?.filter((r) => r.level === 'suspicious') ?? [];
+  const originReview = reports?.filter((r) => r.originReviewOnly) ?? [];
+  const suspicious = reports?.filter((r) => r.level === 'suspicious' && !r.originReviewOnly) ?? [];
   const clean = reports?.filter((r) => r.level === 'ok') ?? [];
 
   const allow = async (r: ModReport, value: boolean) => {
@@ -122,12 +133,15 @@ export function ScannerTab({ inst }: { inst: Instance }) {
   };
 
   const askAi = async (r: ModReport) => {
+    const request = scanSeq.current;
     setAiNotes((n) => ({ ...n, [r.sha256]: null }));
     try {
       const lang = useStore.getState().config.lang;
       const note = await api.aiScanNote(inst.id, r.file, lang);
+      if (request !== scanSeq.current) return;
       setAiNotes((n) => ({ ...n, [r.sha256]: note }));
     } catch (e) {
+      if (request !== scanSeq.current) return;
       setAiNotes((n) => {
         const copy = { ...n };
         delete copy[r.sha256];
@@ -189,7 +203,7 @@ export function ScannerTab({ inst }: { inst: Instance }) {
       </div>
 
       {scanError && <p role="alert">{t('Проверку не удалось завершить.')} {scanError}</p>}
-      {reports === null && busy && <div className="hint">{t('Сканирование…')}</div>}
+      {reports === null && !scanError && busy && <div className="hint">{t('Сканирование…')}</div>}
 
       {reports !== null && (
         <div className="panel" style={{ padding: '6px 18px' }}>
@@ -201,6 +215,11 @@ export function ScannerTab({ inst }: { inst: Instance }) {
             <span className="lab" style={{ color: 'var(--warn, #d9a63a)' }}>
               {t('подозрительных: {n}', { n: suspicious.length })}
             </span>
+            {originReview.length > 0 && (
+              <span className="lab" style={{ color: 'var(--warn)' }}>
+                {t('проверить происхождение: {n}', { n: originReview.length })}
+              </span>
+            )}
             {unverified.length > 0 && (
               <span className="lab" style={{ color: 'var(--warn)' }}>
                 {t('не проверено: {n}', { n: unverified.length })}
@@ -219,28 +238,30 @@ export function ScannerTab({ inst }: { inst: Instance }) {
 
           {reports.map((r) => (
             <div key={r.file} className="scan-item" style={{ borderTop: '1px solid var(--ln)' }}>
-              <div
+              <button
+                type="button"
                 className="row"
-                style={{ justifyContent: 'space-between', alignItems: 'center', padding: '10px 0', cursor: 'pointer' }}
+                aria-expanded={openFile === r.file}
+                style={{ width: '100%', background: 'none', border: 0, color: 'inherit', font: 'inherit', textAlign: 'start', justifyContent: 'space-between', alignItems: 'center', padding: '10px 0', cursor: 'pointer' }}
                 onClick={() => setOpenFile(openFile === r.file ? null : r.file)}
               >
-                <div style={{ minWidth: 0 }}>
+                <span style={{ minWidth: 0 }}>
                   <b style={{ fontWeight: 500 }}>{r.name}</b>
                   <span className="hint" style={{ marginLeft: 8, fontFamily: 'ui-monospace,monospace' }}>
                     {r.file}
                   </span>
-                  <div className="hint">
-                    {r.unverified ? t('Архив не удалось полностью проверить') : t(LEVEL_LABEL[r.level] ?? r.level)}
+                  <span className="hint" style={{ display: 'block' }}>
+                    {r.unverified ? t('Архив не удалось полностью проверить') : r.originReviewOnly ? t('Происхождение файла требует подтверждения') : t(LEVEL_LABEL[r.level] ?? r.level)}
                     {r.incomplete && !r.unverified ? t(' · проверка неполная') : ''}
                     {r.knownHash
                       ? t(' · хеш найден в каталоге')
                       : r.offlineLookup
                         ? t(' · проверка хеша в каталогах недоступна')
                         : r.sha256 ? t(' · хеш не найден в каталогах') : ''}
-                    {r.allowed ? t(' · исключён из проверок') : ''}
-                  </div>
-                </div>
-                <div className="row g8" style={{ flex: 'none' }}>
+                    {r.allowed ? t(' · исключение для запуска') : ''}
+                  </span>
+                </span>
+                <span className="row g8" style={{ flex: 'none' }}>
                   <span
                     className="lab"
                     style={{
@@ -255,10 +276,10 @@ export function ScannerTab({ inst }: { inst: Instance }) {
                       fontWeight: 600,
                     }}
                   >
-                    {r.unverified ? '—' : r.score}
+                    {r.unverified || r.originReviewOnly ? '—' : r.score}
                   </span>
-                </div>
-              </div>
+                </span>
+              </button>
 
               {openFile === r.file && (
                 <div style={{ paddingBottom: 12 }}>
@@ -288,7 +309,7 @@ export function ScannerTab({ inst }: { inst: Instance }) {
                     </div>
                   ))}
                   <div className="row g8" style={{ marginTop: 10, flexWrap: 'wrap' }}>
-                    {r.level !== 'ok' && !r.unverified && s.config.aiScanner && (
+                    {r.level !== 'ok' && !r.unverified && !r.originReviewOnly && s.config.aiScanner && (
                       <button
                         className="btn sm"
                         disabled={aiNotes[r.sha256] === null}
@@ -301,7 +322,7 @@ export function ScannerTab({ inst }: { inst: Instance }) {
                             : t('ИИ-заметка')}
                       </button>
                     )}
-                    {r.level === 'danger' && !r.unverified && (
+                    {r.level === 'danger' && !r.unverified && r.modrinthProject && (
                       <button
                         className="btn sm"
                         onClick={() =>
@@ -351,6 +372,7 @@ export function ScannerTab({ inst }: { inst: Instance }) {
         </div>
       )}
 
+      {quarantineError && <p role="alert">{t('Не удалось прочитать карантин.')} {quarantineError}</p>}
       {quarantine.length > 0 && (
         <>
           <label className="l" style={{ marginTop: 18 }}>

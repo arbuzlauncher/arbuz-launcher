@@ -66,6 +66,7 @@ pub async fn apply_pack_update(
     state: State<'_, AppState>,
     id: String,
     version_id: String,
+    basis: Option<crate::packs::PackUpdateBase>,
 ) -> Res<Instance> {
     paths::validate_instance_id(&id)?;
     if version_id.trim().is_empty() {
@@ -77,7 +78,7 @@ pub async fn apply_pack_update(
     ) {
         return err(&msg);
     }
-    let inst = crate::packs::apply_update(&app, &state, &id, &version_id).await?;
+    let inst = crate::packs::apply_update(&app, &state, &id, &version_id, basis.as_ref()).await?;
     crate::plugins::hook(
         "pack.update.apply.after",
         serde_json::json!({ "id": id, "versionId": version_id, "instance": &inst }),
@@ -144,14 +145,14 @@ pub async fn list_modrinth_profiles() -> Res<Vec<crate::modrinth_app::MrProfile>
 
 /// Импорт профиля из Modrinth App.
 #[tauri::command]
-pub async fn import_modrinth_profile(path: String) -> Res<Instance> {
+pub async fn import_modrinth_profile(path: String, mc_version: Option<String>, loader: Option<Loader>, loader_version: Option<String>) -> Res<Instance> {
     if let Some(msg) = crate::plugins::hook_cancel(
         "instance.import.before",
         serde_json::json!({ "kind": "modrinth", "path": path }),
     ) {
         return err(&msg);
     }
-    let inst = crate::modrinth_app::import(&path).await?;
+    let inst = crate::modrinth_app::import(&path, mc_version, loader, loader_version).await?;
     crate::plugins::hook(
         "instance.import.after",
         serde_json::json!({ "kind": "modrinth", "path": path, "instance": &inst }),
@@ -171,7 +172,7 @@ pub async fn diagnose_crash(id: String) -> Res<crate::crash::Diagnosis> {
     Ok(diag)
 }
 
-/// ИИ-разбор падения через free-модели OpenCode Zen.
+/// Разбор падения только через провайдера, показанного пользователю.
 ///
 /// `lang` — язык интерфейса, на нём модель пишет ответ; `console` — хвост
 /// консоли лаунчера (stdout/stderr), который может отличаться от `latest.log`.
@@ -180,12 +181,14 @@ pub async fn ai_diagnose_crash(
     id: String,
     lang: String,
     console: String,
+    provider: String,
+    base_url: String,
 ) -> Res<crate::ai::AiDiagnosis> {
     crate::plugins::hook(
         "ai.diagnose.before",
         serde_json::json!({ "id": id, "lang": lang }),
     );
-    let diag = crate::ai::diagnose(&id, &lang, &console).await?;
+    let diag = crate::ai::diagnose(&id, &lang, &console, &provider, &base_url).await?;
     crate::plugins::hook(
         "ai.diagnose.after",
         serde_json::json!({ "id": id, "diagnosis": &diag }),

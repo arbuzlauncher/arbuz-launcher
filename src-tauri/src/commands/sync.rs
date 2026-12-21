@@ -7,17 +7,6 @@ use super::*;
 /// Ключи и значения options.txt главного профиля (для списка в UI).
 /// Настройки синхронизации кладутся в config.json через set_config.
 #[tauri::command]
-pub async fn sync_master_options(state: State<'_, AppState>) -> Res<std::collections::BTreeMap<String, String>> {
-    let master = state
-        .config
-        .lock()
-        .await
-        .sync
-        .clone()
-        .map(|s| s.master)
-        .unwrap_or_default();
-    if master.is_empty() {
-        return Ok(std::collections::BTreeMap::new());
-    }
+pub async fn sync_master_options(master: String) -> Res<std::collections::BTreeMap<String, String>> {
     crate::sync::master_keys(&master).await
 }

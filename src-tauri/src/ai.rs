@@ -19,6 +19,8 @@
 // не волнуйтесь, вашу драгоценную локацию не узнает Джон из амазона
 
 
+mod sse;
+
 use crate::crash::{self, Diagnosis};
 use crate::error::{err, AppError, Res};
 use crate::models::Instance;
@@ -47,8 +49,7 @@ const CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 /// Сколько моделей пробуем, прежде чем сдаться.
 const MAX_TRIES: usize = 5;
 
-/// Настройки ИИ-провайдера. Живут глобально, чтобы `chat()` мог их видеть без
-/// протаскивания `AppState` через все вызовы.
+/// Снимок настроек: все попытки одного запроса отправляются одному получателю.
 #[derive(Clone, Debug, Default)]
 pub struct AiSettings {
     pub provider: String,
@@ -155,7 +156,10 @@ fn provider_config(s: &AiSettings) -> (String, String, String) {
 /// Модели провайдера для выпадающего списка. Для OpenCode — free-каталог Zen,
 /// для остальных — `/models` (если доступен) или дефолт.
 pub async fn provider_models() -> Res<Vec<String>> {
-    let s = settings();
+    provider_models_for(&settings()).await
+}
+
+async fn provider_models_for(s: &AiSettings) -> Res<Vec<String>> {
     if s.provider == "opencode" || s.provider.is_empty() {
         // Каталог Zen собирается в catalog(); здесь не должно быть рекурсии.
         return Ok(Vec::new());
@@ -335,14 +339,13 @@ fn order(models: &[String], ru: bool) -> Vec<String> {
 
 /// Список бесплатных моделей в порядке предпочтения — для выбора в интерфейсе.
 pub(crate) async fn models() -> Res<Vec<String>> {
-    let (list, ru) = catalog().await?;
+    let (list, ru) = catalog(&settings()).await?;
     Ok(order(&list, ru))
 }
 
-async fn catalog() -> Res<(Vec<String>, bool)> {
-    let s = settings();
+async fn catalog(s: &AiSettings) -> Res<(Vec<String>, bool)> {
     if !s.provider.is_empty() && s.provider != "opencode" {
-        let models = provider_models().await?;
+        let models = provider_models_for(s).await?;
         return Ok((models, false));
     }
     if let Ok(g) = CATALOG.lock() {
@@ -617,13 +620,13 @@ fn finish(
 }
 
 async fn chat(
+    s: &AiSettings,
     model: &str,
     system: &str,
     user: &str,
     max_tokens: u32,
     temperature: f64,
 ) -> Result<(String, Option<u64>), (bool, String)> {
-    let s = settings();
     let is_zen = s.provider.is_empty() || s.provider == "opencode";
     let is_anthropic = s.provider == "anthropic";
     let (url, key, default_model) = provider_config(&s);
@@ -757,64 +760,18 @@ async fn chat(
     }
 
     let mut stream = res.bytes_stream();
-    let mut buf = String::new();
-    let mut out = String::new();
-    let mut tokens = None;
-
+    let mut decoder = sse::Decoder::default();
     while let Some(chunk) = stream.next().await {
-        let bytes = match chunk {
-            Ok(b) => b,
-            Err(e) => return Err((true, format!("поток: {e}"))),
-        };
-        buf.push_str(&String::from_utf8_lossy(&bytes));
-        loop {
-            let Some(pos) = buf.find('\n') else {
-                break;
-            };
-            let line: String = buf.drain(..=pos).collect();
-            let line = line.trim();
-            let Some(data) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let data = data.trim();
-            if data == "[DONE]" {
-                break;
-            }
-            if let Ok(v) = serde_json::from_str::<Value>(data) {
-                if let Some(c) = v["choices"][0]["delta"]["content"].as_str() {
-                    out.push_str(c);
-                }
-                if let Some(t) = v["usage"]["total_tokens"].as_u64() {
-                    tokens = Some(t);
-                }
-            }
-        }
-        if out.len() > 24_000 {
-            break;
-        }
+        let bytes = chunk.map_err(|e| (true, format!("поток: {e}")))?;
+        if decoder.feed(&bytes).map_err(|e| (true, e.to_string()))? { break; }
     }
-
-    if let Some(data) = buf.trim().strip_prefix("data:") {
-        let data = data.trim();
-        if data != "[DONE]" {
-            if let Ok(v) = serde_json::from_str::<Value>(data) {
-                if let Some(c) = v["choices"][0]["delta"]["content"].as_str() {
-                    out.push_str(c);
-                }
-                if let Some(t) = v["usage"]["total_tokens"].as_u64() {
-                    tokens = Some(t);
-                }
-            }
-        }
-    }
-
-    Ok((out, tokens))
+    decoder.finish().map_err(|e| (true, e.to_string()))
 }
 
 /// Разбор краша одной моделью: сырой ответ превращается в `AiDiagnosis`.
-async fn ask(model: &str, system: &str, user: &str) -> Result<AiDiagnosis, (bool, String)> {
+async fn ask(s: &AiSettings, model: &str, system: &str, user: &str) -> Result<AiDiagnosis, (bool, String)> {
     let started = Instant::now();
-    let (text, tokens) = chat(model, system, user, 1800, 0.1).await?;
+    let (text, tokens) = chat(s, model, system, user, 1800, 0.1).await?;
     finish(model, &text, tokens, started)
 }
 
@@ -848,7 +805,7 @@ pub(crate) async fn ask_text(
                 }
             })
             .unwrap_or(default_model);
-        let (text, _) = chat(&model, system, user, max_tokens, temperature)
+        let (text, _) = chat(&s, &model, system, user, max_tokens, temperature)
             .await
             .map_err(|(_, m)| AppError::Msg(format!("ИИ не ответил: {m}")))?;
         if text.trim().is_empty() {
@@ -857,7 +814,7 @@ pub(crate) async fn ask_text(
         return Ok((model, text));
     }
 
-    let (models, ru) = catalog().await?;
+    let (models, ru) = catalog(&s).await?;
     let mut ordered = order(&models, ru);
     // Выбранную в интерфейсе модель пробуем первой, если она ещё доступна.
     if let Some(pick) = prefer.map(str::trim).filter(|p| !p.is_empty()) {
@@ -873,7 +830,7 @@ pub(crate) async fn ask_text(
     let mut errors: Vec<String> = Vec::new();
 
     for model in ordered.iter().take(MAX_TRIES) {
-        match chat(model, system, user, max_tokens, temperature).await {
+        match chat(&s, model, system, user, max_tokens, temperature).await {
             Ok((text, _)) => {
                 if !text.trim().is_empty() {
                     return Ok((model.clone(), text));
@@ -1135,7 +1092,17 @@ fn build_user(
 // Точка входа
 // ---------------------------------------------------------------------------
 
-pub async fn diagnose(id: &str, lang: &str, console: &str) -> Res<AiDiagnosis> {
+fn recipient_matches(settings: &AiSettings, provider: &str, base_url: &str) -> bool {
+    let name = if settings.provider.is_empty() { "opencode" } else { &settings.provider };
+    name == provider && matches!(name, "opencode" | "openai" | "openrouter" | "groq" | "deepseek" | "gemini" | "anthropic" | "custom")
+        && (name != "custom" || (!settings.base_url.trim().is_empty() && settings.base_url.trim().trim_end_matches('/') == base_url.trim().trim_end_matches('/')))
+}
+
+pub async fn diagnose(id: &str, lang: &str, console: &str, provider: &str, base_url: &str) -> Res<AiDiagnosis> {
+    let s = settings();
+    if !recipient_matches(&s, provider, base_url) {
+        return err("Получатель ИИ изменился. Проверьте настройки перед отправкой.");
+    }
     paths::validate_instance_id(id)?;
     let diag = crash::diagnose(id).await?;
     let inst = store::read_instance(id).await?;
@@ -1144,10 +1111,8 @@ pub async fn diagnose(id: &str, lang: &str, console: &str) -> Res<AiDiagnosis> {
     let console = console_tail(console);
     let user = build_user(&inst, &diag, &mods, &log, &console);
     let system = system_prompt(lang);
-
-    let s = settings();
     let ordered = if s.provider.is_empty() || s.provider == "opencode" {
-        let (models, ru) = catalog().await?;
+        let (models, ru) = catalog(&s).await?;
         order(&models, ru)
     } else {
         // Внешний провайдер: один запрос выбранной/дефолтной моделью.
@@ -1162,7 +1127,7 @@ pub async fn diagnose(id: &str, lang: &str, console: &str) -> Res<AiDiagnosis> {
     let mut errors: Vec<String> = Vec::new();
 
     for model in ordered.iter().take(MAX_TRIES) {
-        match ask(model, &system, &user).await {
+        match ask(&s, model, &system, &user).await {
             Ok(d) => return Ok(d),
             Err((_retryable, msg)) => {
                 errors.push(format!("{model}: {msg}"));
@@ -1189,6 +1154,15 @@ pub async fn diagnose(id: &str, lang: &str, console: &str) -> Res<AiDiagnosis> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disclosure_matches_actual_provider_and_custom_endpoint() {
+        let s = AiSettings { provider: "custom".into(), base_url: "http://localhost:4321/v1/".into(), ..Default::default() };
+        assert!(recipient_matches(&s, "custom", "http://localhost:4321/v1"));
+        assert!(!recipient_matches(&s, "custom", "http://localhost:4322/v1"));
+        assert!(!recipient_matches(&s, "opencode", ""));
+        assert!(recipient_matches(&AiSettings::default(), "opencode", ""));
+    }
 
     #[test]
     fn session_id_has_opencode_shape() {
@@ -1267,7 +1241,7 @@ mod tests {
     #[ignore = "ходит в сеть"]
     async fn live_zen_answers() {
         let user = "Краш: java.lang.NoSuchMethodError в com.example.mymod.MixinFoo, Caused by ClassNotFoundException: com.example.lib.Bar. Моды: sodium, create, fabric-api. Верни JSON.";
-        let d = ask("deepseek-v4.1-flash-free", SYSTEM, user)
+        let d = ask(&settings(), "deepseek-v4.1-flash-free", SYSTEM, user)
             .await
             .expect("zen answer");
         assert_eq!(d.model, "deepseek-v4.1-flash-free");
@@ -1282,7 +1256,7 @@ mod tests {
         let id = std::env::var("ARBUZ_TEST_INSTANCE").expect("ARBUZ_TEST_INSTANCE");
         let console = "[12:00:00] [main/ERROR]: GLFW error 65542: WGL: The driver does not appear to support OpenGL\n\
                        [12:00:01] [main/ERROR]: Failed to create window\n";
-        let d = diagnose(&id, "de", console).await.expect("diagnosis");
+        let d = diagnose(&id, "de", console, "opencode", "").await.expect("diagnosis");
         println!("model={} cause={} reason={}", d.model, d.cause, d.reason);
         assert_eq!(d.cause, "gpu", "должен разобрать ошибку из консоли");
         assert!(!d.reason.is_empty());
@@ -1293,7 +1267,7 @@ mod tests {
     #[ignore = "ходит в сеть; нужен ARBUZ_TEST_INSTANCE"]
     async fn live_full_diagnosis() {
         let id = std::env::var("ARBUZ_TEST_INSTANCE").expect("ARBUZ_TEST_INSTANCE");
-        let d = diagnose(&id, "ru", "").await.expect("diagnosis");
+        let d = diagnose(&id, "ru", "", "opencode", "").await.expect("diagnosis");
         println!(
             "model={} cause={} mod={:?} conf={} ms={} tokens={:?}",
             d.model, d.cause, d.mod_name, d.confidence, d.elapsed_ms, d.tokens

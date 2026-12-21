@@ -31,3 +31,13 @@ export function readReleaseFiles() {
   }
   return releaseVersion(versions[0]);
 }
+
+// Used by release planning and native Debian metadata, never to rewrite tag URLs.
+export function rcIdentity(version) {
+  const match = /^(\d+\.\d+\.\d+-)([0-9A-Za-z.-]+)$/.exec(version);
+  if (!match) return version;
+  const base = match[1], labels = match[2].split('.');
+  const legacy = /^rc(\d+)$/.exec(labels.at(-1));
+  if (!legacy) return version;
+  return base + [...labels.slice(0, -1), 'rc', String(BigInt(legacy[1]))].join('.');
+}
