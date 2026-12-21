@@ -1,7 +1,7 @@
 {
   "name": "arbuz-launcher",
   "private": true,
-  "version": "1.0.11-dev.rc.3",
+  "version": "1.0.11",
   "type": "module",
   "scripts": {
     "dev": "vite",
