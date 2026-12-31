@@ -71,6 +71,7 @@ function applyPatch(el: HTMLElement, patch: PluginElementPatch): () => void {
  * которому разработчик дал стабильный id.
  */
 export function PluginUiLayer() {
+  const enabled = useStore(s => s.config.pluginsEnabled);
   const view = useStore((s) => s.view);
   const pluginView = useStore((s) => s.pluginView);
   const sidebar = useStore((s) => s.pluginSidebar);
@@ -78,11 +79,13 @@ export function PluginUiLayer() {
   const tick = useStore((s) => s.pluginUiTick);
 
   useEffect(() => {
+    if (!enabled) return;
     let alive = true;
     const cleanups: Array<() => void> = [];
     const run = async () => {
       const nodes = Array.from(document.querySelectorAll<HTMLElement>('[data-plugin-el]'));
       for (const el of nodes) {
+        if (!alive) return;
         const id = el.dataset.pluginEl;
         if (!id) continue;
         try {
@@ -105,21 +108,24 @@ export function PluginUiLayer() {
       alive = false;
       for (const fn of cleanups.reverse()) fn();
     };
-  }, [view, pluginView, sidebar, panels, tick]);
+  }, [enabled, view, pluginView, sidebar, panels, tick]);
 
   return null;
 }
 
 /** Дополнительные пункты/HTML, которые плагины добавляют в конкретный слот. */
-export function PluginSlot({
-  slot,
-  props,
-  className,
-}: {
+type SlotProps = {
   slot: string;
   props?: unknown;
   className?: string;
-}) {
+};
+
+export function PluginSlot(props: SlotProps) {
+  const enabled = useStore(s => s.config.pluginsEnabled);
+  return enabled ? <EnabledPluginSlot {...props} /> : null;
+}
+
+function EnabledPluginSlot({ slot, props, className }: SlotProps) {
   const [result, setResult] = useState<PluginSlotResult | null>(null);
   const ref = useRef<HTMLDivElement | null>(null);
   const tick = useStore((s) => s.pluginUiTick);

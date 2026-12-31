@@ -186,7 +186,7 @@ def verify_production(browser, url, defaults):
         if not bundled:
             assert any(asset.startswith(language + '-') for asset in initial), initial
         assert page.evaluate("""() => auditCalls.every(([cmd]) =>
-            !['get_news', 'list_mc_versions', 'detect_javas'].includes(cmd))""")
+            !['get_news', 'list_mc_versions', 'detect_javas', 'plugin_ui_slot', 'plugin_ui_element'].includes(cmd))""")
         page.locator('#sb').get_by_role('button', name=settings, exact=True).click()
         expect(page.get_by_role('switch', name=animations, exact=True)).to_be_visible()
         page.wait_for_function("auditCalls.some(([cmd]) => cmd === 'detect_javas')")

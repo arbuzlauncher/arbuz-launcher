@@ -40,9 +40,14 @@ with sync_playwright() as pw:
     assert not page.evaluate("""window.auditCalls.some(([cmd,a])=>cmd==='update_instance'&&
       a.patch.loader==='forge'&&a.patch.loaderVersion==='0.16.14')""")
     print('PASS: stale Fabric entries are not selectable/saved while Forge data is pending; supported pin saves.')
-    page.evaluate("""async () => {
-      const {useStore}=await import('/src/store.ts');
-      useStore.getState().set({javas:['/fixture/a/bin/java','/fixture/b/bin/java'].map(path=>({path,major:21,version:'21.0.1'}))});
+    page.evaluate("""() => {
+      const t=window.__TAURI_INTERNALS__, prior=t.invoke;
+      t.invoke=async (cmd,args) => {
+        const reply=await prior(cmd,args);
+        return cmd==='detect_javas'
+          ? ['/fixture/a/bin/java','/fixture/b/bin/java'].map(path=>({path,major:21,version:'21.0.1'}))
+          : reply;
+      };
     }""")
     page.locator('#sb').get_by_role('button',name='Settings',exact=True).click()
     choices=page.get_by_role('radio').filter(has_text='Java 21')

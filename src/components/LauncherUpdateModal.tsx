@@ -20,7 +20,8 @@ export function LauncherUpdateModal() {
 
   const [previousError, setPreviousError] = useState<string | null>(null);
   const [dismissError, setDismissError] = useState<string | null>(null);
-  const gameActive = useStore(s => s.instances.some(i => s.running[i.id] !== undefined || s.live[i.id]));
+  const gameActive = useStore(s => !!s.appUpdate?.autoInstall &&
+    s.instances.some(i => s.running[i.id] !== undefined || s.live[i.id]));
   useEffect(() => {
     let alive = true;
     void api.launcherUpdateError().then(reason => {
