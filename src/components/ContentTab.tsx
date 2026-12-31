@@ -60,6 +60,7 @@ export function ContentTab({
   const cq = useStore((s) => s.cq);
   const flt = useStore((s) => s.flt);
   const items = useStore((s) => s.content);
+  const loading = useStore(s => s.contentLoading);
   const contentError = useStore((s) => s.contentError);
   const instances = useStore((s) => s.instances);
   const dataRoot = useStore((s) => s.dataRoot);
@@ -248,7 +249,7 @@ export function ContentTab({
       {showConflicts && <ConflictsPanel inst={inst} onApplied={reload} revision={items} />}
       {showLists && <ModListsPanel inst={inst} onInstalled={reload} />}
       <div className="panel">
-        {contentError ? <div role="alert">{t('Не удалось загрузить контент')}: {contentError} <button type="button" className="btn sm" onClick={() => void reload()}>{t('Повторить')}</button></div> : shown.length > 0 ? (
+        {loading && !items.length ? <p className="hint" role="status">{t('Загрузка…')}</p> : contentError ? <div role="alert">{t('Не удалось загрузить контент')}: {contentError} <button type="button" className="btn sm" onClick={() => void reload()}>{t('Повторить')}</button></div> : shown.length > 0 ? (
           <table>
             <thead>
               <tr>

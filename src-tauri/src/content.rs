@@ -356,13 +356,73 @@ fn is_disabled(name: &str) -> bool {
 
 /// Расширения, которые считаются контентом указанного вида.
 fn is_content(kind: &str, name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
+    let Some((_, ext)) = name.rsplit_once('.') else { return false };
     match kind {
-        "mod" => n.ends_with(".jar"),
-        "rp" | "sh" => n.ends_with(".zip"),
-        "dp" => n.ends_with(".zip") || n.ends_with(".jar"),
+        "mod" => ext.eq_ignore_ascii_case("jar"),
+        "rp" | "sh" => ext.eq_ignore_ascii_case("zip"),
+        "dp" => ext.eq_ignore_ascii_case("zip") || ext.eq_ignore_ascii_case("jar"),
         _ => false,
     }
+}
+
+// Directory-only queries for the profile filter and RAM suggestion. Neither
+// needs ZIP metadata, receipt checks, icons or any network requests.
+fn optional_dir(dir: &Path) -> std::io::Result<Option<std::fs::ReadDir>> {
+    use std::io::ErrorKind::NotFound;
+    match std::fs::read_dir(dir) {
+        Ok(rd) => Ok(Some(rd)),
+        Err(e) if e.kind() == NotFound &&
+            std::fs::symlink_metadata(dir).is_err_and(|e| e.kind() == NotFound) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn entry_type(entry: &std::fs::DirEntry) -> std::io::Result<std::fs::FileType> {
+    let ty = entry.file_type()?;
+    if ty.is_symlink() { Ok(entry.path().metadata()?.file_type()) } else { Ok(ty) }
+}
+
+fn content_files(dir: &Path, kind: &str, enabled_only: bool, limit: usize) -> std::io::Result<usize> {
+    let Some(rd) = optional_dir(dir)? else { return Ok(0) };
+    let mut count = 0;
+    for entry in rd {
+        let entry = entry?;
+        let file = entry.file_name();
+        let Some(name) = file.to_str() else { continue };
+        if enabled_only && is_disabled(name) { continue; }
+        if is_content(kind, strip_disabled(name)) && entry_type(&entry)?.is_file() {
+            count += 1;
+            if count == limit { break; }
+        }
+    }
+    Ok(count)
+}
+
+pub(crate) fn enabled_mod_count(game: &Path) -> std::io::Result<usize> {
+    std::fs::metadata(game)?;
+    content_files(&game.join("mods"), "mod", true, usize::MAX)
+}
+
+const CONTENT_DIRS: [(&str, &str); 3] = [
+    ("mods", "mod"), ("resourcepacks", "rp"), ("shaderpacks", "sh"),
+];
+
+pub(crate) fn is_empty_profile(game: &Path) -> std::io::Result<bool> {
+    // Unknown (e.g. unavailable external drive) must remain visible.
+    std::fs::metadata(game)?;
+    for (folder, kind) in CONTENT_DIRS {
+        if content_files(&game.join(folder), kind, false, 1)? != 0 { return Ok(false); }
+    }
+    if let Some(worlds) = optional_dir(&game.join("saves"))? {
+        for world in worlds {
+            let world = world?;
+            if entry_type(&world)?.is_dir() &&
+                content_files(&world.path().join("datapacks"), "dp", false, 1)? != 0 {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 // ---------------------------------------------------------------------------
@@ -470,11 +530,11 @@ fn scan_datapacks(game: &Path, meta: &ContentMeta, out: &mut Vec<ContentItem>) {
 
 fn scan(game: &Path, meta: &ContentMeta) -> Res<Vec<ContentItem>> {
     let mut out: Vec<ContentItem> = Vec::new();
-    scan_dir(&game.join("mods"), "mod", game, meta, &mut out);
-    scan_dir(&game.join("resourcepacks"), "rp", game, meta, &mut out);
-    scan_dir(&game.join("shaderpacks"), "sh", game, meta, &mut out);
+    for (folder, kind) in CONTENT_DIRS {
+        scan_dir(&game.join(folder), kind, game, meta, &mut out);
+    }
     scan_datapacks(game, meta, &mut out);
-    out.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    out.sort_by_cached_key(|item| (item.kind.clone(), item.name.to_lowercase()));
     Ok(out)
 }
 
@@ -988,6 +1048,44 @@ mod tests {
         assert_eq!(d.file_name().and_then(|s| s.to_str()), Some("a.jar.disabled"));
         assert_eq!(strip_disabled("a.jar.disabled"), "a.jar");
         assert_eq!(strip_disabled("a.jar"), "a.jar");
+    }
+
+    #[test]
+    fn lightweight_queries_match_content_types_without_opening_archives() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path();
+        assert!(is_empty_profile(game).unwrap());
+        assert_eq!(enabled_mod_count(game).unwrap(), 0);
+        std::fs::create_dir_all(game.join("mods/folder.jar")).unwrap();
+        std::fs::write(game.join("mods/README.txt"), []).unwrap();
+        assert!(is_empty_profile(game).unwrap());
+        for (rel, enabled) in [
+            ("mods/a.JAR", 1), ("mods/a.jar.disabled", 0), ("resourcepacks/r.ZIP", 0),
+            ("shaderpacks/s.zip.disabled", 0), ("saves/one/datapacks/d.jar", 0),
+            ("saves/two/datapacks/d.ZIP.disabled", 0),
+        ] {
+            let path = game.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"not a zip").unwrap();
+            assert!(!is_empty_profile(game).unwrap(), "{rel}");
+            assert_eq!(enabled_mod_count(game).unwrap(), enabled, "{rel}");
+            std::fs::remove_file(path).unwrap();
+        }
+        assert!(is_empty_profile(game).unwrap());
+        std::fs::write(game.join("mods/a.jar"), []).unwrap();
+        std::fs::write(game.join("mods/b.jar"), []).unwrap();
+        std::fs::write(game.join("mods/c.jar.disabled"), []).unwrap();
+        assert_eq!(enabled_mod_count(game).unwrap(), 2);
+    }
+
+    #[test]
+    fn unavailable_directories_are_not_empty_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path();
+        assert!(is_empty_profile(&game.join("unavailable")).is_err());
+        std::fs::write(game.join("mods"), []).unwrap();
+        assert!(is_empty_profile(game).is_err());
+        assert!(enabled_mod_count(game).is_err());
     }
 
     #[test]

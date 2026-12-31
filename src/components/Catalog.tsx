@@ -218,7 +218,9 @@ export function Catalog() {
     setBusy(true);
     try {
       await api.installCatalogItem(id, item.source, item.id, item.kind, world);
-      await loadProfileContent(id);
+      // A slow install may finish after the user has returned to the content tab.
+      const current = useStore.getState();
+      if (current.view === 'p' && current.sec === 'c') void loadProfileContent(id);
       refresh((n) => n + 1);
       const name = useStore.getState().instances.find((i) => i.id === id)?.name ?? '';
       useStore.getState().toastMsg(t('Установлено в «{name}»', { name }));

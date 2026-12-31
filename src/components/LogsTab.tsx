@@ -3,7 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { save } from '@tauri-apps/plugin-dialog';
 import { api, type Instance, type LogAnalysis, type LogFinding } from '../lib/api';
 import { useT } from '../lib/i18n';
-import { curInstance, flushInstance, loadProfileContent, useStore } from '../store';
+import { curInstance, flushInstance, useStore } from '../store';
 import { ConflictsPanel } from './ConflictsPanel';
 
 const fmtDate = (unix: number): string => {
@@ -224,7 +224,7 @@ export function LogsTab({ inst }: { inst: Instance }) {
       {conflictsFor === inst.id && <section>
         <h3 ref={conflictsHeading} tabIndex={-1}>{t('Конфликты модов')}</h3>
         <button className="btn sm" onClick={() => showConflicts(null)}>{t('Закрыть')}</button>
-        <ConflictsPanel key={inst.id} inst={inst} revision={data} onApplied={() => loadProfileContent(inst.id)} />
+        <ConflictsPanel key={inst.id} inst={inst} revision={data} />
       </section>}
       <div className="logs-head" style={{ marginTop: 18 }}>
         <b>{t('Журнал запусков')}</b>

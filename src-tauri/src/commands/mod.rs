@@ -78,22 +78,28 @@ mod java_path_tests {
 
 /// Читает все `instances/*/instance.json`, сортировка по `created`.
 async fn load_instances() -> Res<Vec<Instance>> {
-    paths::require_available_data_root()?;
+    // One blocking job for the directory and all its small JSON files. Tokio
+    // otherwise schedules separate jobs for each metadata/read pair.
+    tokio::task::spawn_blocking(|| {
+        paths::require_available_data_root()?;
+        load_instances_at(&paths::instances_dir())
+    }).await?
+}
+
+fn load_instances_at(root: &std::path::Path) -> Res<Vec<Instance>> {
     let mut out: Vec<Instance> = Vec::new();
-    let mut rd = match tokio::fs::read_dir(paths::instances_dir()).await {
+    let rd = match std::fs::read_dir(root) {
         Ok(rd) => rd,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
         Err(e) => return Err(e.into()),
     };
-    while let Some(entry) = rd.next_entry().await? {
-        if !entry.file_type().await?.is_dir() {
+    for entry in rd {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
             continue;
         }
         let path = entry.path().join("instance.json");
-        if tokio::fs::metadata(&path).await.is_err() {
-            continue;
-        }
-        if let Ok(raw) = tokio::fs::read_to_string(&path).await {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
             if let Ok(inst) = serde_json::from_str::<Instance>(&raw) {
                 if paths::validate_instance_id(&inst.id).is_ok()
                     && entry.file_name().to_str() == Some(inst.id.as_str())

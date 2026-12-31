@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { open } from '@tauri-apps/plugin-dialog';
 import { api, type Instance, type InstancePatch, type Loader } from '../lib/api';
@@ -51,13 +51,11 @@ const SECS: [Sec, string][] = [
 export function InstanceSettings({ inst }: { inst: Instance }) {
   const s = useStore(useShallow(s => ({
     config: s.config,
-    content: s.content,
     dataRoot: s.dataRoot,
     gameDirBusy: s.gameDirBusy,
     iconBust: s.iconBust,
     instances: s.instances,
     sec: s.sec,
-    sel: s.sel,
     set: s.set,
     systemRamMb: s.systemRamMb,
     toastMsg: s.toastMsg,
@@ -75,6 +73,30 @@ export function InstanceSettings({ inst }: { inst: Instance }) {
   const [cfgMod, setCfgMod] = useState<{ id: string; name: string } | null>(null);
 
   const [customOpen, setCustomOpen] = useState(false);
+  const [countingMods, setCountingMods] = useState(false);
+  const ramRequest = useRef(0);
+  useEffect(() => {
+    setCountingMods(false);
+    return () => { ++ramRequest.current; };
+  }, [inst.id, inst.gameDir, s.sec]);
+
+  const suggestRam = async () => {
+    const request = ++ramRequest.current;
+    setCountingMods(true);
+    try {
+      const mods = await api.enabledModCount(inst.id);
+      const current = useStore.getState();
+      // Do not overwrite a newer manual RAM edit or modify a different profile.
+      if (request !== ramRequest.current || current.view !== 'p' || current.sec !== 'j' ||
+          current.sel !== inst.id || !current.instances.includes(inst)) return;
+      const target = recommendedRamMb(mods, current.systemRamMb);
+      upd({ ramMaxMb: target, ramMinMb: Math.min(inst.ramMinMb, Math.max(512, target / 4)) });
+    } catch (e) {
+      if (request === ramRequest.current) s.toastMsg(String(e));
+    } finally {
+      if (request === ramRequest.current) setCountingMods(false);
+    }
+  };
 
   const updNum = (field: 'width' | 'height', raw: string) => {
     const n = parseInt(raw, 10);
@@ -438,14 +460,7 @@ export function InstanceSettings({ inst }: { inst: Instance }) {
             </div>
           )}
           <div className="row" style={{ justifyContent: 'flex-end', marginTop: 8 }}>
-            <button
-              className="btn sm"
-              onClick={() => {
-                const mods = (s.sel === inst.id ? s.content : []).filter((c) => c.kind === 'mod' && c.enabled).length;
-                const target = recommendedRamMb(mods, s.systemRamMb);
-                upd({ ramMaxMb: target, ramMinMb: Math.min(inst.ramMinMb, Math.max(512, target / 4)) });
-              }}
-            >
+            <button className="btn sm" disabled={countingMods} onClick={() => void suggestRam()}>
               {t('Подобрать по модам')}
             </button>
           </div>

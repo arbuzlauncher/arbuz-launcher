@@ -167,6 +167,40 @@ def ftb_preview_can_be_selected_without_replacing_stable_default(browser):
     }
     p.close()
 
+def tab_scans_and_ram_are_on_demand(browser):
+    p = mount(browser, """
+        h.enabled_mod_count=()=>new Promise(resolve=>window.finishCount=()=>resolve(64));
+        h.check_updates=()=>({updates:[],errors:[]});
+    """)
+    profile(p)
+    tab(p, "Обновления")
+    p.get_by_role("button", name="Обновить моды", exact=True).click()
+    expect(p.get_by_text("Обновлений нет", exact=False)).to_be_visible()
+    tab(p, "Java и память")
+    suggest = p.get_by_role("button", name="Подобрать по модам")
+    assert p.evaluate("!count('enabled_mod_count') && !count('list_worlds') && !count('list_content')")
+    suggest.click()
+    expect(suggest).to_be_disabled()
+    switch_b(p)
+    p.evaluate("finishCount()")
+    expect(suggest).to_be_enabled()
+    assert p.evaluate("!count('update_instance')")
+    suggest.click()
+    p.wait_for_function("count('enabled_mod_count')===2")
+    p.evaluate("finishCount()")
+    p.wait_for_function("count('update_instance')===1")
+    args = p.evaluate("calls.find(c=>c[0]==='update_instance')[1]")
+    assert args["id"] == "b" and args["patch"]["ramMaxMb"] == 5120, args
+    assert p.evaluate("!count('list_content') && !count('list_worlds')")
+    tab(p, "Миры")
+    expect(p.get_by_text("Миров пока нет.", exact=False)).to_be_visible()
+    assert p.evaluate("count('list_worlds')===1 && !count('list_content')")
+    tab(p, "Контент")
+    expect(p.get_by_text("Здесь пока пусто.", exact=False)).to_be_visible()
+    assert p.evaluate("count('list_worlds')===1 && count('list_content')===1")
+    p.close()
+
+
 def independent_worlds(browser):
     p = mount(browser, """h.list_worlds=()=>[{name:'Not empty',mode:'survival',dir:'world-ok',lastPlayedMs:1}];
         h.list_content=()=>Promise.reject('transient content read failure');""")
@@ -311,6 +345,7 @@ if __name__ == "__main__":
                      pack_versions_report_failure_and_retry_in_place, content_delete_physical_row,
                      saved_list_failures_are_reported_with_usable_rows_and_retry,
                      ftb_preview_can_be_selected_without_replacing_stable_default, independent_worlds,
+                     tab_scans_and_ram_are_on_demand,
                      ai_pack_retries, manifest_revision, validation, keyboard):
             case(browser)
             print("PASS", case.__name__, flush=True)

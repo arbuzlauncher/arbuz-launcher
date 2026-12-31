@@ -5,6 +5,25 @@ use super::*;
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
+pub async fn empty_content_profiles(ids: Vec<String>) -> Res<Vec<String>> {
+    for id in &ids {
+        paths::validate_instance_id(id)?;
+    }
+    Ok(tokio::task::spawn_blocking(move || {
+        ids.into_iter().filter(|id| {
+            matches!(crate::content::is_empty_profile(&paths::instance_minecraft_dir(id)), Ok(true))
+        }).collect()
+    }).await?)
+}
+
+#[tauri::command]
+pub async fn enabled_mod_count(id: String) -> Res<usize> {
+    paths::validate_instance_id(&id)?;
+    let game = paths::instance_minecraft_dir(&id);
+    Ok(tokio::task::spawn_blocking(move || crate::content::enabled_mod_count(&game)).await??)
+}
+
+#[tauri::command]
 pub async fn list_content(
     state: State<'_, AppState>,
     id: String,

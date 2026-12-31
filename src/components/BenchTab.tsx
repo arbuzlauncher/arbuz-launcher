@@ -6,7 +6,7 @@ import { api, type BenchRun, type Instance } from '../lib/api';
 import { onBenchDone } from '../lib/events';
 import { useT } from '../lib/i18n';
 import { isRunning, startProfile } from '../lib/launch';
-import { loadProfileContent, useStore } from '../store';
+import { loadProfileWorlds, useStore } from '../store';
 
 const fmtDate = (unix: number): string => {
   const d = new Date(unix * 1000);
@@ -95,7 +95,7 @@ export function BenchTab({ inst }: { inst: Instance }) {
       {s.sel === inst.id && s.worldsError && (
         <p role="alert">
           {t('Не удалось загрузить миры')}: {s.worldsError}{' '}
-          <button className="btn sm" onClick={() => void loadProfileContent(inst.id)}>{t('Повторить')}</button>
+          <button className="btn sm" onClick={() => void loadProfileWorlds(inst.id)}>{t('Повторить')}</button>
         </p>
       )}
       {s.sel === inst.id && s.worldsLoading &&

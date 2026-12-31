@@ -454,14 +454,35 @@ fn settings_path(raw: &str) -> Res<std::path::PathBuf> {
     Ok(path)
 }
 
+/// The UI only needs a pack's identity. Keep large ownership receipts on disk
+/// and in the plugin hook. This response type must never be written back.
+#[derive(serde::Serialize)]
+#[serde(transparent)]
+pub struct InstanceList(Vec<Instance>);
+
+impl InstanceList {
+    fn for_ui(mut list: Vec<Instance>) -> Self {
+        for inst in &mut list {
+            if let Some(pack) = &mut inst.pack {
+                pack.files = Vec::new();
+                pack.hashes.clear();
+                pack.ownership_recorded = false;
+            }
+        }
+        Self(list)
+    }
+}
+
 #[tauri::command]
-pub async fn list_instances() -> Res<Vec<Instance>> {
+pub async fn list_instances() -> Res<InstanceList> {
     let list = load_instances().await?;
-    crate::plugins::hook(
-        "instance.list",
-        serde_json::json!({ "count": list.len(), "instances": &list }),
-    );
-    Ok(list)
+    if crate::plugins::manager::global_enabled() {
+        crate::plugins::hook(
+            "instance.list",
+            serde_json::json!({ "count": list.len(), "instances": &list }),
+        );
+    }
+    Ok(InstanceList::for_ui(list))
 }
 
 #[tauri::command]
@@ -873,6 +894,44 @@ pub fn get_system_ram_mb() -> u64 {
 #[cfg(test)]
 mod profile_patch_tests {
     use super::*;
+    #[test]
+    fn profile_list_sorts_valid_ids_and_keeps_pack_receipts_out_of_the_ui_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(load_instances_at(&root.join("missing")).unwrap().is_empty());
+        let a = "a".repeat(32);
+        let b = "b".repeat(32);
+        let c = "c".repeat(32);
+        for (folder, id, created) in [(&a, &a, 2), (&b, &b, 1), (&c, &a, 3)] {
+            let path = root.join(folder);
+            std::fs::create_dir(&path).unwrap();
+            let item = serde_json::json!({
+                "id": id, "name":"Test", "mcVersion":"1.21.1", "loader":"vanilla",
+                "biome":"plains", "ramMinMb":512, "ramMaxMb":2048, "javaMajor":21,
+                "jvmArgs":"", "width":960, "height":600, "fullscreen":false, "playtimeSec":0,
+                "playtimeDays":{}, "created":created,
+                "pack":{"source":"modrinth","projectId":"project","versionId":"v1","versionName":"One",
+                    "files":["mods/fixture.jar"],"ownershipRecorded":true,"hashes":{"mods/fixture.jar":"abc"}}
+            });
+            std::fs::write(path.join("instance.json"), item.to_string()).unwrap();
+        }
+        let broken = root.join("d".repeat(32));
+        std::fs::create_dir(&broken).unwrap();
+        std::fs::write(broken.join("instance.json"), "{").unwrap();
+        let list = load_instances_at(root).unwrap();
+        let ui = serde_json::to_value(InstanceList::for_ui(list)).unwrap();
+        assert_eq!(ui.as_array().unwrap().len(), 2);
+        assert_eq!(ui[0]["id"], b);
+        assert_eq!(ui[1]["id"], a);
+        assert_eq!(ui[1]["pack"]["versionName"], "One");
+        assert!(!ui.to_string().contains("fixture.jar"));
+        let reloaded = load_instances_at(root).unwrap();
+        let original = reloaded[0].pack.as_ref().unwrap();
+        assert!(original.ownership_recorded);
+        assert_eq!(original.files, ["mods/fixture.jar"]);
+        assert_eq!(original.hashes["mods/fixture.jar"], "abc");
+    }
+
     #[tokio::test]
     async fn replacing_a_profile_icon_preserves_its_source_and_previous_bytes_on_failure() {
         let id = Uuid::new_v4().simple().to_string();

@@ -986,6 +986,8 @@ export const api = {
     invoke<void>('launch_instance', { id, world, server, scanOverride: scanOverride ?? false, session }),
   stopInstance: (id: string) => invoke<void>('stop_instance', { id }),
 
+  emptyContentProfiles: (ids: string[]) => invoke<string[]>('empty_content_profiles', { ids }),
+  enabledModCount: (id: string) => invoke<number>('enabled_mod_count', { id }),
   listContent: (id: string) => invoke<ContentItem[]>('list_content', { id }),
   toggleContent: (id: string, file: string, enabled: boolean) =>
     invoke<void>('toggle_content', { id, file, enabled }),

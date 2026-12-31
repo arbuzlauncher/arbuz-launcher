@@ -340,6 +340,8 @@ pub fn run() {
             commands::ms_cancel,
             commands::launch_instance,
             commands::stop_instance,
+            commands::empty_content_profiles,
+            commands::enabled_mod_count,
             commands::list_content,
             commands::toggle_content,
             commands::toggle_isolation,

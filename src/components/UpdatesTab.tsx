@@ -1,5 +1,5 @@
 // Настройки профиля → «Обновления»: моды и сборка обновляются только по кнопке.
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api, type Instance, type PackUpdate, type PackUpdateBase, type UpdateInfo } from '../lib/api';
 import { useT } from '../lib/i18n';
 import { Markdown } from '../lib/markdown';
@@ -39,10 +39,10 @@ export function UpdatesTab({ inst }: { inst: Instance }) {
   const packError = matchesCheck ? packCheck.error : '';
   const filesBusy = usePackFilesBusy(inst.id);
 
-  // Имена и иконки модов берём из уже просканированного контента профиля.
+  // Only actual update rows need local names and icons.
   useEffect(() => {
-    void loadProfileContent(inst.id).catch((e) => useStore.getState().toastMsg(String(e)));
-  }, [inst.id]);
+    if (found.length) void loadProfileContent(inst.id);
+  }, [inst.id, inst.gameDir, found]);
 
   const check = useCallback(async () => {
     setBusy(true);
@@ -71,7 +71,6 @@ export function UpdatesTab({ inst }: { inst: Instance }) {
     try {
       const n = await api.applyUpdates(inst.id, chosen);
       useStore.getState().toastMsg(t('Обновлено файлов: {n}', { n }));
-      await loadProfileContent(inst.id);
       setFound([]);
       setChecked(false);
       await check();
@@ -109,7 +108,8 @@ export function UpdatesTab({ inst }: { inst: Instance }) {
         const next = await api.applyPackUpdate(inst.id, packUpd);
         applyInstance(next);
         setPackCheck(null);
-        await loadProfileContent(inst.id);
+        setFound([]);
+        setChecked(false);
         useStore.getState().toastMsg(t('Сборка обновлена до {v}', { v: next.pack?.versionName || packUpd.versionName }));
       });
     } catch (e) {
@@ -117,7 +117,7 @@ export function UpdatesTab({ inst }: { inst: Instance }) {
     }
   }, [inst.id, packUpd, t]);
 
-  const byFile = new Map(items.map((i) => [i.file, i]));
+  const byFile = useMemo(() => new Map(items.map((i) => [i.file, i])), [items]);
 
   return (
     <div>

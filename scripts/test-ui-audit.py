@@ -95,10 +95,15 @@ def new_profile(p):
 
 
 def unknown_counts(p):
+    expect(p.locator(".home-head")).to_be_visible()
+    assert p.evaluate("!count('list_content') && !count('empty_content_profiles')")
     p.get_by_role("button", name="Установки", exact=True).click()
-    p.wait_for_function("count('list_content')>=2")
+    p.wait_for_function("count('empty_content_profiles')===1")
     expect(p.locator(".inst-main").filter(has_text="Profile A")).to_be_visible()
     expect(p.locator(".inst-main").filter(has_text="Profile B")).to_have_count(0)
+    expect(p.locator(".inst-main").filter(has_text="Played")).to_be_visible()
+    assert p.evaluate("calls.find(c=>c[0]==='empty_content_profiles')[1].ids") == ['a', 'b']
+    assert p.evaluate("!count('list_content') && !count('list_worlds')")
 
 
 def onboarding(p):
@@ -232,7 +237,9 @@ def main():
              """, new_profile)
         case(browser, "hide-empty keeps unknown profiles visible", """
              configFilter=v=>({...v,hideEmpty:true});
-             h.list_content=({id})=>id==='b'?[]:Promise.reject('unknown');
+             h.list_instances=()=>[profile('a','Profile A'),profile('b','Profile B'),
+                 {...profile('c','Played'),playtimeSec:1}];
+             h.empty_content_profiles=()=>['b'];
              """, unknown_counts)
         case(browser, "first and last first-run controls reachable at minimum size", "configFilter=v=>({...v,onboarded:false});", onboarding)
         case(browser, "new settings route starts at top", "h.list_instances=()=>Array.from({length:60},(_,i)=>profile('i'+i,'Profile '+i));", fresh_scroll)

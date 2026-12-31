@@ -1,5 +1,5 @@
 // Экран «Установки»: все профили лаунчера в виде карточек.
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { open } from '@tauri-apps/plugin-dialog';
 import { pi } from '../lib/art';
@@ -9,7 +9,7 @@ import { useDialogFocus } from '../lib/dialog-focus';
 import { useT } from '../lib/i18n';
 import { isRunning, playInstance } from '../lib/launch';
 import { LOADER_LABEL } from '../lib/labels';
-import { askConfirm, deleteSavedInstance, curAccount, iconUrl, publishImportedInstance, refreshInstances, useArtTheme, useStore, visibleInstances } from '../store';
+import { askConfirm, deleteSavedInstance, curAccount, iconUrl, publishImportedInstance, refreshInstances, useArtTheme, useStore } from '../store';
 import { AiPackModal } from './AiPackModal';
 import { Avatar } from './Controls';
 import { ExportPackModal } from './ExportPackModal';
@@ -19,7 +19,6 @@ import { LaunchStatus } from './LaunchStatus';
 export function Installations() {
   const s = useStore(useShallow(s => ({
     config: s.config,
-    contentCounts: s.contentCounts,
     dataRoot: s.dataRoot,
     iconBust: s.iconBust,
     instanceListError: s.instanceListError,
@@ -36,8 +35,21 @@ export function Installations() {
   const theme = useArtTheme();
   const acc = useStore(curAccount);
   const skin = useStore(s => acc ? s.skins[acc.id] : null);
-  const { config: { hideEmpty }, contentCounts, instances } = s;
-  const list = useMemo(() => visibleInstances(instances, hideEmpty, contentCounts), [instances, hideEmpty, contentCounts]);
+  const { config: { hideEmpty }, instances } = s;
+  const [empty, setEmpty] = useState<{ list: Instance[]; ids: Set<string> }>();
+  useEffect(() => {
+    if (!hideEmpty) return;
+    const ids = instances.filter(i => !i.playtimeSec).map(i => i.id);
+    if (!ids.length) return;
+    let active = true;
+    void api.emptyContentProfiles(ids).then(result => {
+      if (active) setEmpty({ list: instances, ids: new Set(result) });
+    }).catch(() => { if (active) setEmpty(undefined); });
+    return () => { active = false; };
+  }, [hideEmpty, instances]);
+  const list = useMemo(() => hideEmpty && empty?.list === instances
+    ? instances.filter(i => i.playtimeSec > 0 || !empty.ids.has(i.id))
+    : instances, [instances, hideEmpty, empty]);
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const [newOpen, setNewOpen] = useState(false);
   const [aiOpen, setAiOpen] = useState(false);

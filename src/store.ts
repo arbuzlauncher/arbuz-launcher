@@ -136,9 +136,7 @@ export interface StoreState {
   worldsLoading: boolean;
   worldsError: string | null;
   contentError: string | null;
-  /** id профиля -> число файлов контента (нужно фильтру `hide_empty`). */
-  contentCounts: Record<string, number>;
-  /** Новости Minecraft с «Главной». */
+  contentLoading: boolean;
   toast: string;
   modal: Modal;
   confirm: ConfirmReq | null;
@@ -293,7 +291,8 @@ function noteSaveError(error: unknown) {
   useStore.getState().toastMsg(String(error));
 }
 
-let profileRequest = 0;
+let contentRequest = 0;
+let worldsRequest = 0;
 
 export const useStore = create<StoreState>((set, get) => {
   /** Прямая запись без истории — для кнопок «назад/вперёд». */
@@ -305,11 +304,13 @@ export const useStore = create<StoreState>((set, get) => {
     if (p.sel !== undefined || p.instances !== undefined) {
       const list = p.instances ?? prev.instances;
       const selected = p.sel !== undefined ? p.sel : prev.sel;
-      const nextId = list.find((i) => i.id === selected)?.id ?? list[0]?.id;
-      if (nextId !== curInstance(prev)?.id) {
-        // Do not display (or act on) the previous profile's content.
-        profileRequest++;
-        p = { content: [], worlds: [], worldsLoading: true, worldsError: null, contentError: null, ...p };
+      const next = list.find(i => i.id === selected) ?? list[0];
+      const current = curInstance(prev);
+      if (next?.id !== current?.id || next?.gameDir !== current?.gameDir) {
+        // Old replies must never publish another profile or folder's files.
+        contentRequest++;
+        worldsRequest++;
+        p = { content: [], contentLoading: true, worlds: [], worldsLoading: true, worldsError: null, contentError: null, ...p };
       }
     }
     const next = { ...prev, ...p };
@@ -365,7 +366,7 @@ export const useStore = create<StoreState>((set, get) => {
   worldsLoading: true,
   worldsError: null,
   contentError: null,
-  contentCounts: {},
+  contentLoading: true,
   toast: '',
   modal: null,
   confirm: null,
@@ -844,52 +845,31 @@ export function iconUrl(root: string, id: string, file: string | null, bust?: nu
   return bust ? `${url}?v=${bust}` : url;
 }
 
-/** Перечитывает контент и миры профиля в состояние. */
+/** These are separate disk scans. A retry in one panel must not cancel the other. */
 export async function loadProfileContent(id: string): Promise<void> {
-  const selected = curInstance(useStore.getState())?.id === id;
-  const request = selected ? ++profileRequest : 0;
-  const current = () => selected && request === profileRequest && curInstance(useStore.getState())?.id === id;
-  if (current()) useStore.getState().set({ worldsLoading: true, worldsError: null, contentError: null });
-
-  // Independent reads. Publish each result as soon as it arrives, even if its sibling fails.
-  await Promise.all([
-    api.listContent(id).then((content) => {
-      const st = useStore.getState();
-      if (!st.instances.some(i => i.id === id) || (selected && !current())) return;
-      const contentCounts = { ...st.contentCounts, [id]: content.length };
-      st.set(current() ? { content, contentCounts, contentError: null } : { contentCounts });
-    }, (e: unknown) => {
-      if (current()) useStore.getState().set({ content: [], contentError: String(e) });
-    }),
-    api.listWorlds(id).then((worlds) => {
-      if (current()) useStore.getState().set({ worlds, worldsLoading: false, worldsError: null });
-    }, (e: unknown) => {
-      if (current()) useStore.getState().set({ worlds: [], worldsLoading: false, worldsError: String(e) });
-    }),
-  ]);
+  const st = useStore.getState();
+  if (curInstance(st)?.id !== id) return;
+  const request = ++contentRequest;
+  st.set({ contentLoading: true, contentError: null });
+  try {
+    const content = await api.listContent(id);
+    if (request === contentRequest) st.set({ content, contentLoading: false });
+  } catch (e) {
+    if (request === contentRequest) st.set({ content: [], contentLoading: false, contentError: String(e) });
+  }
 }
 
-/** Профили с учётом настройки «Скрывать пустые профили» (ТЗ §12-b). */
-export const visibleInstances = (instances: Instance[], hideEmpty: boolean, contentCounts: Record<string, number>): Instance[] =>
-  hideEmpty ? instances.filter(i => contentCounts[i.id] !== 0 || i.playtimeSec > 0) : instances;
-
-/** Считает контент всех профилей — нужно фильтру `hide_empty`. */
-let countsGeneration = 0;
-export async function loadContentCounts(): Promise<void> {
-  const generation = ++countsGeneration;
-  const list = useStore.getState().instances;
-  const pairs = await Promise.all(
-    list.map(async (i): Promise<[string, number | undefined]> => {
-      try {
-        const items = await api.listContent(i.id);
-        return [i.id, items.length];
-      } catch {
-        return [i.id, undefined];
-      }
-    }),
-  );
-  if (generation !== countsGeneration || list !== useStore.getState().instances) return;
-  useStore.getState().set({ contentCounts: Object.fromEntries(pairs.filter((p): p is [string, number] => p[1] !== undefined)) });
+export async function loadProfileWorlds(id: string): Promise<void> {
+  const st = useStore.getState();
+  if (curInstance(st)?.id !== id) return;
+  const request = ++worldsRequest;
+  st.set({ worldsLoading: true, worldsError: null });
+  try {
+    const worlds = await api.listWorlds(id);
+    if (request === worldsRequest) st.set({ worlds, worldsLoading: false });
+  } catch (e) {
+    if (request === worldsRequest) st.set({ worlds: [], worldsLoading: false, worldsError: String(e) });
+  }
 }
 
 /** Загружает скины аккаунтов для аватаров (ответы кэширует бэкенд). */

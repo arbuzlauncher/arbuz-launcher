@@ -1,8 +1,8 @@
 // Страница установки: только настройки (без отдельной вкладки «Играть»).
-import { useEffect } from 'react';
+import { useLayoutEffect } from 'react';
 import { useT } from '../lib/i18n';
 import { LOADER_LABEL } from '../lib/labels';
-import { curInstance, loadProfileContent, useStore } from '../store';
+import { curInstance, loadProfileContent, loadProfileWorlds, useStore } from '../store';
 import { InstanceSettings } from './InstanceSettings';
 
 export function ProfileView() {
@@ -11,17 +11,14 @@ export function ProfileView() {
   const instId = inst?.id ?? null;
 
   const live = useStore(s => !!(instId && s.live[instId]));
-  // Контент и миры нужны вкладкам внутри настроек.
-  useEffect(() => {
-    if (!instId) return;
-    let alive = true;
-    void loadProfileContent(instId).catch((e) => {
-      if (alive) useStore.getState().toastMsg(String(e));
-    });
-    return () => {
-      alive = false;
-    };
-  }, [instId, inst?.gameDir, live]);
+  const needsContent = useStore(s => s.sec === 'c');
+  const needsWorlds = useStore(s => s.sec === 'm' || s.sec === 'bm');
+  useLayoutEffect(() => {
+    if (instId && needsContent) void loadProfileContent(instId);
+  }, [instId, inst?.gameDir, needsContent, live]);
+  useLayoutEffect(() => {
+    if (instId && needsWorlds) void loadProfileWorlds(instId);
+  }, [instId, inst?.gameDir, needsWorlds, live]);
 
   if (!inst) return null;
 

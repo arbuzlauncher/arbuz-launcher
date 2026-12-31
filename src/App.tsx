@@ -20,7 +20,7 @@ import { applyTheme, normCustom, normStyle, softOf, customFromTheme } from './li
 import { animActive, applyAnim, mergeAnim, useReducedMotion } from './lib/anim';
 import { ensureDictionary, normLang, translate } from './lib/i18n';
 import { applyDirection } from './lib/rtl';
-import { flushGameLogs, pushLog, refreshConfig, flushPendingSaves, loadContentCounts, loadSkins, refreshInstances, useStore, type StoreState } from './store';
+import { flushGameLogs, pushLog, refreshConfig, flushPendingSaves, loadSkins, refreshInstances, useStore, type StoreState } from './store';
 import { currentLaunchEvent, markLaunchReady } from './lib/launch';
 import { refreshLauncherUpdate } from './lib/launcherUpdates';
 import { receivePluginLog, refreshPluginLogs, refreshPluginRegistry, resetPluginRegistry } from './lib/pluginUiState';
@@ -322,14 +322,6 @@ export default function App() {
   }, []);
 
   const animOn = animActive(mergeAnim(anim), reduce);
-
-  // Для «Скрывать пустые профили» нужно знать число файлов контента в каждом профиле.
-  const hideEmpty = useStore((s) => s.config.hideEmpty);
-  const instances = useStore((s) => s.instances);
-  useEffect(() => {
-    if (!hideEmpty) return;
-    void loadContentCounts().catch(() => {});
-  }, [hideEmpty, instances]);
 
   // Скины для аватаров аккаунтов — тоже лениво, после первого кадра.
   const accounts = useStore((s) => s.accounts);

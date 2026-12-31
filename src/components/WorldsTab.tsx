@@ -5,7 +5,7 @@ import type { Instance, World } from '../lib/api';
 import { fmtRelative } from '../lib/format';
 import { useT } from '../lib/i18n';
 import { isRunning, startProfile } from '../lib/launch';
-import { loadProfileContent, useArtTheme, useStore } from '../store';
+import { loadProfileWorlds, useArtTheme, useStore } from '../store';
 
 /** Картинка мира: у level.dat нет биома, поэтому берём биом профиля. */
 const WorldRow = memo(function WorldRow({
@@ -54,7 +54,7 @@ export function WorldsTab({ inst }: { inst: Instance }) {
 
   if (error !== null) return <div className="panel" role="alert">
     {t('Не удалось загрузить миры')}: {error}{' '}
-    <button className="btn sm" onClick={() => void loadProfileContent(inst.id)}>{t('Повторить')}</button>
+    <button className="btn sm" onClick={() => void loadProfileWorlds(inst.id)}>{t('Повторить')}</button>
   </div>;
   if (loading) return <div className="hint" role="status">{t('Загружаю миры…')}</div>;
 
