@@ -288,7 +288,12 @@ def round_four(fresh):
 
     for order in ("['A','B']", "['B','A']"):
         p=fresh(f"window.owners={order};"+"""
-          h.plugin_sidebar=()=>owners.map(plugin=>({id:'home',title:'Owner '+plugin,plugin,panel:'home'}));
+          h.plugin_sidebar=()=>{
+            const poll=count('plugin_sidebar')>1;
+            const items=owners.map(plugin=>({id:'home',
+              title:poll && plugin==='A'?'Owner A refreshed':'Owner '+plugin,plugin,panel:'home'}));
+            return poll?new Promise(resolve=>window.finishSidebarPoll=()=>resolve(items)):items;
+          };
           h.plugin_ui_slot=({slot})=>({items:slot==='bottom.actions'?[
             {id:'open',label:'B opens home',plugin:'B',panel:'home'},
             {id:'open',label:'C has no panel',plugin:'C',panel:'home'}]:[]});
@@ -300,6 +305,9 @@ def round_four(fresh):
         panel=p.locator('.plugin-screen .screen-title',has_text='Owner B');panel.wait_for()
         p.frame_locator('iframe').get_by_text('Panel of B').wait_for()
         before=p.evaluate("count('plugin_panel_render')")
+        p.wait_for_function("typeof finishSidebarPoll==='function'")
+        p.evaluate("finishSidebarPoll()")
+        p.get_by_role('button',name='Owner A refreshed',exact=True).wait_for()
         p.get_by_role('button',name='C has no panel',exact=True).click()
         p.evaluate("async()=>{await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))}")
         assert panel.is_visible() and p.evaluate("count('plugin_panel_render')")==before

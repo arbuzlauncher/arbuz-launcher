@@ -171,19 +171,25 @@ def verify_dev(page):
 
 def verify_production(browser, url, defaults):
     for language, home, heading, settings, animations in (
+        ('ru', 'Главная', 'ПОПУЛЯРНЫЕ СБОРКИ', 'Настройки', 'Включить анимации'),
         ('en', 'Home', 'POPULAR MODPACKS', 'Settings', 'Enable animations'),
         ('de', 'Startseite', 'BELIEBTE MODPACKS', 'Einstellungen', 'Animationen aktivieren'),
+        ('pl', 'Główna', 'POPULARNE MODPACKI', 'Ustawienia', 'Włącz animacje'),
     ):
         page, errors, requests = open_app(browser, url, defaults=defaults, language=language)
         expect(page.locator('#sb').get_by_role('button', name=home, exact=True)).to_be_visible()
         expect(page.get_by_text(heading, exact=True)).to_be_visible()
         initial = [asset for asset in requests if asset.endswith('.js')]
-        assert len(initial) == (1 if language == 'en' else 2), initial
+        bundled = language in ('ru', 'en')
+        assert len(initial) == (1 if bundled else 2), initial
         assert not any(asset.startswith('AppSettings-') for asset in initial), initial
-        if language == 'de':
-            assert any(asset.startswith('de-') for asset in initial), initial
+        if not bundled:
+            assert any(asset.startswith(language + '-') for asset in initial), initial
+        assert page.evaluate("""() => auditCalls.every(([cmd]) =>
+            !['get_news', 'list_mc_versions', 'detect_javas', 'plugin_ui_slot', 'plugin_ui_element'].includes(cmd))""")
         page.locator('#sb').get_by_role('button', name=settings, exact=True).click()
         expect(page.get_by_role('switch', name=animations, exact=True)).to_be_visible()
+        page.wait_for_function("auditCalls.some(([cmd]) => cmd === 'detect_javas')")
         assert any(asset.startswith('AppSettings-') for asset in requests)
         assert not errors, errors
         page.close()

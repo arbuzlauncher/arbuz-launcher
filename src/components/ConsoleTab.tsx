@@ -6,7 +6,7 @@ import { useT } from '../lib/i18n';
 import { gameLogLevel } from '../lib/game-log';
 import { LaunchStatus } from './LaunchStatus';
 import { isRunning, playInstance } from '../lib/launch';
-import { useStore } from '../store';
+import { clearGameLog, flushGameLogs, useStore } from '../store';
 
 /** Стабильная ссылка: селектор не должен возвращать новый массив на каждый вызов. */
 const EMPTY_LINES: string[] = [];
@@ -21,13 +21,13 @@ function lineClass(line: string): string {
 
 export function ConsoleTab({ inst }: { inst: Instance }) {
   const t = useT();
-  const s = useStore();
   const liveLines = useStore((st) => st.logs[inst.id] ?? EMPTY_LINES);
   const previousLines = useStore(st => st.previousLogs[inst.id] ?? EMPTY_LINES);
-  const session = s.launchSessions[inst.id];
-  const stopping = s.stopping[inst.id];
-  const live = s.live[inst.id] === true;
-  const running = isRunning(s, inst.id);
+  const session = useStore(s => s.launchSessions[inst.id]);
+  const stopping = useStore(s => s.stopping[inst.id]);
+  const live = useStore(s => s.live[inst.id] === true);
+  const pct = useStore(s => s.running[inst.id]);
+  const running = useStore(s => isRunning(s, inst.id));
 
   const [q, setQ] = useState('');
   const [follow, setFollow] = useState(true);
@@ -84,8 +84,9 @@ export function ConsoleTab({ inst }: { inst: Instance }) {
     if (bottom !== follow) setFollow(bottom);
   };
 
-  const copy = (source = lines) => {
-    const text = source.join('\n');
+  const copy = (source?: string[]) => {
+    if (!source && !currentFile) flushGameLogs();
+    const text = (source ?? currentFile?.lines ?? useStore.getState().logs[inst.id] ?? EMPTY_LINES).join('\n');
     void navigator.clipboard
       .writeText(text)
       .then(() => useStore.getState().toastMsg(t('Лог скопирован')))
@@ -95,10 +96,9 @@ export function ConsoleTab({ inst }: { inst: Instance }) {
   const clear = () => {
     ++revision.current;
     setLoading(false);
-    const st = useStore.getState();
     if (currentFile) setFileLog({ ...currentFile, lines: [] });
-    else if (liveLines.length > 0) st.set({ logs: { ...st.logs, [inst.id]: [] } });
-    st.toastMsg(t('Консоль очищена'));
+    else clearGameLog(inst.id);
+    useStore.getState().toastMsg(t('Консоль очищена'));
   };
 
   return (
@@ -115,7 +115,7 @@ export function ConsoleTab({ inst }: { inst: Instance }) {
           <span className={'con-dot' + (live ? ' on' : '')} />
           <span className="con-state">
             {running && (stopping || !live)
-              ? <LaunchStatus pct={s.running[inst.id]} stopping={stopping} live={live} />
+              ? <LaunchStatus pct={pct} stopping={stopping} live={live} />
               : live ? t('Игра запущена') : fromFile ? t('из latest.log')
                 : liveLines.length > 0 ? t('Лог прошлого запуска') : t('Игра не запущена')}
           </span>

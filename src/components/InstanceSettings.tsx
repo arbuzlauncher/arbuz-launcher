@@ -1,4 +1,5 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { open } from '@tauri-apps/plugin-dialog';
 import { api, type Instance, type InstancePatch, type Loader } from '../lib/api';
 import { pi } from '../lib/art';
@@ -12,22 +13,23 @@ import {
 } from '../lib/labels';
 import { BUILTIN_ICONS } from '../lib/builtin';
 import { recommendedRamMb } from '../lib/perf';
-import { applyInstanceIcon, askConfirm, changeInstanceGameDir, deleteSavedInstance, curAccount, iconUrl, saveInstance, useArtTheme, useStore, type Sec } from '../store';
+import { useVersionCatalog, applyInstanceIcon, askConfirm, changeInstanceGameDir, deleteSavedInstance, curAccount, iconUrl, saveInstance, useArtTheme, useStore, type Sec } from '../store';
 import { useT } from '../lib/i18n';
 import { VERSION_GROUPS, releaseJavaMajor } from '../lib/versions';
 import { Avatar, IUp, RamSlider, Seg, Toggle } from './Controls';
-import { ContentTab } from './ContentTab';
 import { CustomVersionModal } from './CustomVersionModal';
-import { ConsoleTab } from './ConsoleTab';
-import { LogsTab } from './LogsTab';
-import { PackTab } from './PackTab';
-import { ScannerTab } from './ScannerTab';
-import { ScreenshotsTab } from './ScreenshotsTab';
-import { ServersTab } from './ServersTab';
-import { BenchTab } from './BenchTab';
-import { SyncTab } from './SyncTab';
-import { UpdatesTab } from './UpdatesTab';
-import { WorldsTab } from './WorldsTab';
+
+const ContentTab = lazy(() => import('./ContentTab').then((module) => ({ default: module.ContentTab })));
+const ConsoleTab = lazy(() => import('./ConsoleTab').then((module) => ({ default: module.ConsoleTab })));
+const LogsTab = lazy(() => import('./LogsTab').then((module) => ({ default: module.LogsTab })));
+const PackTab = lazy(() => import('./PackTab').then((module) => ({ default: module.PackTab })));
+const ScannerTab = lazy(() => import('./ScannerTab').then((module) => ({ default: module.ScannerTab })));
+const ScreenshotsTab = lazy(() => import('./ScreenshotsTab').then((module) => ({ default: module.ScreenshotsTab })));
+const ServersTab = lazy(() => import('./ServersTab').then((module) => ({ default: module.ServersTab })));
+const BenchTab = lazy(() => import('./BenchTab').then((module) => ({ default: module.BenchTab })));
+const SyncTab = lazy(() => import('./SyncTab').then((module) => ({ default: module.SyncTab })));
+const UpdatesTab = lazy(() => import('./UpdatesTab').then((module) => ({ default: module.UpdatesTab })));
+const WorldsTab = lazy(() => import('./WorldsTab').then((module) => ({ default: module.WorldsTab })));
 
 const SECS: [Sec, string][] = [
   ['g', 'Общие'],
@@ -47,10 +49,25 @@ const SECS: [Sec, string][] = [
 ];
 
 export function InstanceSettings({ inst }: { inst: Instance }) {
-  const s = useStore();
+  const s = useStore(useShallow(s => ({
+    config: s.config,
+    content: s.content,
+    dataRoot: s.dataRoot,
+    gameDirBusy: s.gameDirBusy,
+    iconBust: s.iconBust,
+    instances: s.instances,
+    sec: s.sec,
+    sel: s.sel,
+    set: s.set,
+    systemRamMb: s.systemRamMb,
+    toastMsg: s.toastMsg,
+    versions: s.versions,
+  })));
   const t = useT();
+  useVersionCatalog(s.sec === 'g');
   const theme = useArtTheme();
-  const acc = curAccount(s);
+  const acc = useStore(curAccount);
+  const skin = useStore(s => acc ? s.skins[acc.id] : null);
   const idx = Math.max(0, s.instances.indexOf(inst));
   const maxRam = Math.max(2048, Math.floor(s.systemRamMb / 512) * 512);
   const upd = (patch: InstancePatch) => saveInstance(inst.id, patch);
@@ -266,7 +283,7 @@ export function InstanceSettings({ inst }: { inst: Instance }) {
           {inst.icon || inst.iconPreset ? (
             pi({ biome: inst.biome, icon: iconUrl(s.dataRoot, inst.id, inst.icon, s.iconBust[inst.id]), preset: inst.iconPreset }, 64, idx, theme)
           ) : (
-            <Avatar name={acc?.name ?? '?'} skin={acc ? s.skins[acc.id] : null} size={64} />
+            <Avatar name={acc?.name ?? '?'} skin={skin} size={64} />
           )}
           <div>
             <button className="btn sm" onClick={() => void pickIcon()}>
@@ -564,7 +581,9 @@ export function InstanceSettings({ inst }: { inst: Instance }) {
           </button>
         ))}
       </nav>
-      <div style={{ flex: 1, minWidth: 0, maxWidth: ['c', 'p', 'm', 'srv', 's', 'v', 'sc', 'sy', 'bm'].includes(s.sec) ? 'none' : 640 }}>{body}</div>
+      <div style={{ flex: 1, minWidth: 0, maxWidth: ['c', 'p', 'm', 'srv', 's', 'v', 'sc', 'sy', 'bm'].includes(s.sec) ? 'none' : 640 }}>
+        <Suspense fallback={<p className="hint" role="status">{t('Загрузка…')}</p>}>{body}</Suspense>
+      </div>
     </div>
   );
 }

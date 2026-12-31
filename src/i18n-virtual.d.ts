@@ -1,3 +1,3 @@
-declare module 'virtual:arbuz-auto-i18n' {
-  export function loadAutoDictionary(lang: string): Promise<Record<string, string> | undefined>;
+declare module 'virtual:arbuz-i18n' {
+  export function loadDictionary(lang: string): Promise<Record<string, string> | undefined>;
 }

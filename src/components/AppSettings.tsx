@@ -6,7 +6,7 @@ import { onProgress } from '../lib/events';
 import { refreshLauncherUpdate } from '../lib/launcherUpdates';
 import { LANG_EN, LANGS, normLang, useT } from '../lib/i18n';
 import { isSignatureStyle } from '../lib/theme';
-import { flushConfig, importGlobalSettings, refreshInstalledJava, setConfigLive, useStore } from '../store';
+import { useInstalledJava, flushConfig, importGlobalSettings, refreshInstalledJava, setConfigLive, useStore } from '../store';
 import { AiSettings } from './AiSettings';
 import { AnimSettings } from './AnimSettings';
 import { ColorPicker, PRESET_COLORS } from './ColorPicker';
@@ -30,6 +30,7 @@ export function AppSettings() {
   const s = useStore();
   const t = useT();
   const c = s.config;
+  useInstalledJava();
   const [apiKey, setApiKey] = useState(c.curseforgeApiKey);
   const [proxyPass, setProxyPass] = useState(c.proxyPass);
   const set = (patch: Partial<Config>) => s.setConfig({ ...c, ...patch });
@@ -279,7 +280,7 @@ export function AppSettings() {
                   </div>
                 </div>
               ))}
-              {s.javaListStatus === 'loading' && <p className="hint" role="status">{t('Ищу Java…')}</p>}
+              {(s.javaListStatus === 'idle' || s.javaListStatus === 'loading') && <p className="hint" role="status">{t('Ищу Java…')}</p>}
               {s.javaListStatus === 'error' && <p className="hint" role="alert">
                 {t('Не удалось прочитать список Java.')} {s.javaListError}
               </p>}

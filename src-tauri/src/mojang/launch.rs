@@ -3,6 +3,7 @@ use crate::http::{download_all, Dl, Progress};
 use crate::models::{Account, AccountKind, Instance, Loader};
 use crate::state::AppState;
 use crate::{paths, store};
+use futures_util::{stream, StreamExt, TryStreamExt};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -385,6 +386,24 @@ async fn maven_sha1_from(
 
 async fn maven_sha1(http: &reqwest::Client, url: &str, local: &Path) -> Res<String> {
     maven_sha1_from(url, local, crate::http::fetch_sha1(http, url)).await
+}
+
+async fn resolve_library_checksums(
+    http: &reqwest::Client,
+    items: Vec<(Dl, bool)>,
+) -> Res<Vec<Dl>> {
+    // Keep an ordered, bounded queue. Dropping it on Stop cancels
+    // unresolved requests without spawning background download tasks.
+    stream::iter(items)
+        .map(|(mut item, repo_checksum)| async move {
+            if repo_checksum {
+                item.sha1 = Some(maven_sha1(http, &item.url, &item.path).await?);
+            }
+            Ok(item)
+        })
+        .buffered(8)
+        .try_collect()
+        .await
 }
 
 /// A Mojang logging entry is data, never an arbitrary JVM argument. Accept
@@ -869,27 +888,23 @@ async fn run(
     }
 
     // G. (30 → 65) библиотеки и нативы.
-    let mut lib_items: Vec<Dl> = Vec::new();
+    let mut lib_items = Vec::new();
     let mut cp = Vec::new();
     let mut native_jars: Vec<(PathBuf, Vec<String>)> = Vec::new();
 
-    for mut n in legacy_native_plan(&vj.libraries, &paths::libraries_dir(), super::rules::OS_NAME,
+    for n in legacy_native_plan(&vj.libraries, &paths::libraries_dir(), super::rules::OS_NAME,
         game_arch, |lib| super::rules::allowed_for(&lib.rules, &feats, game_arch))? {
-        if n.repo_checksum {
-            n.item.sha1 = Some(step_or_cancel!(kill_rx, maven_sha1(&state.http, &n.item.url, &n.item.path)));
-        }
         native_jars.push((n.item.path.clone(), n.excludes));
-        lib_items.push(n.item);
+        lib_items.push((n.item, n.repo_checksum));
     }
 
-    for (mut item, repo_checksum) in ordinary_library_plan(&vj.libraries, &paths::libraries_dir(),
+    for (item, repo_checksum) in ordinary_library_plan(&vj.libraries, &paths::libraries_dir(),
         game_arch, |lib| super::rules::allowed_for(&lib.rules, &feats, game_arch))? {
-        if repo_checksum {
-            item.sha1 = Some(step_or_cancel!(kill_rx, maven_sha1(&state.http, &item.url, &item.path)));
-        }
         cp.push(item.path.clone());
-        lib_items.push(item);
+        lib_items.push((item, repo_checksum));
     }
+
+    let lib_items = step_or_cancel!(kill_rx, resolve_library_checksums(&state.http, lib_items));
 
     step_or_cancel!(
         kill_rx,

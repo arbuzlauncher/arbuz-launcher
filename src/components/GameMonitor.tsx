@@ -1,6 +1,6 @@
 // Живой мониторинг процесса игры (Б4): RAM и CPU по PID, график за сессию.
 // FPS не показываем — из процесса игры его достать нельзя.
-import { useEffect, useState } from 'react';
+import { useCallback, useSyncExternalStore } from 'react';
 import { api, type MonitorSample } from '../lib/api';
 import { useT } from '../lib/i18n';
 import { useStore } from '../store';
@@ -17,58 +17,65 @@ const POLL_MS = 2000;
  * Дальше — прореживание: выкидываем каждую вторую точку. */
 const MAX_POINTS = 300;
 
-type Reading = {
-  id: string;
-  session: number | undefined;
-  sample: MonitorSample | null;
-  points: MonitorPoint[];
+type Reading = { sample: MonitorSample | null | undefined; points: MonitorPoint[] };
+type Monitor = {
+  reading: Reading;
+  listeners: Set<() => void>;
+  timer?: number;
 };
-const EMPTY_POINTS: MonitorPoint[] = [];
 
-/** Samples are telemetry, not a notification that the game has stopped. */
-export function useGameMonitor(id: string | null, live: boolean) {
-  const session = useStore(s => id ? s.launchSessions[id] : undefined);
-  const [reading, setReading] = useState<Reading | null>(null);
-  useEffect(() => {
-    setReading(null);
-    if (!id || !live) return;
-    const startedAt = Date.now();
-    let alive = true;
-    let issued = 0;
-    let applied = 0;
+const EMPTY_READING: Reading = { sample: undefined, points: [] };
+const monitors = new Map<string, Monitor>();
+
+function subscribeMonitor(key: string, id: string, listener: () => void): () => void {
+  let monitor = monitors.get(key);
+  if (!monitor) {
+    const current: Monitor = { reading: EMPTY_READING, listeners: new Set() };
+    // undefined means waiting for the first sample. null means a failed read.
+    const startedAt = performance.now();
     const tick = async () => {
-      const request = ++issued;
       const sample = await api.gameMonitor(id).catch(() => null);
-      if (!alive || request < applied) return;
-      applied = request;
-      setReading((previous) => {
-        let points = previous?.id === id && previous.session === session ? previous.points : EMPTY_POINTS;
-        if (sample?.found) {
-          points = [...points, {
-            t: Math.round((Date.now() - startedAt) / 1000),
-            ram: sample.ramMb,
-            cpu: sample.cpuPct,
-          }];
-          if (points.length > MAX_POINTS) points = points.filter((_, i) => i % 2 === 0 || i === points.length - 1);
-        }
-        return { id, session, sample, points };
-      });
+      if (monitors.get(key) !== current) return;
+      let points = current.reading.points;
+      if (sample?.found) {
+        points = [...points, {
+          t: Math.round((performance.now() - startedAt) / 1000),
+          ram: sample.ramMb,
+          cpu: sample.cpuPct,
+        }];
+        if (points.length > MAX_POINTS) points = points.filter((_, i) => i % 2 === 0 || i === points.length - 1);
+      }
+      current.reading = { sample, points };
+      current.timer = window.setTimeout(tick, POLL_MS);
+      for (const notify of current.listeners) notify();
     };
+    monitor = current;
+    monitors.set(key, current);
     void tick();
-    const timer = window.setInterval(() => void tick(), POLL_MS);
-    return () => {
-      alive = false;
-      window.clearInterval(timer);
-    };
-  }, [id, live, session]);
-  const current = live && reading?.id === id && reading.session === session ? reading : null;
-  return { sample: current?.sample, points: current?.points ?? EMPTY_POINTS };
+  }
+  monitor.listeners.add(listener);
+  return () => {
+    monitor.listeners.delete(listener);
+    if (monitor.listeners.size) return;
+    if (monitor.timer !== undefined) window.clearTimeout(monitor.timer);
+    monitors.delete(key);
+  };
+}
+
+/** The strip and console share one sampling loop for each game session. */
+function useGameMonitor(id: string, live: boolean) {
+  const session = useStore(s => s.launchSessions[id]);
+  const key = live ? JSON.stringify([id, session ?? null]) : null;
+  const subscribe = useCallback((listener: () => void) =>
+    key === null ? () => {} : subscribeMonitor(key, id, listener), [key, id]);
+  const getSnapshot = () => (key === null ? undefined : monitors.get(key)?.reading) ?? EMPTY_READING;
+  return useSyncExternalStore(subscribe, getSnapshot);
 }
 
 /** Компактная строка «RAM · CPU» для нижней панели. */
 export function MonitorStrip({ id }: { id: string }) {
   const live = useStore((s) => s.live[id] === true);
-  const { sample } = useGameMonitor(live ? id : null, live);
+  const { sample } = useGameMonitor(id, live);
   const t = useT();
   if (!live || !sample?.found) return null;
   return (
@@ -85,7 +92,7 @@ function gbShort(mb: number): string {
 /** Панель с текущими значениями и SVG-графиком за сессию. */
 export function MonitorPanel({ id }: { id: string }) {
   const live = useStore((s) => s.live[id] === true);
-  const { sample, points } = useGameMonitor(live ? id : null, live);
+  const { sample, points } = useGameMonitor(id, live);
   const t = useT();
 
   const w = 560;

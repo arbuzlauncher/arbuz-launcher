@@ -208,10 +208,11 @@ def installations_retry_and_preserve_rows(browser):
 
 def loader_versions_retry_keeps_pin_and_scope(browser):
     p=mount(browser,"""
+      window.fabricReads=[];
       h.list_instances=()=>[{...profile('a','Profile A'),loader:'fabric',loaderVersion:'0.16.4'},
         {...profile('b','Profile B'),loader:'forge',loaderVersion:'51.0.2'}];
       h.list_loader_versions=({loader})=>loader==='forge'?['51.0.3','51.0.2']:
-        new Promise((resolve,reject)=>(window.fabricReads||=[]).push((ok)=>
+        new Promise((resolve,reject)=>fabricReads.push((ok)=>
           ok ? resolve(['0.17.1','0.16.4']) : reject('Loader service unavailable')));
     """)
     profile(p)
@@ -334,7 +335,10 @@ def latest_java_scan_wins_and_errors_are_distinct(browser):
       };
       h.install_java=()=>'/fixture/java-21/bin/java';
     """)
-    p.get_by_role('button',name='Русский',exact=False).click()
+    language = p.get_by_role('button',name='Русский',exact=False)
+    expect(language).to_be_visible()
+    assert p.evaluate("count('detect_javas')===0")
+    language.click()
     expect(p.get_by_role('status').filter(has_text='Ищу Java')).to_be_visible()
     empty=p.get_by_text('Java пока не найдена',exact=False)
     expect(empty).to_have_count(0)

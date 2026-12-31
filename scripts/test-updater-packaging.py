@@ -303,14 +303,20 @@ class DebianTests(unittest.TestCase):
             package = root / 'package'
             control = package / 'DEBIAN'
             control.mkdir(parents=True)
+            # The fixture represents a distributable package even with umask 077.
+            package.chmod(0o755)
+            control.chmod(0o755)
             (control/'control').write_text('Package: arbuz-test\nVersion: 1.0.11-dev.rc2\n'
                 'Architecture: all\nMaintainer: Test <test@example.invalid>\nDescription: inert package fixture\n')
+            (control/'control').chmod(0o644)
             (control/'preinst').write_text('#!/bin/sh\nprintf "original preinst: %s\\n" "$1"\n')
             (control/'preinst').chmod(0o755)
             (control/'postinst').write_text('#!/bin/sh\nexit 0\n')
             (control/'postinst').chmod(0o755)
             app = package/'usr/bin/arbuz-launcher'
             app.parent.mkdir(parents=True)
+            app.parent.parent.chmod(0o755)
+            app.parent.chmod(0o755)
             app.write_text('payload')
             app.chmod(0o755)
             (app.parent/'link').symlink_to('arbuz-launcher')
@@ -351,6 +357,7 @@ class DebianTests(unittest.TestCase):
                 installed = files/'usr/bin/arbuz-launcher'
                 self.assertEqual(installed.read_text(), 'payload')
                 self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o755)
+                self.assertEqual(stat.S_IMODE(installed.parent.stat().st_mode), 0o755)
                 self.assertTrue((installed.parent/'link').is_symlink())
                 self.assertTrue(os.access(files/'DEBIAN/postinst', os.X_OK))
             self.assertEqual(versions, ['1:1.0.11~dev.rc.2-1', '1:1.0.11~dev.rc.10-1', '1:1.0.11-1'])

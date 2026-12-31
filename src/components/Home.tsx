@@ -26,15 +26,17 @@ function badge(p: CatalogItem): string {
 type Source = 'modrinth' | 'curseforge';
 
 export function Home() {
-  const s = useStore();
   const t = useT();
-  const inst = curInstance(s);
-  const style = effectiveStyle(s);
+  const inst = useStore(curInstance);
+  const style = useStore(effectiveStyle);
+  const dark = useStore(effectiveDark);
+  const custom = useStore(effectiveCustom);
+  const launcherAccent = useStore(s => s.config.accent);
   const monet = monetLike(style);
   const signature = isSignatureStyle(style) ? style : undefined;
-  const appearance = profileAppearance(s.config.homeProfiles, inst?.id);
+  const appearance = useStore(s => profileAppearance(s.config.homeProfiles, inst?.id));
   const accent = homeAccent(appearance?.accent);
-  const defaultAccent = getRoles(style, effectiveDark(s), s.config.accent, effectiveCustom(s)).pri;
+  const defaultAccent = useMemo(() => getRoles(style, dark, launcherAccent, custom).pri, [style, dark, launcherAccent, custom]);
   const [source, setSource] = useState<Source>('modrinth');
   const [revision, retry] = useState(0);
   const args = useMemo(() => ({
@@ -98,35 +100,38 @@ export function Home() {
         {result.status === 'ready' && !packs.length && <p className="hint">{t('Ничего не найдено')}</p>}
         {packs.length > 0 && (
           <div className="packs-grid">
-            {packs.map((p) => (
-              <button
-                type="button"
-                className="pack-card"
-                key={`${p.source}:${p.id}`}
-                aria-label={p.title}
-                onClick={() => goToCatalog(p)}
-              >
-                <span className="pack-cover">
-                  {badge(p) && <span className="pack-badge">{badge(p)}</span>}
-                </span>
-                <span className="pack-body">
-                  <span className="pack-ico">
-                    {p.iconUrl ? <img src={p.iconUrl} alt="" loading="lazy" /> : p.title.charAt(0)}
+            {packs.map((p) => {
+              const label = badge(p);
+              return (
+                <button
+                  type="button"
+                  className="pack-card"
+                  key={`${p.source}:${p.id}`}
+                  aria-label={p.title}
+                  onClick={() => goToCatalog(p)}
+                >
+                  <span className="pack-cover">
+                    {label && <span className="pack-badge">{label}</span>}
                   </span>
-                  <span className="pack-name">{p.title}</span>
-                  <span className="pack-desc">{p.description}</span>
-                  <span className="pack-meta">
-                    <span>
-                      <svg viewBox="0 0 24 24" aria-hidden="true">
-                        <path d="M12 4v11M7 10l5 5 5-5M5 20h14" />
-                      </svg>
-                      {fmtCount(p.downloads)}
+                  <span className="pack-body">
+                    <span className="pack-ico">
+                      {p.iconUrl ? <img src={p.iconUrl} alt="" loading="lazy" /> : p.title.charAt(0)}
                     </span>
-                    <span>{p.source === 'curseforge' ? 'CurseForge' : 'Modrinth'}</span>
+                    <span className="pack-name">{p.title}</span>
+                    <span className="pack-desc">{p.description}</span>
+                    <span className="pack-meta">
+                      <span>
+                        <svg viewBox="0 0 24 24" aria-hidden="true">
+                          <path d="M12 4v11M7 10l5 5 5-5M5 20h14" />
+                        </svg>
+                        {fmtCount(p.downloads)}
+                      </span>
+                      <span>{p.source === 'curseforge' ? 'CurseForge' : 'Modrinth'}</span>
+                    </span>
                   </span>
-                </span>
-              </button>
-            ))}
+                </button>
+              );
+            })}
           </div>
         )}
       </div>

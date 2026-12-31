@@ -3,7 +3,7 @@ import { api, type Loader, type PackPlan, type PlanItem } from '../lib/api';
 import { useDialogFocus } from '../lib/dialog-focus';
 import { useT } from '../lib/i18n';
 import { LOADER_LABEL } from '../lib/labels';
-import { applyInstanceIcon, refreshInstances, useStore } from '../store';
+import { useVersionCatalog, applyInstanceIcon, refreshInstances, useStore } from '../store';
 
 const LOADERS: Loader[] = ['fabric', 'neoforge', 'forge', 'quilt'];
 
@@ -17,6 +17,7 @@ const key = (i: PlanItem): string => i.source + ':' + i.id;
 
 export function AiPackModal({ open, onClose }: { open: boolean; onClose: () => void }) {
   const t = useT();
+  useVersionCatalog(open);
   const versions = useStore((s) => s.versions);
   const enabled = useStore((s) => s.config.aiBuilder);
   const cfgModel = useStore((s) => s.config.aiPackModel);

@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 use tauri::{AppHandle, Emitter};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, BufWriter};
 
 /// Верхний предел одной загрузки: защита от бесконечного/гигантского ответа.
 const MAX_DOWNLOAD_BYTES: u64 = 8 * 1024 * 1024 * 1024;
@@ -226,42 +226,58 @@ pub(crate) fn redirect_policy(strict: bool) -> reqwest::redirect::Policy {
     })
 }
 
-pub async fn sha1_file(p: &Path) -> Res<String> {
-    let p = p.to_path_buf();
-    tokio::task::spawn_blocking(move || -> Res<String> {
-        use std::io::Read;
-        let mut f = std::fs::File::open(p)?;
-        let mut h = Sha1::new();
-        let mut b = vec![0u8; 65536];
-        loop {
-            let n = f.read(&mut b)?;
-            if n == 0 {
-                break;
-            }
-            h.update(&b[..n]);
+fn file_digests(p: &Path, want_sha1: bool, want_sha256: bool) -> Res<(Option<String>, Option<String>)> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(p)?;
+    let mut sha1 = want_sha1.then(Sha1::new);
+    let mut sha256 = want_sha256.then(Sha256::new);
+    let mut buffer = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
         }
-        Ok(hex::encode(h.finalize()))
-    })
-    .await?
+        let bytes = &buffer[..n];
+        if let Some(hash) = sha1.as_mut() {
+            hash.update(bytes);
+        }
+        if let Some(hash) = sha256.as_mut() {
+            hash.update(bytes);
+        }
+    }
+    Ok((
+        sha1.map(|hash| hex::encode(hash.finalize())),
+        sha256.map(|hash| hex::encode(hash.finalize())),
+    ))
+}
+
+pub async fn sha1_file(p: &Path) -> Res<String> {
+    let path = p.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        file_digests(&path, true, false).map(|(sha1, _)| sha1.unwrap_or_default())
+    }).await?
 }
 
 pub(crate) async fn sha256_file(p: &Path) -> Res<String> {
-    let p = p.to_path_buf();
-    tokio::task::spawn_blocking(move || -> Res<String> {
-        use std::io::Read;
-        let mut f = std::fs::File::open(p)?;
-        let mut h = Sha256::new();
-        let mut b = vec![0u8; 65536];
-        loop {
-            let n = f.read(&mut b)?;
-            if n == 0 {
-                break;
-            }
-            h.update(&b[..n]);
-        }
-        Ok(hex::encode(h.finalize()))
-    })
-    .await?
+    let path = p.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        file_digests(&path, false, true).map(|(_, sha256)| sha256.unwrap_or_default())
+    }).await?
+}
+
+fn cached_download(path: &Path, sha1: Option<&str>, sha256: Option<&str>, size: u64) -> Res<bool> {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Ok(false);
+    };
+    if sha1.is_none() && sha256.is_none() {
+        return Ok(size > 0 && meta.len() == size);
+    }
+    let (actual_sha1, actual_sha256) = file_digests(path, sha1.is_some(), sha256.is_some())?;
+    let matches = |expected: Option<&str>, actual: Option<String>| match expected {
+        Some(expected) => actual.is_some_and(|actual| actual.eq_ignore_ascii_case(expected)),
+        None => true,
+    };
+    Ok(matches(sha1, actual_sha1) && matches(sha256, actual_sha256))
 }
 
 /// SHA-1, опубликованный рядом с файлом (Maven `.sha1`). `None`, если источника
@@ -292,7 +308,7 @@ async fn fetch(c: &reqwest::Client, d: &Dl, on: &(dyn Fn(u64) + Send + Sync)) ->
         .write(true)
         .create_new(true)
         .open(&part.0)?;
-    let mut f = tokio::fs::File::from_std(file);
+    let mut f = BufWriter::with_capacity(64 * 1024, tokio::fs::File::from_std(file));
     let mut h1 = d.sha1.is_some().then(Sha1::new);
     let mut h2 = d.sha256.is_some().then(Sha256::new);
     let mut got: u64 = 0;
@@ -339,23 +355,13 @@ async fn one(c: &reqwest::Client, d: &Dl, on: &(dyn Fn(u64) + Send + Sync)) -> R
 }
 
 async fn one_with_mirrors(c: &reqwest::Client, d: &Dl, mirrors: &[String], on: &(dyn Fn(u64) + Send + Sync)) -> Res<()> {
-    if let Ok(m) = tokio::fs::metadata(&d.path).await {
-        let fresh = if let Some(s) = &d.sha1 {
-            sha1_file(&d.path).await?.eq_ignore_ascii_case(s)
-                && match &d.sha256 {
-                    Some(s) => sha256_file(&d.path).await?.eq_ignore_ascii_case(s),
-                    None => true,
-                }
-        } else if let Some(s) = &d.sha256 {
-            sha256_file(&d.path).await?.eq_ignore_ascii_case(s)
-        } else {
-            // Без хеша доверяем только совпадению непустого размера.
-            d.size > 0 && m.len() == d.size
-        };
-        if fresh {
-            on(d.size.max(1));
-            return Ok(());
-        }
+    let path = d.path.clone();
+    let sha1 = d.sha1.clone();
+    let sha256 = d.sha256.clone();
+    let size = d.size;
+    if tokio::task::spawn_blocking(move || cached_download(&path, sha1.as_deref(), sha256.as_deref(), size)).await?? {
+        on(size.max(1));
+        return Ok(());
     }
     if let Some(p) = d.path.parent() {
         tokio::fs::create_dir_all(p).await?;
@@ -461,6 +467,21 @@ pub(crate) async fn download_all_with_mirrors(app: &AppHandle, c: &reqwest::Clie
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_download_checks_both_digests_without_trusting_the_file_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cached.jar");
+        let bytes = b"launcher download cache fixture";
+        let sha1 = hex::encode(Sha1::digest(bytes)).to_ascii_uppercase();
+        let sha256 = hex::encode(Sha256::digest(bytes));
+        assert!(!cached_download(&path, Some(&sha1), Some(&sha256), 1).unwrap());
+        std::fs::write(&path, bytes).unwrap();
+        assert!(cached_download(&path, Some(&sha1), Some(&sha256), 1).unwrap());
+        assert!(!cached_download(&path, Some(&sha1), Some("invalid"), bytes.len() as u64).unwrap());
+        assert!(cached_download(&path, None, None, bytes.len() as u64).unwrap());
+        assert!(!cached_download(&path, None, None, 0).unwrap());
+    }
 
     #[test]
     fn partial_files_do_not_collide_and_are_cleaned_up() {

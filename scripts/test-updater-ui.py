@@ -13,7 +13,7 @@ parser.add_argument('--chromium')
 options = parser.parse_args()
 with sync_playwright() as pw:
     browser = pw.chromium.launch(executable_path=options.chromium)
-    page = browser.new_page(viewport={'width': 1100, 'height': 750}, reduced_motion='reduce')
+    page = browser.new_page(viewport={'width': 960, 'height': 600}, reduced_motion='reduce')
     page.route('**/*', lambda route: route.continue_() if route.request.url.startswith(options.url + '/') else route.abort())
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
@@ -24,9 +24,14 @@ with sync_playwright() as pw:
           if (command === 'get_config') {
             await new Promise(resolve => { window.completeSettingsRead = resolve; });
           }
-          if (command === 'launcher_update_error') return 'Previous launch failed (offline test).';
+          if (command === 'launcher_update_error') return 'Previous launch failed (offline test). ' + 'path/'.repeat(180);
           if (command === 'launcher_update_download') {
-            window.auditCalls.push([command,args]); return '/test/verified.AppImage';
+            window.auditCalls.push([command,args]);
+            if (!window.updateDownloadRetried) {
+              window.updateDownloadRetried = true;
+              throw new Error('Offline test download failed');
+            }
+            return '/test/verified.AppImage';
           }
           return mockInvoke(command, args);
         };
@@ -40,9 +45,8 @@ with sync_playwright() as pw:
     expect(error.get_by_text('Previous launch failed (offline test).')).to_be_visible()
     error.get_by_role('button', name='Скачать вручную').click()
     assert page.evaluate("window.auditCalls.some(([cmd,a]) => cmd === 'plugin:opener|open_url' && a.url === 'https://github.com/arbuzlauncher/arbuz-launcher/releases')")
-    error.get_by_role('button', name='Закрыть').click()
-    expect(error).to_have_count(0)
-    assert page.evaluate("window.auditCalls.some(([cmd]) => cmd === 'launcher_update_dismiss_error')")
+    close = error.get_by_role('button', name='Закрыть')
+    assert close.evaluate("el => el.getBoundingClientRect().right <= el.closest('[role=dialog]').getBoundingClientRect().right")
     page.evaluate("""async () => {
       const {useStore} = await import('/src/store.ts');
       window.state = useStore.getState;
@@ -50,6 +54,10 @@ with sync_playwright() as pw:
         autoInstall:false, manualInstallReason:'readOnly'}});
     }""")
     update = page.get_by_role('dialog', name='Обновление лаунчера')
+    close.click()
+    expect(error).to_have_count(0)
+    assert page.evaluate("window.auditCalls.some(([cmd]) => cmd === 'launcher_update_dismiss_error')")
+    expect(update.get_by_role('button', name='Закрыть')).to_be_focused()
     action = update.get_by_role('button', name='Обновить и перезапустить')
     expect(update.get_by_text('Для замены AppImage нет доступа к папке. Обновите файл вручную.')).to_be_visible()
     expect(action).to_have_count(0)
@@ -67,7 +75,11 @@ with sync_playwright() as pw:
     page.evaluate("state().set({running:{'launcher-update':75}, live:{}})")
     expect(action).to_be_enabled()
     action.click()
+    expect(update.get_by_role('alert')).to_contain_text('Offline test download failed')
+    expect(action).to_be_enabled()
+    action.click()
     page.wait_for_function("window.auditCalls.some(([cmd,a]) => cmd === 'launcher_update_install' && a.path === '/test/verified.AppImage')")
+    expect(update.get_by_role('alert')).to_have_count(0)
     assert not errors, errors
     browser.close()
-    print('PASS: offline previous error/manual link, source-only page, read-only AppImage, active/finished game, download+install mock handoff.')
+    print('PASS: update error layout and focus, manual links, game guard, download failure and retry.')

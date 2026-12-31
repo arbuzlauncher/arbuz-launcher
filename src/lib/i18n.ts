@@ -6,7 +6,7 @@
 // склоняемые слова — через tp() с формами one/few/many.
 import { useCallback, useEffect, useSyncExternalStore } from 'react';
 import { useStore } from '../store';
-import { loadAutoDictionary } from 'virtual:arbuz-auto-i18n';
+import { loadDictionary } from 'virtual:arbuz-i18n';
 import { PLURALS_AUTO } from './i18n-plurals';
 
 export type Lang =
@@ -4038,15 +4038,16 @@ const OLB: Table = {
   'Игра запускается в песочнице: мод не может писать за пределами папки профиля. На стандартном и жёстком уровнях он ещё и не может запускать другие программы.': 'Игра запускаецца в песошнице: модъ не можетъ писать за пределами папки профилйа. На стандартномъ и жёсткомъ уровнйахъ он исчо и не можетъ запускать другие программы.',
 };
 
-const DICTS: Record<Exclude<Lang, 'ru'>, Table> = {
+// Source for the Vite locale plugin. Only EN is referenced at runtime.
+export const DICTS: Record<Exclude<Lang, 'ru'>, Table> = {
   en: EN, pl: PL, uk: UK, eo: EO, zh: ZH,
   et: ET, fi: FI, fr: FR, de: DE, be: BE, sr: SR, sk: SK, ja: JA,
   tg: TG, uz: UZ, ky: KY, lt: LT, lv: LV, iu: IU, kk: KK, olb: OLB, ka: KA,
   fa: FA, ar: AR, he: HE, az: AZ, hy: HY, pt: PT,
 };
 
-const automatic = new Map<Lang, Table>();
-const loading = new Set<Lang>();
+const dictionaries = new Map<Lang, Table>();
+const loading = new Map<Lang, Promise<void>>();
 const listeners = new Set<() => void>();
 
 function subscribeDictionary(listener: () => void) {
@@ -4054,16 +4055,18 @@ function subscribeDictionary(listener: () => void) {
   return () => { listeners.delete(listener); };
 }
 
-function ensureDictionary(lang: Lang) {
-  if (lang === 'ru' || lang === 'en' || automatic.has(lang) || loading.has(lang)) return;
-  loading.add(lang);
-  void loadAutoDictionary(lang).then((dictionary) => {
-    automatic.set(lang, dictionary ?? {});
+export function ensureDictionary(lang: Lang): Promise<void> | undefined {
+  if (lang === 'ru' || lang === 'en' || dictionaries.has(lang)) return;
+  const pending = loading.get(lang);
+  if (pending) return pending;
+  const request = loadDictionary(lang).then((dictionary) => {
+    dictionaries.set(lang, dictionary ?? {});
     for (const listener of listeners) listener();
   }).catch((error: unknown) => {
-    // The static dictionary and the English fallback still work if a chunk fails.
-    console.warn('Could not load automatic translation dictionary:', lang, error);
+    console.warn('Could not load translation dictionary:', lang, error);
   }).finally(() => { loading.delete(lang); });
+  loading.set(lang, request);
+  return request;
 }
 
 /** Склоняемые строки: три формы — one / few / many. */
@@ -4133,10 +4136,11 @@ const MONTHS: Partial<Record<Lang, string[]>> = {
   pt: ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'],
 };
 
+const knownLanguages = new Set<string>(LANGS.map(({ id }) => id));
+
 /** Приводит произвольное значение из конфига к известному языку. */
 export function normLang(v: unknown): Lang {
-  const known: string[] = ['en', 'pl', 'uk', 'eo', 'zh', 'et', 'fi', 'fr', 'de', 'be', 'sr', 'sk', 'ja', 'tg', 'uz', 'ky', 'lt', 'lv', 'iu', 'kk', 'olb', 'ka', 'fa', 'ar', 'he', 'az', 'hy', 'pt'];
-  return typeof v === 'string' && known.includes(v) ? (v as Lang) : 'ru';
+  return typeof v === 'string' && knownLanguages.has(v) ? (v as Lang) : 'ru';
 }
 
 /** Язык из текущего состояния стора (вне React). */
@@ -4161,7 +4165,7 @@ export function translate(lang: Lang, key: string, vars?: Vars): string {
   const s =
     lang === 'ru'
       ? key
-      : DICTS[lang][key] ?? automatic.get(lang)?.[key] ?? (lang === 'olb' ? key : DICTS.en[key] ?? key);
+      : dictionaries.get(lang)?.[key] ?? (lang === 'olb' ? key : EN[key] ?? key);
   return fill(s, vars);
 }
 
@@ -4201,7 +4205,7 @@ export function pluralForm(lang: Lang, n: number): 'one' | 'few' | 'many' {
 export function useT(): (key: string, vars?: Vars) => string {
   const lang = useStore((s) => s.config.lang);
   const l = normLang(lang);
-  const dictionary = useSyncExternalStore(subscribeDictionary, () => automatic.get(l));
+  const dictionary = useSyncExternalStore(subscribeDictionary, () => dictionaries.get(l));
   useEffect(() => { ensureDictionary(l); }, [l]);
   return useCallback((key: string, vars?: Vars) => translate(l, key, vars), [l, dictionary]);
 }

@@ -2,7 +2,7 @@
 import { useEffect, useState } from 'react';
 import { api, type AiDiagnosis, type CrashDiagnosis } from '../lib/api';
 import { useT } from '../lib/i18n';
-import { flushConfig, useStore } from '../store';
+import { flushConfig, flushGameLogs, useStore } from '../store';
 
 /** Подпись категории падения. */
 const KIND_LABEL: Record<string, string> = {
@@ -90,6 +90,7 @@ export function CrashModal() {
     setAiErr(null);
     try {
       await flushConfig();
+      flushGameLogs();
       const st = useStore.getState();
       if (st.crash !== crash) return;
       // Консоль лаунчера — это stdout/stderr процесса; в latest.log попадает
