@@ -249,7 +249,7 @@ export default function App() {
       return;
     }
     const load = () => {
-      void refreshPluginRegistry();
+      void refreshPluginRegistry({ preserveOpenPanel: true });
       void refreshPluginLogs().catch(() => {});
     };
     load();

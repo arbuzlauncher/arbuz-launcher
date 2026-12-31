@@ -208,10 +208,11 @@ def installations_retry_and_preserve_rows(browser):
 
 def loader_versions_retry_keeps_pin_and_scope(browser):
     p=mount(browser,"""
+      window.fabricReads=[];
       h.list_instances=()=>[{...profile('a','Profile A'),loader:'fabric',loaderVersion:'0.16.4'},
         {...profile('b','Profile B'),loader:'forge',loaderVersion:'51.0.2'}];
       h.list_loader_versions=({loader})=>loader==='forge'?['51.0.3','51.0.2']:
-        new Promise((resolve,reject)=>(window.fabricReads||=[]).push((ok)=>
+        new Promise((resolve,reject)=>fabricReads.push((ok)=>
           ok ? resolve(['0.17.1','0.16.4']) : reject('Loader service unavailable')));
     """)
     profile(p)

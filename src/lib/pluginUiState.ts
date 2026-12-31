@@ -11,7 +11,7 @@ export function resetPluginRegistry() {
 }
 
 /** Startup, registration and reload all share this ordering. */
-export async function refreshPluginRegistry(): Promise<void> {
+export async function refreshPluginRegistry({ preserveOpenPanel = false } = {}): Promise<void> {
   const request = ++registryRevision;
   const current = () => {
     const st = useStore.getState();
@@ -27,9 +27,16 @@ export async function refreshPluginRegistry(): Promise<void> {
       const st = current();
       if (!st) return;
       const selected = st.pluginView;
-      const pluginView = selected
+      const match = selected
         ? pluginSidebar.find((item) => item.plugin === selected.plugin && item.id === selected.id) ?? null
         : null;
+      // Startup polls discover new registrations without restarting the
+      // iframe of an unchanged panel the user has already opened.
+      const unchanged = preserveOpenPanel && selected && match
+        && selected.panel === match.panel && selected.title === match.title
+        && selected.description === match.description && selected.icon === match.icon
+        && selected.badge === match.badge && selected.order === match.order;
+      const pluginView = unchanged ? selected : match;
       st.set({
         pluginSidebar,
         pluginView,
