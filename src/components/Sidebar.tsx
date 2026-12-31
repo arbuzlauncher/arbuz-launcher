@@ -42,20 +42,24 @@ const PIXEL_PLUGIN_ICON: Record<string, IconName> = {
 };
 
 export function Sidebar() {
-  const s = useStore();
   const t = useT();
-  const acc = curAccount(s);
-  const monet = monetLike(effectiveStyle(s));
-  const plugins = s.pluginSidebar;
+  const acc = useStore(curAccount);
+  const skin = useStore(s => acc ? s.skins[acc.id] : null);
+  const monet = monetLike(useStore(effectiveStyle));
+  const plugins = useStore(s => s.pluginSidebar);
+  const pluginView = useStore(s => s.pluginView);
+  const activeView = useStore(s => s.view);
+  const menu = useStore(s => s.menu);
+  const set = useStore(s => s.set);
 
   const item = (view: View, label: string) => (
     <button
       key={view}
       type="button"
       data-plugin-el={`sidebar.${view}`}
-      className={'side-item' + (s.view === view ? ' on' : '')}
-      aria-current={s.view === view ? 'page' : undefined}
-      onClick={() => s.set({ view, menu: false })}
+      className={'side-item' + (activeView === view ? ' on' : '')}
+      aria-current={activeView === view ? 'page' : undefined}
+      onClick={() => set({ view, menu: false })}
     >
       <span className="side-icon">
         {monet ? <MaterialIcon name={MATERIAL_ICON[view]} size={22} /> : <Icon name={VIEW_ICON[view]} size={20} />}
@@ -71,11 +75,11 @@ export function Sidebar() {
         data-plugin-el="sidebar.account"
         className="side-acc"
         id="account-menu-trigger"
-        aria-expanded={s.menu}
-        aria-controls={s.menu ? 'account-menu' : undefined}
-        onClick={() => s.set({ menu: !s.menu })}
+        aria-expanded={menu}
+        aria-controls={menu ? 'account-menu' : undefined}
+        onClick={() => set({ menu: !menu })}
       >
-        <Avatar name={acc ? acc.name : '?'} skin={acc ? s.skins[acc.id] : null} size={38} />
+        <Avatar name={acc ? acc.name : '?'} skin={skin} size={38} />
         <span style={{ flex: 1, minWidth: 0 }}>
           <b title={acc?.name}>{acc ? acc.name : t('Нет аккаунта')}</b>
           <small>{acc ? t(ACCOUNT_LABEL[acc.kind]) : t('Нажмите, чтобы добавить')}</small>
@@ -98,9 +102,9 @@ export function Sidebar() {
           <div className="side-label">{t('Плагины')}</div>
           {plugins.map((p) => {
             const on =
-              s.view === 'plugin' &&
-              s.pluginView?.plugin === p.plugin &&
-              s.pluginView?.id === p.id;
+              activeView === 'plugin' &&
+              pluginView?.plugin === p.plugin &&
+              pluginView?.id === p.id;
             return (
               <button
                 key={`${p.plugin}:${p.id}`}
@@ -108,7 +112,7 @@ export function Sidebar() {
                 data-plugin-el={`sidebar.plugin.${p.id}`}
                 className={'side-item' + (on ? ' on' : '')}
                 title={p.description || p.title}
-                onClick={() => s.set({ view: 'plugin', pluginView: p, menu: false })}
+                onClick={() => set({ view: 'plugin', pluginView: p, menu: false })}
               >
                 <span className="side-icon">
                   <Icon name={PIXEL_PLUGIN_ICON[p.icon ?? ''] ?? 'modpacks'} size={20} />
@@ -123,7 +127,7 @@ export function Sidebar() {
 
       <div className="side-spacer" />
 
-      <PluginSlot slot="sidebar.extra" props={{ view: s.view }} className="side-nav side-nav-extra" />
+      <PluginSlot slot="sidebar.extra" props={{ view: activeView }} className="side-nav side-nav-extra" />
 
       <div className="side-nav">{item('app', t('Настройки'))}</div>
     </div>

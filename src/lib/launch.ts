@@ -2,7 +2,7 @@
 import { api } from "./api";
 import { flushAccountWrites, hasPendingAccountWrites } from "./accountWrites";
 import { t } from "./i18n";
-import { askConfirm, flushInstance, flushLaunchConfig, hasPendingInstanceWrites, hasPendingLaunchConfig, useStore } from "../store";
+import { askConfirm, flushGameLogs, flushInstance, flushLaunchConfig, hasPendingInstanceWrites, hasPendingLaunchConfig, useStore } from "../store";
 
 interface LaunchAttempt {
   session: number;
@@ -103,8 +103,9 @@ async function launch(
   benchmark: boolean,
   scannerConfirmed: boolean,
 ): Promise<void> {
+  if (isRunning(useStore.getState(), id)) return;
+  flushGameLogs();
   const st = useStore.getState();
-  if (isRunning(st, id)) return;
   const attempt = { session: ++nextSession, dispatched: false, ready: false, cancelled: false, stopSent: false };
   attempts.set(id, attempt);
   const completed = st.logs[id];

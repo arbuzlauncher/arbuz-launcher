@@ -6,11 +6,12 @@ import { api } from '../lib/api';
 import { BUILTIN_ICONS } from '../lib/builtin';
 import { useT } from '../lib/i18n';
 import { VERSION_GROUPS } from '../lib/versions';
-import { refreshVersionCatalog, saveInstance, useStore } from '../store';
+import { useVersionCatalog, refreshVersionCatalog, saveInstance, useStore } from '../store';
 
 export function NewProfileModal({ open, onClose }: { open: boolean; onClose: () => void }) {
   const t = useT();
   const s = useStore();
+  useVersionCatalog(open);
   const [name, setName] = useState('');
   const [version, setVersion] = useState('');
   const [busy, setBusy] = useState(false);

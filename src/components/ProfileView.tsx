@@ -6,12 +6,11 @@ import { curInstance, loadProfileContent, useStore } from '../store';
 import { InstanceSettings } from './InstanceSettings';
 
 export function ProfileView() {
-  const s = useStore();
   const t = useT();
-  const inst = curInstance(s);
+  const inst = useStore(curInstance);
   const instId = inst?.id ?? null;
 
-  const live = !!(instId && s.live[instId]);
+  const live = useStore(s => !!(instId && s.live[instId]));
   // Контент и миры нужны вкладкам внутри настроек.
   useEffect(() => {
     if (!instId) return;
@@ -35,7 +34,7 @@ export function ProfileView() {
             {LOADER_LABEL[inst.loader]} {inst.mcVersion}
           </div>
         </div>
-        <button className="btn" onClick={() => s.set({ view: 'installs' })}>
+        <button className="btn" onClick={() => useStore.getState().set({ view: 'installs' })}>
           {t('Назад')}
         </button>
       </div>

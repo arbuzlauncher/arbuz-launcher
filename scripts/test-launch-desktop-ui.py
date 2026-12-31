@@ -221,6 +221,32 @@ def console_separates_sessions(browser):
     p.close()
 
 
+def console_batches_bursts_without_losing_the_tail_or_replaying_cleared_lines(browser):
+    p = mount(browser, launch_controls())
+    profile(p)
+    tab(p, 'Консоль')
+    p.locator('.bottom-play').click()
+    p.wait_for_function("Boolean(active.a)")
+    p.evaluate("""() => {
+        ready('a');
+        for (let i = 0; i < 2501; i++) emitLine('a', 'Burst ' + i);
+    }""")
+    console = p.locator('.con-panel')
+    expect(console.locator('.con-body').get_by_text('Burst 2500', exact=True)).to_be_visible()
+    btn(console, 'Копировать').click()
+    assert p.evaluate("copied.split('\\n').length===2000 && copied.startsWith('Burst 501\\n')")
+
+    p.evaluate("""() => {
+        emitLine('a', 'Queued before clear');
+        [...document.querySelectorAll('.con-panel button')].find(b => b.textContent.trim() === 'Очистить').click();
+        emitLine('a', 'After clear');
+        finish('a');
+    }""")
+    expect(console.locator('.con-body .con-line')).to_have_count(1)
+    expect(console.locator('.con-body .con-line')).to_have_text('After clear')
+    p.close()
+
+
 def console_recognizes_log_format(browser):
     p=mount(browser,launch_controls())
     p.locator('.bottom-play').click();p.wait_for_function("Boolean(active.a)")
@@ -449,15 +475,16 @@ def monitor_distinguishes_unavailable_from_stopped(browser):
     """)
     d = active_console(p)
     expect(d.get_by_text('в реальном времени', exact=True)).to_be_visible()
-    p.wait_for_function("window.monitors?.length>=2")
+    p.wait_for_function("window.monitors?.length===1")
     expect(d.get_by_text('Получаю данные процесса…',exact=True)).to_be_visible()
     expect(d.get_by_text('Процесс завершён',exact=True)).to_have_count(0)
-    p.evaluate("monitors.slice(0,2).forEach(r=>r({found:false,ramMb:0,cpuPct:0}))")
+    p.evaluate("monitors[0]({found:false,ramMb:0,cpuPct:0})")
     expect(d.get_by_text('Данные процесса недоступны',exact=True)).to_be_visible()
-    p.wait_for_function("window.monitors?.length>=4")
-    p.evaluate("monitors.slice(2).forEach(r=>r({found:true,ramMb:1024,cpuPct:3}))")
+    p.wait_for_function("window.monitors?.length===2")
+    p.evaluate("monitors[1]({found:true,ramMb:1024,cpuPct:3})")
     expect(d.get_by_text('1.0 ГБ · CPU 3%',exact=True)).to_be_visible()
-    assert p.evaluate("Boolean(active.a)")
+    expect(p.locator('.bottom-monitor')).to_contain_text('1.0 ГБ')
+    assert p.evaluate("Boolean(active.a) && monitors.length===2")
     p.evaluate("finish('a')")
     expect(d).to_have_count(0)
     expect(p.locator('.bottom-play')).to_have_text('ИГРАТЬ')
@@ -468,7 +495,8 @@ if __name__=='__main__':
     with sync_playwright() as pw:
         browser=pw.chromium.launch(executable_path=os.environ.get('FRONTEND_CHROMIUM'))
         for test in (launch_feedback,hide_releases_last_owner,directory_preserves_edits,recovered_catalog_local_only,
-                     console_separates_sessions,console_recognizes_log_format,menu_dismisses_escape_and_blur,
+                     console_separates_sessions, console_batches_bursts_without_losing_the_tail_or_replaying_cleared_lines,
+                     console_recognizes_log_format,menu_dismisses_escape_and_blur,
                      auto_console_focus_keeps_stop_in_background, stack_frames_pass_binary_class_to_ipc,
                      late_stack_lookup_cannot_replace_or_reopen_selection, quick_profile_picker_focus_and_escape,
                      console_actions_fit_minimum_width_in_both_languages, log_refresh_selects_the_file_and_retains_stdout,

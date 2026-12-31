@@ -7,7 +7,7 @@ import { useCatalogQuery } from '../lib/catalog-query';
 import { useDialogFocus } from '../lib/dialog-focus';
 import { fmtShortDate } from '../lib/format';
 import { t as tr, tp, useT } from '../lib/i18n';
-import { applyInstance, loadProfileContent, publishImportedInstance, useStore } from '../store';
+import { useVersionCatalog, applyInstance, loadProfileContent, publishImportedInstance, useStore } from '../store';
 import { LOADER_LABEL } from '../lib/labels';
 import { Markdown, plainText } from '../lib/markdown';
 import { Check, IUp } from './Controls';
@@ -122,6 +122,7 @@ const CatalogRow = memo(function CatalogRow({
 });
 
 export function Catalog() {
+  useVersionCatalog();
   const src = useStore((s) => s.src);
   const t = useT();
   const bt = useStore((s) => s.bt);

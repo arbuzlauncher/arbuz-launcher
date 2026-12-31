@@ -1,8 +1,8 @@
 import { flushAccountWrites } from './lib/accountWrites';
-import { useMemo } from 'react';
+import { useEffect, useMemo } from 'react';
 import { create } from 'zustand';
 import { convertFileSrc } from '@tauri-apps/api/core';
-import { api, type Account, type CatalogItem, type Config, type ContentItem, type HomeAppearance, type Instance, type InstancePatch, type JavaInstall, type LauncherUpdate, type McVersion, type NewsItem, type Skin, type World } from './lib/api';
+import { api, type Account, type CatalogItem, type Config, type ContentItem, type HomeAppearance, type Instance, type InstancePatch, type JavaInstall, type LauncherUpdate, type McVersion, type Skin, type World } from './lib/api';
 import type { ArtTheme } from './lib/art';
 import { DEFAULT_CUSTOM, isSignatureStyle, normStyle, visibleStyle } from './lib/theme';
 import { cachedAnim } from './lib/anim';
@@ -104,7 +104,7 @@ export interface StoreState {
   configStatus: 'loading' | 'ready' | 'failed';
   configSaveError: string | null;
   javas: JavaInstall[];
-  javaListStatus: 'loading' | 'ready' | 'error';
+  javaListStatus: 'idle' | 'loading' | 'ready' | 'error';
   javaListError: string | null;
   systemRamMb: number;
   dataRoot: string;
@@ -139,7 +139,6 @@ export interface StoreState {
   /** id профиля -> число файлов контента (нужно фильтру `hide_empty`). */
   contentCounts: Record<string, number>;
   /** Новости Minecraft с «Главной». */
-  news: NewsItem[];
   toast: string;
   modal: Modal;
   confirm: ConfirmReq | null;
@@ -342,7 +341,7 @@ export const useStore = create<StoreState>((set, get) => {
   configStatus: 'loading',
   configSaveError: null,
   javas: [],
-  javaListStatus: 'loading',
+  javaListStatus: 'idle',
   javaListError: null,
   systemRamMb: 16384,
   dataRoot: '',
@@ -367,7 +366,6 @@ export const useStore = create<StoreState>((set, get) => {
   worldsError: null,
   contentError: null,
   contentCounts: {},
-  news: [],
   toast: '',
   modal: null,
   confirm: null,
@@ -525,13 +523,40 @@ export function answerConfirm(ok: boolean): void {
 /** Максимальное число хранимых строк лога на один профиль. */
 const MAX_LOG_LINES = 2000;
 
-/** Добавляет строку в лог профиля, обрезая историю до последних 2000 строк. */
+const pendingGameLogs = new Map<string, string[]>();
+let gameLogTimer: number | undefined;
+
+/** Keep IPC bursts out of the render loop, even when the window is hidden. */
 export function pushLog(id: string, line: string): void {
+  let batch = pendingGameLogs.get(id);
+  if (!batch) {
+    batch = [];
+    pendingGameLogs.set(id, batch);
+  }
+  batch.push(line);
+  if (batch.length >= MAX_LOG_LINES) flushGameLogs();
+  else gameLogTimer ??= window.setTimeout(flushGameLogs, 32);
+}
+
+export function flushGameLogs(): void {
+  if (gameLogTimer !== undefined) window.clearTimeout(gameLogTimer);
+  gameLogTimer = undefined;
+  if (!pendingGameLogs.size) return;
   const st = useStore.getState();
-  const prev = st.logs[id] ?? [];
-  const next = prev.length >= MAX_LOG_LINES ? prev.slice(prev.length - MAX_LOG_LINES + 1) : prev.slice();
-  next.push(line);
-  st.set({ logs: { ...st.logs, [id]: next } });
+  const logs = { ...st.logs };
+  for (const [id, batch] of pendingGameLogs) {
+    const prev = logs[id] ?? [];
+    const keep = MAX_LOG_LINES - batch.length;
+    logs[id] = [...prev.slice(Math.max(0, prev.length - keep)), ...batch];
+  }
+  pendingGameLogs.clear();
+  st.set({ logs });
+}
+
+export function clearGameLog(id: string): void {
+  pendingGameLogs.delete(id);
+  const st = useStore.getState();
+  if (st.logs[id]?.length) st.set({ logs: { ...st.logs, [id]: [] } });
 }
 
 /** Текущий выбранный профиль (или первый). */
@@ -709,6 +734,13 @@ export function refreshVersionCatalog(): Promise<void> {
   return catalogFlight;
 }
 
+/** The first screen that needs version options starts the shared catalogue read. */
+export function useVersionCatalog(needed = true): void {
+  useEffect(() => {
+    if (needed && useStore.getState().versionCatalog === 'idle') void refreshVersionCatalog();
+  }, [needed]);
+}
+
 let instancesRead = 0;
 /** A list captured before an import/delete/edit must not undo the later mutation. */
 export async function refreshInstances(current: () => boolean = () => true) {
@@ -739,9 +771,9 @@ export async function refreshInstances(current: () => boolean = () => true) {
 
 let javaRead = 0;
 /** All Java list readers share a revision; an older scan cannot replace a post-install scan. */
-export async function refreshInstalledJava(current: () => boolean = () => true): Promise<JavaInstall[] | null> {
+export async function refreshInstalledJava(): Promise<JavaInstall[] | null> {
   const request = ++javaRead;
-  const isCurrent = () => request === javaRead && current();
+  const isCurrent = () => request === javaRead;
   useStore.getState().set({ javaListStatus: 'loading', javaListError: null });
   try {
     const javas = await api.detectJavas();
@@ -753,6 +785,15 @@ export async function refreshInstalledJava(current: () => boolean = () => true):
     useStore.getState().set({ javaListStatus: 'error', javaListError: String(error) });
     throw error;
   }
+}
+
+/** Discover Java on the first Java screen. Explicit scans and installs can refresh it. */
+export function useInstalledJava(needed = true): void {
+  useEffect(() => {
+    if (needed && useStore.getState().javaListStatus === 'idle') {
+      void refreshInstalledJava().catch(() => { /* The Java screen displays the read error. */ });
+    }
+  }, [needed]);
 }
 
 /** An icon IPC returns an entire profile captured earlier. It owns only the image. */
@@ -829,10 +870,8 @@ export async function loadProfileContent(id: string): Promise<void> {
 }
 
 /** Профили с учётом настройки «Скрывать пустые профили» (ТЗ §12-b). */
-export const visibleInstances = (s: StoreState): Instance[] =>
-  s.config.hideEmpty
-    ? s.instances.filter((i) => s.contentCounts[i.id] !== 0 || i.playtimeSec > 0)
-    : s.instances;
+export const visibleInstances = (instances: Instance[], hideEmpty: boolean, contentCounts: Record<string, number>): Instance[] =>
+  hideEmpty ? instances.filter(i => contentCounts[i.id] !== 0 || i.playtimeSec > 0) : instances;
 
 /** Считает контент всех профилей — нужно фильтру `hide_empty`. */
 let countsGeneration = 0;

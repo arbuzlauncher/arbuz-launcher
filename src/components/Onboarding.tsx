@@ -9,7 +9,7 @@ import { open } from '@tauri-apps/plugin-dialog';
 import { api, type Config } from '../lib/api';
 import { onProgress } from '../lib/events';
 import { LANG_EN, LANGS, normLang, useT } from '../lib/i18n';
-import { refreshInstalledJava, setConfigLive, useStore } from '../store';
+import { useInstalledJava, refreshInstalledJava, setConfigLive, useStore } from '../store';
 import { ColorPicker, PRESET_COLORS } from './ColorPicker';
 
 /** Шаги визарда по порядку. */
@@ -91,6 +91,7 @@ export function Onboarding() {
   }, []);
 
   const step = STEPS[i];
+  useInstalledJava(step === 'java');
   const set = (patch: Partial<Config>) =>
     useStore.getState().setConfig({ ...useStore.getState().config, ...patch });
   const setAccent = (accent: string) =>
@@ -214,7 +215,7 @@ export function Onboarding() {
                     </div>
                   </div>
                 ))}
-                {s.javaListStatus === 'loading' && <p className="hint" role="status">{t('Ищу Java…')}</p>}
+                {(s.javaListStatus === 'idle' || s.javaListStatus === 'loading') && <p className="hint" role="status">{t('Ищу Java…')}</p>}
                 {s.javaListStatus === 'error' && <p className="hint" role="alert">
                   {t('Не удалось прочитать список Java.')} {s.javaListError}
                 </p>}

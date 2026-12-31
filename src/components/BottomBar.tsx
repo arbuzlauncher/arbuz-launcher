@@ -16,7 +16,6 @@ import { LaunchStatus } from './LaunchStatus';
 import { PluginSlot } from './PluginUi';
 
 export function BottomBar() {
-  const s = useStore();
   const t = useT();
   const theme = useArtTheme();
   const [open, setOpen] = useState(false);
@@ -26,19 +25,28 @@ export function BottomBar() {
     setOpen(false);
     if (restoreFocus) trigger.current?.focus();
   };
-  const inst = curInstance(s);
+  const inst = useStore(curInstance);
+  const view = useStore(s => s.view);
+  const appearance = useStore(s => profileAppearance(s.config.homeProfiles, inst?.id));
+  const profileList = useStore(s => open ? s.instances : null);
+  const run = useStore(s => !!inst && isRunning(s, inst.id));
+  const live = useStore(s => inst ? s.live[inst.id] : undefined);
+  const pct = useStore(s => inst ? s.running[inst.id] : undefined);
+  const stopping = useStore(s => inst ? s.stopping[inst.id] : undefined);
+  const acc = useStore(curAccount);
+  const skin = useStore(s => acc ? s.skins[acc.id] : null);
+  const dataRoot = useStore(s => s.dataRoot);
+  const iconBust = useStore(s => inst ? s.iconBust[inst.id] : undefined);
+  const monet = monetLike(useStore(effectiveStyle));
+  const set = useStore(s => s.set);
   if (!inst) return null;
-  const accent = s.view === 'home' ? homeAccent(profileAppearance(s.config.homeProfiles, inst.id)?.accent) : undefined;
-
-  const run = isRunning(s, inst.id);
-  const acc = curAccount(s);
-  const monet = monetLike(effectiveStyle(s));
+  const accent = view === 'home' ? homeAccent(appearance?.accent) : undefined;
   const tone =
     inst.icon || inst.iconPreset ? (
       pi(
         {
           biome: inst.biome,
-          icon: iconUrl(s.dataRoot, inst.id, inst.icon, s.iconBust[inst.id]),
+          icon: iconUrl(dataRoot, inst.id, inst.icon, iconBust),
           preset: inst.iconPreset,
         },
         42,
@@ -46,7 +54,7 @@ export function BottomBar() {
         theme,
       )
     ) : (
-      <Avatar name={acc?.name ?? '?'} skin={acc ? s.skins[acc.id] : null} size={42} />
+      <Avatar name={acc?.name ?? '?'} skin={skin} size={42} />
     );
 
   return (
@@ -78,13 +86,13 @@ export function BottomBar() {
             <div className="menu-backdrop" onClick={() => closePicker()} />
             <div className="bottom-pick" id={pickerId} role="group" aria-label={t('Версия для игры')}>
               <div className="bottom-pick-lb">{t('Версия для игры')}</div>
-              {s.instances.map((x) => (
+              {profileList?.map((x) => (
                 <button
                   key={x.id}
                   type="button"
                   className={'bottom-pick-item' + (x.id === inst.id ? ' on' : '')}
                   onClick={() => {
-                    s.set({ sel: x.id });
+                    set({ sel: x.id });
                     closePicker(true);
                   }}
                 >
@@ -98,7 +106,7 @@ export function BottomBar() {
                 type="button"
                 className="bottom-pick-item more"
                 onClick={() => {
-                  s.set({ view: 'installs', menu: false });
+                  set({ view: 'installs', menu: false });
                   closePicker(true);
                 }}
               >
@@ -110,14 +118,14 @@ export function BottomBar() {
       </div>
 
       <div className="bottom-mid">
-        {s.live[inst.id] && !s.stopping[inst.id] && <MonitorStrip id={inst.id} />}
-        <LaunchStatus pct={s.running[inst.id]} stopping={s.stopping[inst.id]} live={s.live[inst.id]} />
+        {live && !stopping && <MonitorStrip id={inst.id} />}
+        <LaunchStatus pct={pct} stopping={stopping} live={live} />
         <button
           type="button"
           className={'bottom-play' + (run ? ' run' : '') + (accent ? ' home-profile-play' : '')}
           style={playAccent(accent) as CSSProperties | undefined}
           data-plugin-el="bottom.play"
-          disabled={s.stopping[inst.id]}
+          disabled={stopping}
           onClick={() => void playInstance(inst.id, null)}
         >
           {run ? t('Стоп') : t('Играть').toUpperCase()}
@@ -125,7 +133,7 @@ export function BottomBar() {
       </div>
 
       <div className="bottom-actions" data-plugin-el="bottom.actions">
-        <PluginSlot slot="bottom.actions" props={{ view: s.view }} className="bottom-plugin-slot" />
+        <PluginSlot slot="bottom.actions" props={{ view: view }} className="bottom-plugin-slot" />
         <button
           type="button"
           className="btn"
@@ -138,7 +146,7 @@ export function BottomBar() {
           type="button"
           className="btn"
           title={t('Контент')}
-          onClick={() => s.set({ view: 'p', sel: inst.id, tab: 'mods', sec: 'c', menu: false })}
+          onClick={() => set({ view: 'p', sel: inst.id, tab: 'mods', sec: 'c', menu: false })}
         >
           {monet ? <MaterialIcon name="extension" size={22} /> : <Icon name="modpacks" size={18} />}
         </button>
@@ -146,7 +154,7 @@ export function BottomBar() {
           type="button"
           className="btn"
           title={t('Настройки')}
-          onClick={() => s.set({ view: 'p', sel: inst.id, tab: 'cfg', sec: 'g', menu: false })}
+          onClick={() => set({ view: 'p', sel: inst.id, tab: 'cfg', sec: 'g', menu: false })}
         >
           {monet ? <MaterialIcon name="settings" size={22} /> : <Icon name="settings" size={18} />}
         </button>

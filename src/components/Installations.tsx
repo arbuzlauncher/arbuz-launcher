@@ -1,5 +1,6 @@
 // Экран «Установки»: все профили лаунчера в виде карточек.
-import { useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { open } from '@tauri-apps/plugin-dialog';
 import { pi } from '../lib/art';
 import { api, type Instance, type ModrinthProfile } from '../lib/api';
@@ -16,11 +17,27 @@ import { NewProfileModal } from './NewProfileModal';
 import { LaunchStatus } from './LaunchStatus';
 
 export function Installations() {
-  const s = useStore();
+  const s = useStore(useShallow(s => ({
+    config: s.config,
+    contentCounts: s.contentCounts,
+    dataRoot: s.dataRoot,
+    iconBust: s.iconBust,
+    instanceListError: s.instanceListError,
+    instanceListStatus: s.instanceListStatus,
+    instances: s.instances,
+    live: s.live,
+    running: s.running,
+    sel: s.sel,
+    set: s.set,
+    stopping: s.stopping,
+    toastMsg: s.toastMsg,
+  })));
   const t = useT();
   const theme = useArtTheme();
-  const acc = curAccount(s);
-  const list = visibleInstances(s);
+  const acc = useStore(curAccount);
+  const skin = useStore(s => acc ? s.skins[acc.id] : null);
+  const { config: { hideEmpty }, contentCounts, instances } = s;
+  const list = useMemo(() => visibleInstances(instances, hideEmpty, contentCounts), [instances, hideEmpty, contentCounts]);
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const [newOpen, setNewOpen] = useState(false);
   const [aiOpen, setAiOpen] = useState(false);
@@ -205,7 +222,7 @@ export function Installations() {
           const tone = i.icon || i.iconPreset ? (
             pi({ biome: i.biome, icon: iconUrl(s.dataRoot, i.id, i.icon, s.iconBust[i.id]), preset: i.iconPreset }, 48, s.instances.indexOf(i), theme)
           ) : (
-            <Avatar name={acc?.name ?? '?'} skin={acc ? s.skins[acc.id] : null} size={48} />
+            <Avatar name={acc?.name ?? '?'} skin={skin} size={48} />
           );
           return (
             <div className={'inst-card' + (on ? ' on' : '')} key={i.id}>

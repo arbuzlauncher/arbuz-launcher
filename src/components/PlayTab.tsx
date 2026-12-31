@@ -6,7 +6,7 @@ import { fmtHours, fmtRelative, gb } from '../lib/format';
 import { isRunning, playInstance, startProfile, stat } from '../lib/launch';
 import { LOADER_LABEL } from '../lib/labels';
 import { useT } from '../lib/i18n';import { builtinWallpaper } from '../lib/builtin';
-import { curAccount, iconUrl, saveInstance, useArtTheme, useStore } from '../store';
+import { useVersionCatalog, curAccount, iconUrl, saveInstance, useArtTheme, useStore } from '../store';
 import { Avatar, PlayIcon } from './Controls';
 import { CustomVersionModal } from './CustomVersionModal';
 import { LanShare } from './LanShare';
@@ -19,6 +19,7 @@ function dayKey(d: Date): string {
 
 export const PlayTab = memo(function PlayTab({ inst }: { inst: Instance }) {
   const s = useStore();
+  useVersionCatalog();
   const t = useT();
   const theme = useArtTheme();
   const acc = curAccount(s);

@@ -101,14 +101,15 @@ export function HomeHero({ inst, appearance, style, defaultAccent }: {
   style?: SignatureStyle;
   defaultAccent: string;
 }) {
-  const { dataRoot, config } = useStore();
+  const dataRoot = useStore(s => s.dataRoot);
+  const wallpaper = useStore(s => s.config.homeWallpaper);
   const t = useT();
   const id = useId();
   const button = useRef<HTMLButtonElement>(null);
   const [editing, setEditing] = useState(false);
   const sep = dataRoot.includes('\\') ? '\\' : '/';
-  const global = dataRoot && config.homeWallpaper
-    ? convertFileSrc(`${dataRoot}${sep}wallpapers${sep}${config.homeWallpaper}`) : '';
+  const global = dataRoot && wallpaper
+    ? convertFileSrc(`${dataRoot}${sep}wallpapers${sep}${wallpaper}`) : '';
   const fallbackArtwork = style ? SCENES[style] : BUILTIN_WALLPAPERS[0]?.url ?? '';
   const inheritedArtwork = [...new Set([global, inst?.wallpaper ? builtinWallpaper(inst.wallpaper) : '', fallbackArtwork].filter(Boolean))];
   const cover = coverArtwork(appearance?.cover);

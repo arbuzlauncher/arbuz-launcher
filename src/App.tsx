@@ -5,14 +5,11 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { AccountMenu } from './components/AccountMenu';
 import { AddAccountModal } from './components/AddAccountModal';
 import { BottomBar } from './components/BottomBar';
-import { ConsoleModal } from './components/ConsoleModal';
 import { ConfirmModal } from './components/ConfirmModal';
-import { CrashModal } from './components/CrashModal';
 import { Home } from './components/Home';
 import { LayoutEdit } from './components/LayoutEdit';
 import { LauncherUpdateModal } from './components/LauncherUpdateModal';
 import { McVisualLayer } from './components/McVisualLayer';
-import { Onboarding } from './components/Onboarding';
 import { PluginUiLayer } from './components/PluginUi';
 import { Sidebar } from './components/Sidebar';
 import { Titlebar } from './components/Titlebar';
@@ -21,13 +18,16 @@ import { api, dataRoot } from './lib/api';
 import { onBenchSaveError, onGameExit, onGameLog, onGameStart, onLauncherBeforeExit, onLaunchReady, onPluginEvent, onProgress, onSecurityAlert } from './lib/events';
 import { applyTheme, normCustom, normStyle, softOf, customFromTheme } from './lib/theme';
 import { animActive, applyAnim, mergeAnim, useReducedMotion } from './lib/anim';
-import { normLang, translate } from './lib/i18n';
+import { ensureDictionary, normLang, translate } from './lib/i18n';
 import { applyDirection } from './lib/rtl';
-import { pushLog, refreshVersionCatalog, refreshConfig, flushPendingSaves, loadContentCounts, loadSkins, refreshInstances, refreshInstalledJava, useStore, type StoreState } from './store';
+import { flushGameLogs, pushLog, refreshConfig, flushPendingSaves, loadContentCounts, loadSkins, refreshInstances, useStore, type StoreState } from './store';
 import { currentLaunchEvent, markLaunchReady } from './lib/launch';
 import { refreshLauncherUpdate } from './lib/launcherUpdates';
 import { receivePluginLog, refreshPluginLogs, refreshPluginRegistry, resetPluginRegistry } from './lib/pluginUiState';
 
+const CrashModal = lazy(() => import('./components/CrashModal').then((module) => ({ default: module.CrashModal })));
+const ConsoleModal = lazy(() => import('./components/ConsoleModal').then((module) => ({ default: module.ConsoleModal })));
+const Onboarding = lazy(() => import('./components/Onboarding').then((module) => ({ default: module.Onboarding })));
 const Accounts = lazy(() => import('./components/Accounts').then((module) => ({ default: module.Accounts })));
 const Installations = lazy(() => import('./components/Installations').then((module) => ({ default: module.Installations })));
 const AppSettings = lazy(() => import('./components/AppSettings').then((module) => ({ default: module.AppSettings })));
@@ -38,6 +38,8 @@ const PluginView = lazy(() => import('./components/PluginView').then((module) =>
 
 export default function App() {
   const view = useStore((s) => s.view);
+  const consoleOpen = useStore(s => s.console !== null);
+  const crashOpen = useStore(s => s.crash !== null);
   const pluginRoute = useStore((s) => s.pluginView
     ? JSON.stringify([s.pluginView.plugin, s.pluginView.id, s.pluginView.panel]) : '');
   const status = useStore((s) => s.configStatus);
@@ -96,9 +98,13 @@ export default function App() {
     useStore.getState().set({ configStatus: 'loading' });
     void api
       .getConfig()
-      .then((cfg) => {
+      .then(async (cfg) => {
         if (!alive) return;
-        useStore.getState().set({ configStatus: 'ready', config: { ...cfg, lang: cfg.onboarded ? normLang(cfg.lang) : 'en', anim: mergeAnim(cfg.anim), custom: normCustom(cfg.custom) } });
+        const lang = cfg.onboarded ? normLang(cfg.lang) : 'en';
+        const dictionary = ensureDictionary(lang);
+        if (dictionary) await dictionary;
+        if (!alive) return;
+        useStore.getState().set({ configStatus: 'ready', config: { ...cfg, lang, anim: mergeAnim(cfg.anim), custom: normCustom(cfg.custom) } });
       })
       .catch((e) => {
         if (alive) { setReadError(String(e)); useStore.getState().set({ configStatus: 'failed' }); }
@@ -167,8 +173,6 @@ export default function App() {
     load(api.getSystemRamMb(), (systemRamMb) => useStore.getState().set({ systemRamMb }));
     load(dataRoot(), (dataRoot) => useStore.getState().set({ dataRoot }));
     void refreshSavedAccounts(() => alive).catch((e) => { if (alive) useStore.getState().toastMsg(String(e)); });
-    void refreshVersionCatalog();
-    void refreshInstalledJava(() => alive).catch(() => { /* Displayed in Java settings. */ });
     return () => {
       alive = false;
     };
@@ -319,22 +323,6 @@ export default function App() {
 
   const animOn = animActive(mergeAnim(anim), reduce);
 
-  // Новости — лениво после первого кадра, сеть может быть недоступна.
-  useEffect(() => {
-    let alive = true;
-    void api
-      .getNews()
-      .then((news) => {
-        if (alive) useStore.getState().set({ news });
-      })
-      .catch((e) => {
-        if (alive) useStore.getState().toastMsg(String(e));
-      });
-    return () => {
-      alive = false;
-    };
-  }, []);
-
   // Для «Скрывать пустые профили» нужно знать число файлов контента в каждом профиле.
   const hideEmpty = useStore((s) => s.config.hideEmpty);
   const instances = useStore((s) => s.instances);
@@ -390,7 +378,8 @@ export default function App() {
       }
       const current = st.running[p.id];
       if (current === undefined || st.live[p.id] || !Number.isFinite(p.pct)) return;
-      st.set({ running: { ...st.running, [p.id]: Math.max(current, Math.min(100, p.pct)) } });
+      const pct = Math.min(100, p.pct);
+      if (pct > current) st.set({ running: { ...st.running, [p.id]: pct } });
     }));
     listen(onBenchSaveError(message => useStore.getState().toastMsg(message)));
     listen(onGameLog(p => {
@@ -413,6 +402,7 @@ export default function App() {
     listen(onGameExit(p => {
       if (hideOwners.delete(gameOwner(p))) reconcileWindow();
       if (!currentLaunchEvent(p.id, p.session)) return;
+      flushGameLogs();
       const st = useStore.getState();
       const running = { ...st.running };
       delete running[p.id];
@@ -470,14 +460,16 @@ export default function App() {
           </div>
         </div>
       ) : (
-        <Onboarding />
+        <Suspense fallback={<div className="screen hint" role="status">{translate(normLang(lang), 'Загрузка…')}</div>}>
+          <Onboarding />
+        </Suspense>
       )}
       <Toast />
       <AddAccountModal />
       <ConfirmModal />
-      <CrashModal />
+      {crashOpen && <Suspense fallback={null}><CrashModal /></Suspense>}
       <LauncherUpdateModal />
-      {onboarded && <ConsoleModal />}
+      {onboarded && consoleOpen && <Suspense fallback={null}><ConsoleModal /></Suspense>}
       {onboarded && <AccountMenu />}
       {onboarded && <LayoutEdit />}
       </>}

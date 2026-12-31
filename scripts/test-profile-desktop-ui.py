@@ -335,7 +335,10 @@ def latest_java_scan_wins_and_errors_are_distinct(browser):
       };
       h.install_java=()=>'/fixture/java-21/bin/java';
     """)
-    p.get_by_role('button',name='Русский',exact=False).click()
+    language = p.get_by_role('button',name='Русский',exact=False)
+    expect(language).to_be_visible()
+    assert p.evaluate("count('detect_javas')===0")
+    language.click()
     expect(p.get_by_role('status').filter(has_text='Ищу Java')).to_be_visible()
     empty=p.get_by_text('Java пока не найдена',exact=False)
     expect(empty).to_have_count(0)
