@@ -756,6 +756,10 @@ svg.nvi,.btn svg.nvi,.side-icon svg.nvi,.bottom-actions svg.nvi{fill:currentColo
 .con-line{white-space:pre-wrap;word-break:break-word;padding:1px 0}
 .con-line.warn{color:#e5c07b}
 .con-line.err{color:#ef7d6b}
+.game-console .con-line{min-height:1em}
+.game-console .con-line.warn{color:var(--warn,#d9a63a)}
+.game-console .con-line.err{color:var(--err,#d9503f)}
+.game-console .con-frame{cursor:pointer}
 .con-empty{height:100%;display:grid;place-items:center;color:#6b7785;font:13px Inter,system-ui,sans-serif;text-align:center}
 .con-foot{display:flex;justify-content:space-between;gap:10px;padding:7px 12px;border-top:1px solid var(--ln);font-size:11px;color:var(--onv);background:var(--sbg)}
 

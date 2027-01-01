@@ -394,8 +394,7 @@ impl Drop for GameSession {
     }
 }
 pub(crate) fn game_message(line:&str)->Option<&str> {
-    let (_,msg)=line.split_once("/INFO]")?;
-    let header=line.split_once("/INFO]")?.0;
+    let (header,msg)=line.split_once("/INFO]")?;
     let thread=header.rsplit('[').next()?;
     if !matches!(thread,"Server thread"|"Render thread"|"Client thread") {return None;}
     // Vanilla and common Forge log patterns. Do not interpret text inside chat messages.
@@ -407,7 +406,7 @@ pub(crate) fn game_message(line:&str)->Option<&str> {
 pub fn game_line(id:&str,generation:u64,line:&str) {
     let Some(msg)=game_message(line) else {return;};
     let close=matches!(msg.trim(),"Stopping server"|"Stopping integrated server"|"Stopping!");
-    let port=lan_line(line);
+    let port=lan_message_port(msg);
     if !close && port.is_none(){return;}
     // Capture the exact outstanding mapping while changing world identity.
     // A queued close must not erase a newly acknowledged share in this process.
@@ -435,8 +434,7 @@ pub async fn lan_port(id:&str)->Res<Option<u16>> { Ok(live_port(id)) }
 /// `Starting Minecraft server on *:54321` (выделенный сервер),
 /// `Started serving on 54321` (одиночная игра в других версиях),
 /// `Started on port 54321` (старые версии).
-fn lan_line(line: &str) -> Option<u16> {
-    let line=game_message(line)?;
+fn lan_message_port(line: &str) -> Option<u16> {
     for key in [
         "Published LAN server on port",
         "LAN server on port",
@@ -461,6 +459,10 @@ fn lan_line(line: &str) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lan_line(line: &str) -> Option<u16> {
+        game_message(line).and_then(lan_message_port)
+    }
 
     static GATEWAY_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 

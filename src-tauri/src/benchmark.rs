@@ -5,7 +5,7 @@
 //! отдельно и здесь не реализуется.
 //!
 //! Прогон: `start` (до запуска игры) → игра стартует обычным путём →
-//! `on_log` ловит маркер готовности → сэмплер пишет RAM/CPU раз в 2 с →
+//! `on_logs` ловит маркер готовности → сэмплер пишет RAM/CPU раз в 2 с →
 //! `finish` на game-exit сохраняет отчёт в `<instance>/benchmarks.json`.
 
 use crate::error::Res;
@@ -125,17 +125,20 @@ pub fn on_pid(id: &str, pid: u32) {
     }
 }
 
-/// Строка лога игры: ищем маркер готовности.
-pub fn on_log(id: &str, line: &str) {
+/// Ищем первый маркер готовности под одной блокировкой на порцию вывода.
+pub fn on_logs(id: &str, lines: &[impl AsRef<str>]) {
     let mut guard = RUN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(r) = guard.as_mut() {
         if r.id != id || r.loaded_ms.is_some() { return; }
         let Some(spawned) = r.spawned else { return; };
-        let ready = if r.world.is_some() {
-            world_ready(line)
-        } else {
-            !line.contains("[CHAT]") && LOAD_MARKERS.iter().any(|m| line.contains(m))
-        };
+        let ready = lines.iter().any(|line| {
+            let line = line.as_ref();
+            if r.world.is_some() {
+                world_ready(line)
+            } else {
+                !line.contains("[CHAT]") && LOAD_MARKERS.iter().any(|m| line.contains(m))
+            }
+        });
         if ready { r.loaded_ms = Some((spawned.elapsed().as_millis() as u64).max(1)); }
     }
 }
@@ -314,13 +317,12 @@ mod tests {
         assert!(start(id, Some("bench_world")).is_ok());
         assert!(start(id, None).is_err(), "повторный старт запрещён");
         on_pid(id, 42);
-        on_log(id, "[main/INFO]: Loading Minecraft");
+        on_logs(id, &["[main/INFO]: Loading Minecraft"]);
         std::thread::sleep(Duration::from_millis(2));
-        on_log(id, "[Render thread/INFO]: Sound engine started");
-        on_log(id, "[Render thread/INFO]: Sound engine started");
+        on_logs(id, &["[Render thread/INFO]: Sound engine started", "[Render thread/INFO]: Sound engine started"]);
 
         assert!(RUN.lock().unwrap().as_ref().unwrap().loaded_ms.is_none(), "sound engine is not world readiness");
-        on_log(id, "[Server thread/INFO] [minecraft/MinecraftServer]: Alex joined the game");
+        on_logs(id, &["unrelated", "[Server thread/INFO] [minecraft/MinecraftServer]: Alex joined the game", "later"]);
         let done = finish(id, "1.21.1", "fabric", 12);
         let run = done.unwrap().expect("run finished");
         assert_eq!(run.mc_version, "1.21.1");

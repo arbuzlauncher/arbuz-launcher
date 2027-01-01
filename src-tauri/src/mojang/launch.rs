@@ -17,6 +17,13 @@ pub struct GameLog {
     pub line: String,
 }
 
+#[derive(Clone, serde::Serialize)]
+struct GameLogBatch<'a> {
+    id: &'a str,
+    session: u64,
+    lines: &'a [String],
+}
+
 /// Процесс игры запущен. Отдельное событие: кнопка «Остановить» не должна
 /// зависеть от того, успела ли игра что-то написать в stdout.
 #[derive(Clone, serde::Serialize)]
@@ -49,6 +56,10 @@ mod session_event_tests {
         assert_eq!(
             to_value(GameLog { id: "profile".into(), session, line: "fixture".into() }).unwrap(),
             json!({"id":"profile", "session":42, "line":"fixture"}),
+        );
+        assert_eq!(
+            to_value(GameLogBatch { id: "profile", session: 42, lines: &["one".into(), "two".into()] }).unwrap(),
+            json!({"id":"profile", "session":42, "lines":["one", "two"]}),
         );
         assert_eq!(
             to_value(GameExit { id: "profile".into(), session, code: Some(0) }).unwrap(),
@@ -250,31 +261,49 @@ fn version_jvm_args(vj: &super::versions::VersionJson, feats: &HashMap<&str,bool
     list.iter().map(|arg| super::rules::subst(arg, vars)).collect()
 }
 
-/// Reads bounded byte lines. A non-UTF-8 JVM or mod must not discard all later diagnostics.
+/// Forward complete lines from each pipe read together. Never wait for more
+/// bytes to fill a batch: sparse output and the last lines before exit matter.
 async fn consume_game_lines<R: tokio::io::AsyncRead + Unpin>(
-    reader: R, mut on_line: impl FnMut(String),
+    mut reader: R, mut on_batch: impl FnMut(&mut [String]),
 ) -> std::io::Result<()> {
-    use tokio::io::AsyncBufReadExt;
-    const MAX: usize = 128 * 1024;
-    let mut reader = tokio::io::BufReader::new(reader);
+    use tokio::io::AsyncReadExt;
+    const MAX_LINE: usize = 128 * 1024;
+    const MAX_BATCH: usize = 128;
+    let mut buf = vec![0; 8192];
     let mut line = Vec::new();
     let mut truncated = false;
+    let mut batch = Vec::new();
     loop {
-        let buf = reader.fill_buf().await?;
-        if buf.is_empty() {
-            if !line.is_empty() || truncated { on_line(display_game_line(&line, truncated)); }
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            if !line.is_empty() || truncated {
+                on_batch(&mut [display_game_line(&line, truncated)]);
+            }
             return Ok(());
         }
-        let nl = buf.iter().position(|byte| *byte == b'\n');
-        let n = nl.unwrap_or(buf.len());
-        let keep = n.min(MAX - line.len());
-        line.extend_from_slice(&buf[..keep]);
-        truncated |= keep < n;
-        reader.consume(n + usize::from(nl.is_some()));
-        if nl.is_some() {
-            on_line(display_game_line(&line, truncated));
-            line.clear();
-            truncated = false;
+        for part in buf[..n].split_inclusive(|&byte| byte == b'\n') {
+            let ends = part.last() == Some(&b'\n');
+            let bytes = &part[..part.len() - usize::from(ends)];
+            if ends && line.is_empty() {
+                batch.push(display_game_line(bytes, false));
+            } else {
+                let keep = bytes.len().min(MAX_LINE - line.len());
+                line.extend_from_slice(&bytes[..keep]);
+                truncated |= keep < bytes.len();
+                if ends {
+                    batch.push(display_game_line(&line, truncated));
+                    line.clear();
+                    truncated = false;
+                }
+            }
+            if batch.len() == MAX_BATCH {
+                on_batch(&mut batch);
+                batch.clear();
+            }
+        }
+        if !batch.is_empty() {
+            on_batch(&mut batch);
+            batch.clear();
         }
     }
 }
@@ -1281,11 +1310,24 @@ async fn run(
                 let id = id.to_owned();
                 let secret = mask.clone();
                 readers.push(tokio::spawn(async move {
-                    let _ = consume_game_lines(pipe, |line| {
-                        crate::net::game_line(&id, lan_generation, &line);
-                        crate::benchmark::on_log(&id, &line);
-                        let line = if secret.is_empty() { line } else { line.replace(&secret, "***") };
-                        let _ = app.emit("game-log", GameLog { id: id.clone(), session, line });
+                    let _ = consume_game_lines(pipe, |lines| {
+                        crate::benchmark::on_logs(&id, lines);
+                        for line in lines.iter_mut() {
+                            crate::net::game_line(&id, lan_generation, line);
+                            if !secret.is_empty() && line.contains(&secret) {
+                                *line = line.replace(&secret, "***");
+                            }
+                        }
+                        if let Some(session) = session {
+                            let _ = app.emit("game-log", GameLogBatch { id: &id, session, lines });
+                        } else {
+                            // Keep the original payload for legacy sessionless launchers.
+                            for line in lines {
+                                let _ = app.emit("game-log", GameLog {
+                                    id: id.clone(), session, line: std::mem::take(line),
+                                });
+                            }
+                        }
                     }).await;
                 }));
             }
@@ -1654,16 +1696,55 @@ mod metadata_tests {
         assert_eq!(version_jvm_args(&version,&features,&vars,std::env::consts::ARCH), ["-Xfoo","-Djava.library.path=natives","-cp","a.jar:b.jar"]);
     }
     #[tokio::test]
+    async fn pipe_batches_keep_blank_lines_boundaries_and_partial_utf8_in_order() {
+        let long = "x".repeat(8191);
+        let mut input = format!("{long}🍉\r\n\n");
+        let mut expected = vec![format!("{long}🍉"), String::new()];
+        for i in 0..2500 {
+            expected.push(i.to_string());
+            input.push_str(&format!("{i}\n"));
+        }
+        input.push_str("last");
+        expected.push("last".into());
+        let mut actual = Vec::new();
+        let mut batches = 0;
+        consume_game_lines(input.as_bytes(), |batch| {
+            assert!((1..=128).contains(&batch.len()));
+            batches += 1;
+            actual.extend_from_slice(batch);
+        }).await.unwrap();
+        assert_eq!(actual, expected);
+        assert!(batches < 30, "got {batches} batches");
+    }
+
+    #[tokio::test]
+    async fn pipe_sends_a_single_complete_line_before_waiting_for_more_output() {
+        use tokio::io::AsyncWriteExt;
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            consume_game_lines(reader, |batch| tx.send(batch.to_vec()).unwrap()).await.unwrap();
+        });
+        writer.write_all(b"first\npartial").await.unwrap();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await.unwrap();
+        assert_eq!(first.unwrap(), ["first"]);
+        drop(writer);
+        task.await.unwrap();
+        assert_eq!(rx.recv().await.unwrap(), ["partial"]);
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
     async fn malformed_jvm_text_does_not_close_the_console() {
         let data = b"startup\r\n\xd2\xe5\xf1\xf2\n[LATER] Out of memory\n";
         let mut lines = Vec::new();
-        consume_game_lines(data.as_slice(), |line| lines.push(line)).await.unwrap();
+        consume_game_lines(data.as_slice(), |batch| lines.extend_from_slice(batch)).await.unwrap();
         assert_eq!(lines.len(),3);
         assert_eq!(lines[0], "startup");
         assert!(lines[1].contains('�'));
         assert_eq!(lines[2], "[LATER] Out of memory");
         let mut long = vec![b'x'; 200_000]; long.extend_from_slice(b"\ntail");
-        lines.clear(); consume_game_lines(long.as_slice(), |l| lines.push(l)).await.unwrap();
+        lines.clear(); consume_game_lines(long.as_slice(), |batch| lines.extend_from_slice(batch)).await.unwrap();
         assert_eq!(lines.len(),2); assert!(lines[0].ends_with('…')); assert_eq!(lines[1],"tail");
     }
     #[test]

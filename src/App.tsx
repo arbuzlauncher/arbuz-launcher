@@ -375,7 +375,7 @@ export default function App() {
     }));
     listen(onBenchSaveError(message => useStore.getState().toastMsg(message)));
     listen(onGameLog(p => {
-      if (currentLaunchEvent(p.id, p.session)) pushLog(p.id, p.line);
+      if (currentLaunchEvent(p.id, p.session)) pushLog(p.id, 'lines' in p ? p.lines : [p.line]);
     }));
     listen(onGameStart(p => {
       const st = useStore.getState();

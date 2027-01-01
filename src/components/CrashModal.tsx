@@ -1,3 +1,4 @@
+import { EMPTY_LOG, logTail, logText } from '../lib/log-buffer';
 // Окно падения игры: разбираем отчёт и показываем причину и виновника.
 import { useEffect, useState } from 'react';
 import { api, type AiDiagnosis, type CrashDiagnosis } from '../lib/api';
@@ -95,7 +96,7 @@ export function CrashModal() {
       if (st.crash !== crash) return;
       // Консоль лаунчера — это stdout/stderr процесса; в latest.log попадает
       // не всё, поэтому отдаём ИИ оба источника.
-      const consoleText = (st.logs[crash.id] ?? []).slice(-600).join('\n');
+      const consoleText = logText(logTail(st.logs[crash.id] ?? EMPTY_LOG, 600));
       const result = await api.aiDiagnoseCrash(crash.id, st.config.lang, consoleText, provider, baseUrl);
       if (useStore.getState().crash === crash) setAi(result);
     } catch (e) {

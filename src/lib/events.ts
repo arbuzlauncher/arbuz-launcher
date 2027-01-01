@@ -6,11 +6,9 @@ export interface ProgressPayload {
   pct: number;
 }
 
-export interface GameLogPayload {
-  id: string;
-  session?: number | null;
-  line: string;
-}
+export type GameLogPayload = { id: string; session?: number | null } & (
+  { line: string } | { lines: string[] }
+);
 
 export interface GameExitPayload {
   id: string;

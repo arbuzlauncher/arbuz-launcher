@@ -1,3 +1,4 @@
+import { appendLog, EMPTY_LOG, MAX_LOG_LINES, type GameLog } from './lib/log-buffer';
 import { flushAccountWrites } from './lib/accountWrites';
 import { useEffect, useMemo } from 'react';
 import { create } from 'zustand';
@@ -115,8 +116,8 @@ export interface StoreState {
   /** id -> игра запущена (процесс стартовал). */
   live: Record<string, boolean>;
   /** id -> строки лога (максимум 2000). */
-  logs: Record<string, string[]>;
-  previousLogs: Record<string, string[]>;
+  logs: Record<string, GameLog>;
+  previousLogs: Record<string, GameLog>;
   gameDirBusy: Record<string, boolean>;
   /** id профиля, чья консоль открыта. */
   console: string | null;
@@ -521,20 +522,18 @@ export function answerConfirm(ok: boolean): void {
   req.resolve(ok);
 }
 
-/** Максимальное число хранимых строк лога на один профиль. */
-const MAX_LOG_LINES = 2000;
-
 const pendingGameLogs = new Map<string, string[]>();
 let gameLogTimer: number | undefined;
 
 /** Keep IPC bursts out of the render loop, even when the window is hidden. */
-export function pushLog(id: string, line: string): void {
+export function pushLog(id: string, lines: string[]): void {
+  if (!lines.length) return;
   let batch = pendingGameLogs.get(id);
   if (!batch) {
     batch = [];
     pendingGameLogs.set(id, batch);
   }
-  batch.push(line);
+  for (const line of lines) batch.push(line);
   if (batch.length >= MAX_LOG_LINES) flushGameLogs();
   else gameLogTimer ??= window.setTimeout(flushGameLogs, 32);
 }
@@ -546,9 +545,7 @@ export function flushGameLogs(): void {
   const st = useStore.getState();
   const logs = { ...st.logs };
   for (const [id, batch] of pendingGameLogs) {
-    const prev = logs[id] ?? [];
-    const keep = MAX_LOG_LINES - batch.length;
-    logs[id] = [...prev.slice(Math.max(0, prev.length - keep)), ...batch];
+    logs[id] = appendLog(logs[id] ?? EMPTY_LOG, batch);
   }
   pendingGameLogs.clear();
   st.set({ logs });
@@ -557,7 +554,7 @@ export function flushGameLogs(): void {
 export function clearGameLog(id: string): void {
   pendingGameLogs.delete(id);
   const st = useStore.getState();
-  if (st.logs[id]?.length) st.set({ logs: { ...st.logs, [id]: [] } });
+  if (st.logs[id]?.length) st.set({ logs: { ...st.logs, [id]: EMPTY_LOG } });
 }
 
 /** Текущий выбранный профиль (или первый). */

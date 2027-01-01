@@ -843,30 +843,37 @@ pub async fn open_instance_folder(app: AppHandle, id: String) -> Res<()> {
 pub async fn read_game_log(id: String, tail: Option<usize>) -> Res<Vec<String>> {
     paths::validate_instance_id(&id)?;
     let path = paths::instance_minecraft_dir(&id).join("logs").join("latest.log");
-    use tokio::io::{AsyncReadExt, AsyncSeekExt};
-    let mut file = match tokio::fs::File::open(&path).await {
-        Ok(f) => f,
+    let limit = tail.unwrap_or(1200).clamp(50, 5000);
+    let out = match tokio::task::spawn_blocking(move || log_tail(&path, limit)).await? {
+        Ok(lines) => lines,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     };
-    const MAX_BYTES: u64 = 512 * 1024;
-    let offset = file.metadata().await?.len().saturating_sub(MAX_BYTES);
-    file.seek(std::io::SeekFrom::Start(offset.saturating_sub(1))).await?;
-    let mut bytes=Vec::new();
-    file.take(MAX_BYTES + 1).read_to_end(&mut bytes).await?;
-    let start = if offset == 0 { 0 } else { bytes.iter().position(|&b| b == b'\n').map_or(bytes.len(), |i|i+1) };
-    let text=String::from_utf8_lossy(&bytes[start..]);
-    let limit = tail.unwrap_or(1200).clamp(50, 5000);
-    let lines: Vec<&str> = text.lines().collect();
-    let start = lines.len().saturating_sub(limit);
-    let out: Vec<String> = lines[start..]
-        .iter()
-        .map(|l| l.trim_end_matches('\r').to_string())
-        .collect();
     crate::plugins::hook(
         "game.log.read",
         serde_json::json!({ "id": id, "lines": out.len() }),
     );
+    Ok(out)
+}
+
+fn log_tail(path: &std::path::Path, limit: usize) -> std::io::Result<Vec<String>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    const MAX_BYTES: u64 = 512 * 1024;
+    let size = file.metadata()?.len();
+    let offset = size.saturating_sub(MAX_BYTES);
+    // Include a preceding byte to distinguish a full first line from a fragment.
+    if offset > 1 { file.seek(SeekFrom::Start(offset - 1))?; }
+    let mut bytes = Vec::with_capacity(size.min(MAX_BYTES + 1) as usize);
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    let start = if offset == 0 { 0 } else {
+        bytes.iter().position(|&b| b == b'\n').map_or(bytes.len(), |i| i + 1)
+    };
+    let text = String::from_utf8_lossy(&bytes[start..]);
+    let mut out: Vec<String> = text.lines().rev().take(limit)
+        .map(|l| l.trim_end_matches('\r').to_string())
+        .collect();
+    out.reverse();
     Ok(out)
 }
 
@@ -1004,6 +1011,18 @@ mod profile_patch_tests {
 #[cfg(test)]
 mod profile_log_tests {
     use super::*;
+    #[test]
+    fn bounded_tail_keeps_blank_lines_and_final_unterminated_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("latest.log");
+        std::fs::write(&path, b"").unwrap();
+        assert!(log_tail(&path, 3).unwrap().is_empty());
+        std::fs::write(&path, b"skip\r\nfirst\r\n\r\nlast\xff").unwrap();
+        assert_eq!(log_tail(&path, 3).unwrap(), ["first", "", "last�"]);
+        std::fs::write(&path, b"skip\nfirst\n\nlast\n").unwrap();
+        assert_eq!(log_tail(&path, 3).unwrap(), ["first", "", "last"]);
+    }
+
     #[tokio::test]
     async fn command_reads_last_line_after_split_unicode() {
         let id=uuid::Uuid::new_v4().simple().to_string();

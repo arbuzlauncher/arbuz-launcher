@@ -3,26 +3,17 @@
 // Умная консоль (Б2): фильтры INFO/WARN/ERROR, поиск, подсветка ошибок,
 // копирование выбранного/всего. Клик по строке стектрейса показывает,
 // какому модулю принадлежит класс (индекс классов из jar-ов mods/).
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../lib/api';
 import { useDialogFocus } from '../lib/dialog-focus';
-import { gameLogLevel } from '../lib/game-log';
+import { appendLog, EMPTY_LOG, logText } from '../lib/log-buffer';
+import { LogLines, useLogFilter, type Level } from './LogLines';
 import { isRunning } from '../lib/launch';
 import { MonitorPanel } from './GameMonitor';
 import { useT } from '../lib/i18n';
-import { useStore } from '../store';
+import { flushGameLogs, useStore } from '../store';
 
-/** Стабильная ссылка: селектор не должен возвращать новый массив на каждый вызов. */
-const EMPTY_LINES: string[] = [];
-
-type Level = 'all' | 'info' | 'warn' | 'error';
-
-/** Класс из строки стектрейса `at com.example.Foo.bar(Foo.java:1)`. */
-function classOf(line: string): string | null {
-  // The capture ends before the method. Java 9+ can prefix a frame with
-  // a module or class-loader name (for example app//com.example.Foo.run).
-  return /\bat\s+(?:[^\s(]*\/)?([\p{L}\p{M}\p{N}.$_]+)\.[\p{L}\p{M}\p{N}$_<>]+\(/u.exec(line)?.[1] ?? null;
-}
+const ConsoleMonitor = memo(MonitorPanel);
 
 export function ConsoleModal() {
   const id = useStore((s) => s.console);
@@ -31,7 +22,7 @@ export function ConsoleModal() {
 }
 
 function GameConsole({ id }: { id: string }) {
-  const lines = useStore(s => s.logs[id] ?? EMPTY_LINES);
+  const lines = useStore(s => s.logs[id] ?? EMPTY_LOG);
   const live = useStore(s => s.live[id] === true);
   const active = useStore(s => isRunning(s, id));
   const t = useT();
@@ -48,7 +39,7 @@ function GameConsole({ id }: { id: string }) {
     setOwner(null);
   };
   useEffect(() => () => { ownerRequest.current++; }, []);
-  const [fileLines, setFileLines] = useState<string[]>([]);
+  const [fileLines, setFileLines] = useState(EMPTY_LOG);
   const [loading, setLoading] = useState(false);
 
   // После перезапуска лаунчера живых строк нет — показываем latest.log.
@@ -57,13 +48,13 @@ function GameConsole({ id }: { id: string }) {
     setLoading(true);
     void api
       .readGameLog(id)
-      .then(setFileLines)
+      .then(lines => setFileLines(appendLog(EMPTY_LOG, lines, Infinity)))
       .catch((e) => useStore.getState().toastMsg(String(e)))
       .finally(() => setLoading(false));
   };
 
   useEffect(() => {
-    setFileLines([]);
+    setFileLines(EMPTY_LOG);
     setOwner(null);
     if (!id) return;
     if ((useStore.getState().logs[id]?.length ?? 0) === 0) loadFile();
@@ -87,29 +78,16 @@ function GameConsole({ id }: { id: string }) {
     if (el) el.scrollTop = el.scrollHeight;
   }, [all]);
 
-  const shown = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return all.filter((l) => {
-      if (level !== 'all' && gameLogLevel(l) !== level) return false;
-      if (q && !l.toLowerCase().includes(q)) return false;
-      return true;
-    });
-  }, [all, level, search]);
-
-  const counts = useMemo(() => {
-    let warn = 0;
-    let error = 0;
-    for (const l of all) {
-      const lv = gameLogLevel(l);
-      if (lv === 'warn') warn += 1;
-      else if (lv === 'error') error += 1;
-    }
-    return { warn, error };
-  }, [all]);
+  const filter = useLogFilter(search, level);
+  const counts = useMemo(() => filter(all), [filter, all]);
+  const { shown } = counts;
 
   const copyAll = () => {
+    flushGameLogs();
+    const latest = useStore.getState().logs[id] ?? EMPTY_LOG;
+    const current = active || latest.length ? latest : fileLines;
     void navigator.clipboard
-      .writeText(shown.join('\n'))
+      .writeText(logText(current === all ? shown : filter(current).shown))
       .then(() => useStore.getState().toastMsg(t('Скопировано')))
       .catch((e) => useStore.getState().toastMsg(String(e)));
   };
@@ -126,7 +104,7 @@ function GameConsole({ id }: { id: string }) {
       .catch((e) => useStore.getState().toastMsg(String(e)));
   };
 
-  const inspectClass = (cls: string) => {
+  const inspectClass = useCallback((cls: string) => {
     const request = ++ownerRequest.current;
     setOwner({ cls, text: t('Ищу, какому модулю принадлежит класс…') });
     void api
@@ -143,7 +121,7 @@ function GameConsole({ id }: { id: string }) {
       .catch((e) => {
         if (request === ownerRequest.current) setOwner({ cls, text: String(e) });
       });
-  };
+  }, [id, t]);
 
   return (
     <div
@@ -214,7 +192,7 @@ function GameConsole({ id }: { id: string }) {
               {t('Копировать всё')}
             </button>
           </div>
-          <MonitorPanel id={id} />
+          <ConsoleMonitor id={id} />
           {owner && (
             <div className="row" style={{ padding: '6px 14px', background: 'var(--s1, #212225)' }}>
               <span className="hint" style={{ fontFamily: 'ui-monospace,monospace' }}>{owner.cls}</span>
@@ -237,29 +215,7 @@ function GameConsole({ id }: { id: string }) {
                     : t('Ничего не найдено')}
               </div>
             )}
-            {shown.map((l, i) => {
-              const lv = gameLogLevel(l);
-              const cls = classOf(l);
-              return (
-                <div
-                  key={i}
-                  className={'con-line' + (cls ? ' con-frame' : '')}
-                  style={{
-                    color:
-                      lv === 'error'
-                        ? 'var(--err, #d9503f)'
-                        : lv === 'warn'
-                          ? 'var(--warn, #d9a63a)'
-                          : undefined,
-                    cursor: cls ? 'pointer' : undefined,
-                    minHeight: '1em',
-                  }}
-                  onClick={cls ? () => inspectClass(cls) : undefined}
-                >
-                  {l || ' '}
-                </div>
-              );
-            })}
+            <LogLines log={shown} inspect={inspectClass} />
           </pre>
         </div>
       </div>

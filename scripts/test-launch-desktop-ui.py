@@ -271,6 +271,46 @@ def console_recognizes_log_format(browser):
     p.close()
 
 
+def live_blocks_survive_rollover_and_copy_the_pending_filtered_tail(browser):
+    p = mount(browser, launch_controls())
+    d = active_console(p)
+    p.evaluate("""() => {
+        window.batch = lines => fire('game-log', {id:'a', session:active.a.session, lines});
+        for (let first = 0; first < 2000; first += 100) {
+            batch(Array.from({length:100}, (_, i) => {
+                const n = first + i;
+                return (n % 100 === 0 ? '[ERROR]' : '[INFO]') + ' line ' + n;
+            }));
+        }
+    }""")
+    rows = d.locator('.con-line')
+    expect(rows).to_have_count(2000)
+    expect(d.get_by_text('ошибок: 20', exact=True)).to_be_visible()
+    p.evaluate("""() => {
+        const rows = document.querySelectorAll('.game-console .con-line');
+        window.keptRow = rows[900];
+        window.keptFirst = rows[75];
+        batch(Array.from({length:75}, (_, i) => '[INFO] new ' + i));
+        fire('game-log', {id:'a', session:active.a.session - 1, lines:['[ERROR] stale batch']});
+    }""")
+    expect(rows.last).to_have_text('[INFO] new 74')
+    expect(rows.first).to_have_text('[INFO] line 75')
+    expect(d.get_by_text('ошибок: 19', exact=True)).to_be_visible()
+    assert p.evaluate("keptRow.isConnected && keptRow.textContent === '[ERROR] line 900'")
+    assert p.evaluate("keptFirst === document.querySelector('.game-console .con-line')")
+    btn(d, 'Ошибки').click()
+    d.get_by_role('textbox', name='Поиск по логу').fill('LINE 9')
+    expect(rows).to_have_count(1)
+    p.evaluate("""() => {
+        batch(['[ERROR] line 9000', '[WARN] line 9001', '[ERROR] unrelated']);
+        [...document.querySelectorAll('.game-console button')].find(
+            b => b.textContent.trim() === 'Копировать всё').click();
+    }""")
+    assert p.evaluate("copied") == "[ERROR] line 900\n[ERROR] line 9000"
+    expect(rows).to_have_count(2)
+    p.close()
+
+
 def menu_dismisses_escape_and_blur(browser):
     p=mount(browser,'')
     btn(p,'Установки').click()
@@ -496,7 +536,8 @@ if __name__=='__main__':
         browser=pw.chromium.launch(executable_path=os.environ.get('FRONTEND_CHROMIUM'))
         for test in (launch_feedback,hide_releases_last_owner,directory_preserves_edits,recovered_catalog_local_only,
                      console_separates_sessions, console_batches_bursts_without_losing_the_tail_or_replaying_cleared_lines,
-                     console_recognizes_log_format,menu_dismisses_escape_and_blur,
+                     console_recognizes_log_format, live_blocks_survive_rollover_and_copy_the_pending_filtered_tail,
+                     menu_dismisses_escape_and_blur,
                      auto_console_focus_keeps_stop_in_background, stack_frames_pass_binary_class_to_ipc,
                      late_stack_lookup_cannot_replace_or_reopen_selection, quick_profile_picker_focus_and_escape,
                      console_actions_fit_minimum_width_in_both_languages, log_refresh_selects_the_file_and_retains_stdout,

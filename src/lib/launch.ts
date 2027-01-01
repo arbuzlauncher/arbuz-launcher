@@ -1,5 +1,6 @@
 // Запуск и остановка профилей игры.
 import { api } from "./api";
+import { EMPTY_LOG } from "./log-buffer";
 import { flushAccountWrites, hasPendingAccountWrites } from "./accountWrites";
 import { t } from "./i18n";
 import { askConfirm, flushGameLogs, flushInstance, flushLaunchConfig, hasPendingInstanceWrites, hasPendingLaunchConfig, useStore } from "../store";
@@ -112,7 +113,7 @@ async function launch(
   st.set({
     running: { ...st.running, [id]: 0 },
     launchSessions: { ...st.launchSessions, [id]: attempt.session },
-    logs: { ...st.logs, [id]: [] },
+    logs: { ...st.logs, [id]: EMPTY_LOG },
     previousLogs: completed?.length ? { ...st.previousLogs, [id]: completed } : st.previousLogs,
   });
   let reserved = false;

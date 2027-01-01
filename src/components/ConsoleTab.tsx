@@ -3,26 +3,18 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, type Instance } from '../lib/api';
 import { useT } from '../lib/i18n';
-import { gameLogLevel } from '../lib/game-log';
+import { appendLog, EMPTY_LOG, logText, type GameLog } from '../lib/log-buffer';
+import { LogLines, useLogFilter } from './LogLines';
 import { LaunchStatus } from './LaunchStatus';
 import { isRunning, playInstance } from '../lib/launch';
 import { clearGameLog, flushGameLogs, useStore } from '../store';
 
-/** Стабильная ссылка: селектор не должен возвращать новый массив на каждый вызов. */
-const EMPTY_LINES: string[] = [];
-/** Больше в один экран не рендерим: лог всё равно прокручивается к концу. */
 const MAX_SHOWN = 1200;
-
-/** Подсветка: ошибки — красным, предупреждения — жёлтым. */
-function lineClass(line: string): string {
-  const level = gameLogLevel(line);
-  return 'con-line' + (level === 'info' ? '' : level === 'warn' ? ' warn' : ' err');
-}
 
 export function ConsoleTab({ inst }: { inst: Instance }) {
   const t = useT();
-  const liveLines = useStore((st) => st.logs[inst.id] ?? EMPTY_LINES);
-  const previousLines = useStore(st => st.previousLogs[inst.id] ?? EMPTY_LINES);
+  const liveLines = useStore((st) => st.logs[inst.id] ?? EMPTY_LOG);
+  const previousLines = useStore(st => st.previousLogs[inst.id] ?? EMPTY_LOG);
   const session = useStore(s => s.launchSessions[inst.id]);
   const stopping = useStore(s => s.stopping[inst.id]);
   const live = useStore(s => s.live[inst.id] === true);
@@ -31,7 +23,7 @@ export function ConsoleTab({ inst }: { inst: Instance }) {
 
   const [q, setQ] = useState('');
   const [follow, setFollow] = useState(true);
-  const [fileLog, setFileLog] = useState<{ id: string; session?: number; lines: string[] } | null>(null);
+  const [fileLog, setFileLog] = useState<{ id: string; session?: number; lines: GameLog } | null>(null);
   const [loading, setLoading] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
 
@@ -42,7 +34,7 @@ export function ConsoleTab({ inst }: { inst: Instance }) {
     void api
       .readGameLog(inst.id)
       .then((list) => {
-        if (request === revision.current) setFileLog({ id: inst.id, session, lines: list });
+        if (request === revision.current) setFileLog({ id: inst.id, session, lines: appendLog(EMPTY_LOG, list, Infinity) });
       })
       .catch((e) => { if (request === revision.current) useStore.getState().toastMsg(String(e)); })
       .finally(() => { if (request === revision.current) setLoading(false); });
@@ -64,11 +56,8 @@ export function ConsoleTab({ inst }: { inst: Instance }) {
   const fromFile = currentFile !== null;
   const lines = currentFile?.lines ?? liveLines;
 
-  const shown = useMemo(() => {
-    const needle = q.trim().toLowerCase();
-    const list = needle ? lines.filter((l) => l.toLowerCase().includes(needle)) : lines;
-    return list.slice(-MAX_SHOWN);
-  }, [lines, q]);
+  const filter = useLogFilter(q, 'all', MAX_SHOWN);
+  const shown = useMemo(() => filter(lines).shown, [lines, filter]);
 
   // Автопрокрутка: пока пользователь не ушёл вверх по логу.
   useEffect(() => {
@@ -84,9 +73,9 @@ export function ConsoleTab({ inst }: { inst: Instance }) {
     if (bottom !== follow) setFollow(bottom);
   };
 
-  const copy = (source?: string[]) => {
+  const copy = (source?: GameLog) => {
     if (!source && !currentFile) flushGameLogs();
-    const text = (source ?? currentFile?.lines ?? useStore.getState().logs[inst.id] ?? EMPTY_LINES).join('\n');
+    const text = logText(source ?? currentFile?.lines ?? useStore.getState().logs[inst.id] ?? EMPTY_LOG);
     void navigator.clipboard
       .writeText(text)
       .then(() => useStore.getState().toastMsg(t('Лог скопирован')))
@@ -96,7 +85,7 @@ export function ConsoleTab({ inst }: { inst: Instance }) {
   const clear = () => {
     ++revision.current;
     setLoading(false);
-    if (currentFile) setFileLog({ ...currentFile, lines: [] });
+    if (currentFile) setFileLog({ ...currentFile, lines: EMPTY_LOG });
     else clearGameLog(inst.id);
     useStore.getState().toastMsg(t('Консоль очищена'));
   };
@@ -188,11 +177,7 @@ export function ConsoleTab({ inst }: { inst: Instance }) {
                   : t('Логов пока нет — запустите игру.')}
             </div>
           ) : (
-            shown.map((line, i) => (
-              <div className={lineClass(line)} key={i}>
-                {line || ' '}
-              </div>
-            ))
+            <LogLines log={shown} />
           )}
         </div>
 
