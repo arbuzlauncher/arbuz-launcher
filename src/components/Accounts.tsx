@@ -1,3 +1,4 @@
+import { useShallow } from 'zustand/react/shallow';
 import { AccountListNotice } from './AccountListNotice';
 import { removeSavedAccount, selectAccount } from '../lib/accountSelection';
 import { useEffect, useState } from 'react';
@@ -8,9 +9,14 @@ import { askConfirm, useStore } from '../store';
 import { Avatar } from './Controls';
 
 export function Accounts() {
-  const s = useStore();
+  const s = useStore(useShallow(s => ({
+    accounts: s.accounts,
+    activeId: s.config.activeAccount,
+    set: s.set,
+    skins: s.skins,
+  })));
   const t = useT();
-  const activeId = s.config.activeAccount;
+  const activeId = s.activeId;
   const [status, setStatus] = useState<Record<string, AccountStatus | 'checking'>>({});
   const accounts = s.accounts;
   const [revision, retryStatus] = useState(0);

@@ -72,13 +72,12 @@ const AI_PROVIDERS: {
 
 /** Настройки ИИ: провайдер, ключ, модель и лимит ИИ-сборки. */
 export function AiSettings() {
-  const s = useStore();
   const t = useT();
-  const c = s.config;
+  const c = useStore(s => s.config);
   const [aiModels, setAiModels] = useState<string[]>([]);
   const [aiBusy, setAiBusy] = useState(false);
   const aiProvider = AI_PROVIDERS.find((p) => p.id === c.aiProvider) ?? AI_PROVIDERS[0];
-  const set = (patch: Partial<Config>) => s.setConfig({ ...useStore.getState().config, ...patch });
+  const set = (patch: Partial<Config>) => useStore.getState().setConfig({ ...useStore.getState().config, ...patch });
 
   // Список моделей провайдера: грузится при открытии настроек и после смены провайдера.
   const loadAiModels = async (): Promise<string[]> => {

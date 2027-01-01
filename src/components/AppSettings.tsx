@@ -1,3 +1,4 @@
+import { useShallow } from 'zustand/react/shallow';
 import { useEffect, useState, type CSSProperties } from 'react';
 import { convertFileSrc } from '@tauri-apps/api/core';
 import { open, save } from '@tauri-apps/plugin-dialog';
@@ -27,7 +28,17 @@ const TOGGLES: [ToggleKey, string][] = [
 ];
 
 export function AppSettings() {
-  const s = useStore();
+  const s = useStore(useShallow(s => ({
+    config: s.config,
+    configFileBusy: s.configFileBusy,
+    configSaveError: s.configSaveError,
+    dataRoot: s.dataRoot,
+    javaListError: s.javaListError,
+    javaListStatus: s.javaListStatus,
+    javas: s.javas,
+    setConfig: s.setConfig,
+    toastMsg: s.toastMsg,
+  })));
   const t = useT();
   const c = s.config;
   useInstalledJava();

@@ -8,9 +8,8 @@ import { LanShare } from './LanShare';
 /** Вкладка «Co-op»: игра с друзьями по коду (P2P) или через роутер. */
 export function CoopTab() {
   const t = useT();
-  const s = useStore();
-  const monet = monetLike(effectiveStyle(s));
-  const inst = curInstance(s);
+  const monet = monetLike(useStore(effectiveStyle));
+  const inst = useStore(curInstance);
 
   return (
     <div style={{ maxWidth: 780, margin: '0 auto', padding: '26px 30px' }}>

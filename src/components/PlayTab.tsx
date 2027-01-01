@@ -1,3 +1,4 @@
+import { useShallow } from 'zustand/react/shallow';
 import { memo, useEffect, useMemo, useState, type CSSProperties } from 'react';
 import { art, artCols, pi } from '../lib/art';
 import type { Instance } from '../lib/api';
@@ -18,11 +19,21 @@ function dayKey(d: Date): string {
 }
 
 export const PlayTab = memo(function PlayTab({ inst }: { inst: Instance }) {
-  const s = useStore();
+  const s = useStore(useShallow(s => ({
+    content: s.content,
+    dataRoot: s.dataRoot,
+    iconBust: s.iconBust,
+    instances: s.instances,
+    skins: s.skins,
+    toastMsg: s.toastMsg,
+    versions: s.versions,
+    worlds: s.worlds,
+  })));
   useVersionCatalog();
   const t = useT();
   const theme = useArtTheme();
-  const acc = curAccount(s);
+  const acc = useStore(curAccount);
+  const live = useStore(s => s.live[inst.id] === true);
   const skin = acc ? s.skins[acc.id] : null;
   const [customOpen, setCustomOpen] = useState(false);
   const k = Math.max(0, s.instances.indexOf(inst));
@@ -58,7 +69,7 @@ export const PlayTab = memo(function PlayTab({ inst }: { inst: Instance }) {
     return () => {
       alive = false;
     };
-  }, [inst.id, s.live[inst.id]]);
+  }, [inst.id, live]);
 
   // Плитка «Последний мир»: бэкенд уже отсортировал миры по свежести.
   const lastWorld = s.worlds.find(w => !w.recoveryRequired && !w.metadataUnreadable) ?? null;
@@ -70,9 +81,8 @@ export const PlayTab = memo(function PlayTab({ inst }: { inst: Instance }) {
 
   // «Остановить» показываем только когда процесс игры реально стартовал.
   // Во время скачивания кнопка показывает прогресс (как в макете, pbH).
-  const live = s.live[inst.id] === true;
-  const pct = s.running[inst.id];
-  const running = isRunning(s, inst.id);
+  const pct = useStore(s => s.running[inst.id]);
+  const running = useStore(s => isRunning(s, inst.id));
 
   const openFolder = async () => {
     try {

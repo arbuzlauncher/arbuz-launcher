@@ -3,6 +3,7 @@
 // Показывается, пока в конфиге `onboarded = false` (см. state::load_config:
 // флаг сбрасывается, когда файла config.json ещё нет). Первый экран — всегда
 // на английском: язык пользователь выбирает прямо здесь.
+import { useShallow } from 'zustand/react/shallow';
 import { useEffect, useState, type CSSProperties, type ReactNode } from 'react';
 import { convertFileSrc } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
@@ -57,7 +58,14 @@ const KIND_ICON: Record<'ms' | 'ely' | 'off' | 'lsk', ReactNode> = {
 
 export function Onboarding() {
   const t = useT();
-  const s = useStore();
+  const s = useStore(useShallow(s => ({
+    accounts: s.accounts,
+    config: s.config,
+    dataRoot: s.dataRoot,
+    javaListError: s.javaListError,
+    javaListStatus: s.javaListStatus,
+    javas: s.javas,
+  })));
   const c = s.config;
   const [i, setI] = useState(0);
   const [javaBusy, setJavaBusy] = useState<number | null>(null);

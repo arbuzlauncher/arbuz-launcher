@@ -29,7 +29,7 @@ const AI_ASSESSMENT: Record<string, string> = {
 };
 
 export function ScannerTab({ inst }: { inst: Instance }) {
-  const s = useStore();
+  const config = useStore(s => s.config);
   const t = useT();
   const [reports, setReports] = useState<ModReport[] | null>(null);
   const scanSeq = useRef(0);
@@ -40,8 +40,8 @@ export function ScannerTab({ inst }: { inst: Instance }) {
   const [openFile, setOpenFile] = useState<string | null>(null);
   const [aiNotes, setAiNotes] = useState<Record<string, AiNote | null>>({});
 
-  const enabled = s.config.scannerEnabled;
-  const mode = inst.scannerMode || s.config.scannerMode || 'normal';
+  const enabled = config.scannerEnabled;
+  const mode = inst.scannerMode || config.scannerMode || 'normal';
   const upd = (patch: InstancePatch) => saveInstance(inst.id, patch);
 
   const rescan = useCallback(async () => {
@@ -167,7 +167,7 @@ export function ScannerTab({ inst }: { inst: Instance }) {
         <Toggle
           label={t('Сканер модов')}
           on={enabled}
-          onClick={() => useStore.getState().setConfig({ ...s.config, scannerEnabled: !enabled })}
+          onClick={() => useStore.getState().setConfig({ ...useStore.getState().config, scannerEnabled: !enabled })}
         />
       </div>
 
@@ -309,7 +309,7 @@ export function ScannerTab({ inst }: { inst: Instance }) {
                     </div>
                   ))}
                   <div className="row g8" style={{ marginTop: 10, flexWrap: 'wrap' }}>
-                    {r.level !== 'ok' && !r.unverified && !r.originReviewOnly && s.config.aiScanner && (
+                    {r.level !== 'ok' && !r.unverified && !r.originReviewOnly && config.aiScanner && (
                       <button
                         className="btn sm"
                         disabled={aiNotes[r.sha256] === null}

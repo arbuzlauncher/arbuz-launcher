@@ -28,10 +28,10 @@ const PRESETS: [string, string, string[]][] = [
 const EMPTY: SyncSettings = { master: '', keys: [], serversDat: false };
 
 export function SyncTab({ inst }: { inst: Instance }) {
-  const s = useStore();
+  const instances = useStore(s => s.instances);
   const t = useT();
-  const sync = s.config.sync ?? EMPTY;
-  const masterAvailable = sync.master !== '' && s.instances.some(i => i.id === sync.master);
+  const sync = useStore(s => s.config.sync) ?? EMPTY;
+  const masterAvailable = sync.master !== '' && instances.some(i => i.id === sync.master);
   const unavailable = sync.master !== '' && !masterAvailable;
   const [loaded, setOptions] = useState<{master:string; keys: Record<string,string>} | {master:string; error:string} | null>(null);
   const [attempt, retry] = useState(0);
@@ -93,7 +93,7 @@ export function SyncTab({ inst }: { inst: Instance }) {
       >
         <option value="">{t('Не выбран')}</option>
         {unavailable && <option value={sync.master} disabled>{t('Главный профиль недоступен')}</option>}
-        {s.instances.map((i) => (
+        {instances.map((i) => (
           <option key={i.id} value={i.id}>
             {i.name}
           </option>

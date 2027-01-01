@@ -1,6 +1,7 @@
 // Вкладка «Бенчмарк» (Б5): честные метрики сборки — время загрузки до
 // меню/мира и потребление RAM/CPU за сессию. FPS не измеряем: из процесса
 // игры его не достать, нужен мод (вариант предложен отдельно).
+import { useShallow } from 'zustand/react/shallow';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, type BenchRun, type Instance } from '../lib/api';
 import { onBenchDone } from '../lib/events';
@@ -20,14 +21,19 @@ const fmtMs = (ms: number): string =>
 const fmtMb = (mb: number): string => (mb >= 1024 ? `${(mb / 1024).toFixed(1)} ГБ` : `${mb} МБ`);
 
 export function BenchTab({ inst }: { inst: Instance }) {
-  const s = useStore();
+  const s = useStore(useShallow(s => ({
+    sel: s.sel,
+    worlds: s.worlds,
+    worldsError: s.worldsError,
+    worldsLoading: s.worldsLoading,
+  })));
   const t = useT();
   const [runs, setRuns] = useState<BenchRun[] | null>(null);
   const [historyError, setHistoryError] = useState('');
   const historyRequest = useRef(0);
   const [world, setWorld] = useState<string>('');
   const [busy, setBusy] = useState(false);
-  const running = isRunning(s, inst.id);
+  const running = useStore(s => isRunning(s, inst.id));
   const worlds = s.sel === inst.id ? s.worlds : [];
 
   useEffect(() => {

@@ -1,4 +1,5 @@
 // Маленькое окно создания профиля: имя и выбор версии (релиз/снапшот/любая).
+import { useShallow } from 'zustand/react/shallow';
 import { useRef, useState } from 'react';
 import { useDialogFocus } from '../lib/dialog-focus';
 import { createPortal } from 'react-dom';
@@ -10,7 +11,12 @@ import { useVersionCatalog, refreshVersionCatalog, saveInstance, useStore } from
 
 export function NewProfileModal({ open, onClose }: { open: boolean; onClose: () => void }) {
   const t = useT();
-  const s = useStore();
+  const s = useStore(useShallow(s => ({
+    instances: s.instances,
+    versionCatalog: s.versionCatalog,
+    versionCatalogError: s.versionCatalogError,
+    versions: s.versions,
+  })));
   useVersionCatalog(open);
   const [name, setName] = useState('');
   const [version, setVersion] = useState('');
