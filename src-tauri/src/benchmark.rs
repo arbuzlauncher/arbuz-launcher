@@ -13,14 +13,67 @@ use crate::paths;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// Один сэмпл ресурсов: RAM МБ, CPU %.
 #[derive(Clone, Copy, Debug)]
-struct Sample {
-    ram_mb: u64,
-    cpu_pct: f32,
+pub(crate) struct Sample {
+    pub ram_mb: u64,
+    pub cpu_pct: f32,
+}
+
+/// Reports persist only counts, averages and peaks, even for long sessions.
+#[derive(Default)]
+struct Samples {
+    count: u32,
+    ram_sum: u64,
+    ram_peak: u64,
+    cpu_sum: f64,
+    cpu_peak: f32,
+}
+
+impl Samples {
+    fn push(&mut self, sample: Sample) {
+        self.count += 1;
+        self.ram_sum += sample.ram_mb;
+        self.ram_peak = self.ram_peak.max(sample.ram_mb);
+        self.cpu_sum += f64::from(sample.cpu_pct);
+        self.cpu_peak = self.cpu_peak.max(sample.cpu_pct);
+    }
+
+    fn averages(&self) -> (u64, f32) {
+        let n = self.count.max(1);
+        (self.ram_sum / u64::from(n), (self.cpu_sum / f64::from(n)) as f32)
+    }
+}
+
+/// Keep CPU deltas and OS handles only for the lifetime of one game.
+/// The UI and a benchmark have independent sampling intervals.
+#[derive(Clone)]
+pub(crate) struct ProcessMonitor {
+    pub pid: u32,
+    sys: Arc<Mutex<sysinfo::System>>,
+}
+
+impl ProcessMonitor {
+    pub fn new(pid: u32) -> Self {
+        Self { pid, sys: Arc::new(Mutex::new(sysinfo::System::new())) }
+    }
+
+    pub fn sample(&self) -> Option<Sample> {
+        if self.pid == 0 { return None; }
+        let pid = sysinfo::Pid::from_u32(self.pid);
+        let mut sys = self.sys.lock().unwrap_or_else(|e| e.into_inner());
+        let fields = sysinfo::ProcessRefreshKind::new().with_memory().with_cpu();
+        // sysinfo retains the last observation when a process no longer exists.
+        if !sys.refresh_process_specifics(pid, fields) { return None; }
+        let process = sys.process(pid)?;
+        Some(Sample {
+            ram_mb: process.memory() / 1024 / 1024,
+            cpu_pct: process.cpu_usage(),
+        })
+    }
 }
 
 /// Активный прогон.
@@ -30,11 +83,10 @@ struct Run {
     world: Option<String>,
     started: Instant,
     spawned: Option<Instant>,
-    pid: u32,
+    monitor: Option<ProcessMonitor>,
     /// Время до готовности (меню/атласы), если маркер уже видели.
     loaded_ms: Option<u64>,
-    samples: Vec<Sample>,
-    sys: sysinfo::System,
+    samples: Samples,
 }
 
 static RUN: Lazy<Mutex<Option<Run>>> = Lazy::new(|| Mutex::new(None));
@@ -90,10 +142,9 @@ pub fn start(id: &str, world: Option<&str>) -> Res<u64> {
         world: world.map(str::to_string),
         started: Instant::now(),
         spawned: None,
-        pid: 0,
+        monitor: None,
         loaded_ms: None,
-        samples: Vec::new(),
-        sys: sysinfo::System::new(),
+        samples: Samples::default(),
     });
     Ok(generation)
 }
@@ -101,7 +152,7 @@ pub fn start(id: &str, world: Option<&str>) -> Res<u64> {
 /// Discard only the matching reservation before Java acquired a PID.
 pub(crate) fn cancel_if_pending(id: &str) {
     let mut guard = RUN.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.as_ref().is_some_and(|run| run.id == id && run.pid == 0) {
+    if guard.as_ref().is_some_and(|run| run.id == id && run.monitor.is_none()) {
         *guard = None;
     }
 }
@@ -120,7 +171,7 @@ pub fn on_pid(id: &str, pid: u32) {
     if let Some(r) = guard.as_mut() {
         if r.id == id && r.spawned.is_none() && pid != 0 {
             r.spawned = Some(Instant::now());
-            r.pid = pid;
+            r.monitor = Some(ProcessMonitor::new(pid));
         }
     }
 }
@@ -154,38 +205,23 @@ fn world_ready(line: &str) -> bool {
 
 /// Один тик сэмплера (вызывается из задачи с интервалом).
 pub fn tick(generation: u64) -> bool {
+    let monitor = {
+        let guard = RUN.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(r) = guard.as_ref().filter(|r| r.generation == generation) else { return false };
+        let Some(monitor) = &r.monitor else { return true };
+        monitor.clone()
+    };
+    // Reading process attributes can block. Keep log handling and game exit free.
+    let sample = monitor.sample();
     let mut guard = RUN.lock().unwrap_or_else(|e| e.into_inner());
     let Some(r) = guard.as_mut().filter(|r| r.generation == generation) else { return false };
-    if r.pid == 0 {
-        return true;
-    }
-    let pid = sysinfo::Pid::from_u32(r.pid);
-    r.sys.refresh_process(pid);
-    if let Some(p) = r.sys.process(pid) {
-        r.samples.push(Sample {
-            ram_mb: p.memory() / 1024 / 1024,
-            cpu_pct: p.cpu_usage(),
-        });
-    }
+    if let Some(sample) = sample { r.samples.push(sample); }
     true
-}
-
-/// Считает агрегаты из сэмплов (ram_mb, cpu_pct).
-pub(crate) fn stats(samples: &[(u64, f32)]) -> (u64, u64, f32, f32) {
-    if samples.is_empty() {
-        return (0, 0, 0.0, 0.0);
-    }
-    let ram_avg = samples.iter().map(|s| s.0).sum::<u64>() / samples.len() as u64;
-    let ram_peak = samples.iter().map(|s| s.0).max().unwrap_or(0);
-    let cpu_avg = samples.iter().map(|s| s.1).sum::<f32>() / samples.len() as f32;
-    let cpu_peak = samples.iter().map(|s| s.1).fold(0.0, f32::max);
-    (ram_avg, ram_peak, cpu_avg, cpu_peak)
 }
 
 /// Итоги прогона (для сохранения).
 fn summarize(r: &Run, mods: u32) -> BenchRun {
-    let (ram_avg, ram_peak, cpu_avg, cpu_peak) =
-        stats(&r.samples.iter().map(|s| (s.ram_mb, s.cpu_pct)).collect::<Vec<_>>());
+    let (ram_avg, cpu_avg) = r.samples.averages();
     BenchRun {
         date: chrono::Utc::now().timestamp(),
         mc_version: String::new(),
@@ -196,10 +232,10 @@ fn summarize(r: &Run, mods: u32) -> BenchRun {
         preparation_ms: r.spawned.map_or(0, |t| (t-r.started).as_millis() as u64),
         measurement_version: 2,
         ram_avg_mb: ram_avg,
-        ram_peak_mb: ram_peak,
+        ram_peak_mb: r.samples.ram_peak,
         cpu_avg,
-        cpu_peak,
-        samples: r.samples.len() as u32,
+        cpu_peak: r.samples.cpu_peak,
+        samples: r.samples.count,
     }
 }
 
@@ -296,14 +332,32 @@ mod tests {
     }
 
     #[test]
+    fn monitor_reads_only_a_live_process_and_releases_its_history() {
+        assert!(ProcessMonitor::new(0).sample().is_none());
+        let monitor = ProcessMonitor::new(std::process::id());
+        assert!(monitor.sample().unwrap().cpu_pct.is_finite());
+        let in_flight = monitor.clone();
+        let history = Arc::downgrade(&monitor.sys);
+        drop(monitor);
+        assert!(in_flight.sample().is_some());
+        drop(in_flight);
+        assert!(history.upgrade().is_none());
+    }
+
+    #[test]
     fn stats_average_and_peaks() {
-        let s: Vec<(u64, f32)> = vec![(1000, 10.0), (2000, 30.0), (3000, 20.0)];
-        let (ram_avg, ram_peak, cpu_avg, cpu_peak) = stats(&s);
+        let mut s = Samples::default();
+        assert_eq!(s.averages(), (0, 0.0));
+        assert_eq!((s.count, s.ram_peak, s.cpu_peak), (0, 0, 0.0));
+        for (ram_mb, cpu_pct) in [(1000, 10.0), (2000, 30.0), (3000, 20.0)] {
+            s.push(Sample { ram_mb, cpu_pct });
+        }
+        let (ram_avg, cpu_avg) = s.averages();
+        assert_eq!(s.count, 3);
         assert_eq!(ram_avg, 2000);
-        assert_eq!(ram_peak, 3000);
+        assert_eq!(s.ram_peak, 3000);
         assert!((cpu_avg - 20.0).abs() < 0.01);
-        assert!((cpu_peak - 30.0).abs() < 0.01);
-        assert_eq!(stats(&[]), (0, 0, 0.0, 0.0));
+        assert!((s.cpu_peak - 30.0).abs() < 0.01);
     }
 
     /// Полный цикл прогона на временной папке без реальной игры.
@@ -333,6 +387,16 @@ mod tests {
         let listed = list(id).expect("list");
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].loader, "fabric");
+
+        // A benchmark must collect without a visible console or any UI poll.
+        let generation = start(id, None).unwrap();
+        assert!(tick(generation));
+        on_pid(id, std::process::id());
+        assert!(!tick(generation - 1));
+        assert!(tick(generation));
+        let measured = finish(id, "1.21.1", "fabric", 12).unwrap().unwrap();
+        assert_eq!(measured.samples, 1);
+        assert!(!tick(generation));
 
         let path = benchmarks_json(id);
         for damaged in [b"{\"runs\":[".as_slice(), b"{}".as_slice()] {

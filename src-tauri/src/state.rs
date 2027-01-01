@@ -22,11 +22,8 @@ pub struct AppState {
     pub(crate) update_gate: crate::update_gate::UpdateGate,
     // Serialize launch registration, deletion and directory changes per profile.
     profile_operations: Mutex<HashMap<String, Weak<Mutex<()>>>>,
-    /// instance id -> PID процесса игры (для монитора RAM/CPU).
-    pub game_pids: Mutex<HashMap<String, u32>>,
-    /// Живой монитор: один sysinfo::System на процесс, чтобы cpu_usage
-    /// считался между опросами, а не с нуля.
-    pub monitor: std::sync::Mutex<sysinfo::System>,
+    /// История CPU и ресурсы мониторинга освобождаются при выходе игры.
+    pub(crate) game_monitors: Mutex<HashMap<String, crate::benchmark::ProcessMonitor>>,
     pub(crate) ms_login: Mutex<crate::accounts::microsoft::MsLoginState>,
     /// Включён ли «Ускоритель лаунчера» (локальный прокси с фрагментацией).
     pub launcher_accel: Arc<AtomicBool>,
@@ -92,8 +89,7 @@ impl AppState {
             running: Mutex::new(HashMap::new()),
             update_gate: Default::default(),
             profile_operations: Mutex::new(HashMap::new()),
-            game_pids: Mutex::new(HashMap::new()),
-            monitor: std::sync::Mutex::new(sysinfo::System::new()),
+            game_monitors: Mutex::new(HashMap::new()),
             ms_login: Mutex::new(Default::default()),
             launcher_accel,
         }

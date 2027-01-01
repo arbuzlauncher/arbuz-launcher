@@ -21,7 +21,7 @@ type Reading = { sample: MonitorSample | null | undefined; points: MonitorPoint[
 type Monitor = {
   reading: Reading;
   listeners: Set<() => void>;
-  timer?: number;
+  stop: () => void;
 };
 
 const EMPTY_READING: Reading = { sample: undefined, points: [] };
@@ -30,12 +30,24 @@ const monitors = new Map<string, Monitor>();
 function subscribeMonitor(key: string, id: string, listener: () => void): () => void {
   let monitor = monitors.get(key);
   if (!monitor) {
-    const current: Monitor = { reading: EMPTY_READING, listeners: new Set() };
-    // undefined means waiting for the first sample. null means a failed read.
+    // The independent native benchmark keeps running even with no visible UI.
+    let timer: number | undefined;
+    let pending = false;
+    const current: Monitor = {
+      reading: EMPTY_READING,
+      listeners: new Set(),
+      stop() {
+        window.clearTimeout(timer);
+        document.removeEventListener('visibilitychange', visibility);
+      },
+    };
     const startedAt = performance.now();
     const tick = async () => {
+      if (document.hidden || pending) return;
+      pending = true;
       const sample = await api.gameMonitor(id).catch(() => null);
-      if (monitors.get(key) !== current) return;
+      pending = false;
+      if (document.hidden || monitors.get(key) !== current) return;
       let points = current.reading.points;
       if (sample?.found) {
         points = [...points, {
@@ -46,18 +58,23 @@ function subscribeMonitor(key: string, id: string, listener: () => void): () => 
         if (points.length > MAX_POINTS) points = points.filter((_, i) => i % 2 === 0 || i === points.length - 1);
       }
       current.reading = { sample, points };
-      current.timer = window.setTimeout(tick, POLL_MS);
+      timer = window.setTimeout(tick, POLL_MS);
       for (const notify of current.listeners) notify();
     };
+    function visibility() {
+      window.clearTimeout(timer);
+      if (!document.hidden) void tick();
+    }
     monitor = current;
     monitors.set(key, current);
+    document.addEventListener('visibilitychange', visibility);
     void tick();
   }
   monitor.listeners.add(listener);
   return () => {
     monitor.listeners.delete(listener);
     if (monitor.listeners.size) return;
-    if (monitor.timer !== undefined) window.clearTimeout(monitor.timer);
+    monitor.stop();
     monitors.delete(key);
   };
 }

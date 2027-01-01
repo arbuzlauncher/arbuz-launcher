@@ -677,7 +677,7 @@ pub async fn launch(
         Some(Ok(None)) => err("Выберите аккаунт"),
         Some(Err(e)) => Err(e),
     };
-    let started = state.game_pids.lock().await.remove(&id).is_some();
+    let started = state.game_monitors.lock().await.remove(&id).is_some();
 
     if !started {
         crate::benchmark::cancel_if_pending(&id);
@@ -1279,14 +1279,15 @@ async fn run(
     } else {
         None
     };
+    let pid = child.id().unwrap_or(0);
     state
-        .game_pids
+        .game_monitors
         .lock()
         .await
-        .insert(id.to_string(), child.id().unwrap_or(0));
+        .insert(id.to_string(), crate::benchmark::ProcessMonitor::new(pid));
     let lan_session = crate::net::game_started(id);
     let lan_generation = lan_session.generation;
-    crate::benchmark::on_pid(id, child.id().unwrap_or(0));
+    crate::benchmark::on_pid(id, pid);
     crate::logs::journal_start(id);
     let _ = app.emit("game-start", GameStart { id: id.to_string(), session });
     let _ = crate::plugins::call_hook(

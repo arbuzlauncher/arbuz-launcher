@@ -24,7 +24,7 @@ pub async fn benchmark_start(id: String, world: Option<String>) -> Res<()> {
         // Тик раз в 2 секунды, пока прогон жив.
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            if !crate::benchmark::tick(generation) {
+            if !tokio::task::spawn_blocking(move || crate::benchmark::tick(generation)).await.unwrap_or(false) {
                 return;
             }
         }
@@ -54,23 +54,21 @@ pub fn benchmark_list(id: String) -> Res<Vec<crate::benchmark::BenchRun>> {
 }
 
 #[tauri::command]
-pub fn game_monitor(state: State<'_, AppState>, id: String) -> MonitorSample {
-    let Some(pid) = state.game_pids.blocking_lock().get(&id).copied() else {
-        return MonitorSample { pid: 0, found: false, ram_mb: 0, cpu_pct: 0.0 };
+pub async fn game_monitor(state: State<'_, AppState>, id: String) -> Res<MonitorSample> {
+    let Some(monitor) = state.game_monitors.lock().await.get(&id).cloned() else {
+        return Ok(MonitorSample { pid: 0, found: false, ram_mb: 0, cpu_pct: 0.0 });
     };
-    let pid = sysinfo::Pid::from_u32(pid);
-    // Один System на процесс: cpu_usage считается от прошлого опроса.
-    let mut sys = state.monitor.lock().unwrap_or_else(|e| e.into_inner());
-    sys.refresh_process(pid);
-    match sys.process(pid) {
-        Some(p) => MonitorSample {
-            pid: p.pid().as_u32(),
+    let pid = monitor.pid;
+    let sample = tokio::task::spawn_blocking(move || monitor.sample()).await?;
+    Ok(match sample {
+        Some(s) => MonitorSample {
+            pid,
             found: true,
-            ram_mb: p.memory() / 1024 / 1024,
-            cpu_pct: p.cpu_usage(),
+            ram_mb: s.ram_mb,
+            cpu_pct: s.cpu_pct,
         },
-        None => MonitorSample { pid: pid.as_u32(), found: false, ram_mb: 0, cpu_pct: 0.0 },
-    }
+        None => MonitorSample { pid, found: false, ram_mb: 0, cpu_pct: 0.0 },
+    })
 }
 
 /// Окончательно удаляет файл из карантина.

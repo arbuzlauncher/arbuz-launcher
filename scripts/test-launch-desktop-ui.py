@@ -531,6 +531,32 @@ def monitor_distinguishes_unavailable_from_stopped(browser):
     p.close()
 
 
+def monitor_pauses_while_hidden_and_resumes_once_per_session(browser):
+    p = mount(browser, launch_controls() + """
+      window.monitors = [];
+      window.visibility = hidden => {
+        Object.defineProperty(document, 'hidden', {configurable:true, value:hidden});
+        document.dispatchEvent(new Event('visibilitychange'));
+      };
+      h.game_monitor = () => new Promise(resolve => monitors.push(resolve));
+    """)
+    d = active_console(p)
+    p.wait_for_function("monitors.length === 1")
+    p.evaluate("visibility(true); monitors[0]({found:true,ramMb:1024,cpuPct:4})")
+    p.wait_for_timeout(2200)
+    assert p.evaluate("monitors.length") == 1
+    p.evaluate("visibility(false); visibility(true); visibility(false)")
+    p.wait_for_function("monitors.length === 2")
+    p.evaluate("monitors[1]({found:true,ramMb:2048,cpuPct:5})")
+    expect(d.get_by_text('2.0 ГБ · CPU 5%', exact=True)).to_be_visible()
+    expect(p.locator('.bottom-monitor')).to_contain_text('2.0 ГБ')
+    p.evaluate("visibility(true); finish('a')")
+    expect(d).to_have_count(0)
+    p.evaluate("visibility(false)")
+    assert p.evaluate("monitors.length") == 2
+    p.close()
+
+
 if __name__=='__main__':
     with sync_playwright() as pw:
         browser=pw.chromium.launch(executable_path=os.environ.get('FRONTEND_CHROMIUM'))
@@ -541,7 +567,8 @@ if __name__=='__main__':
                      auto_console_focus_keeps_stop_in_background, stack_frames_pass_binary_class_to_ipc,
                      late_stack_lookup_cannot_replace_or_reopen_selection, quick_profile_picker_focus_and_escape,
                      console_actions_fit_minimum_width_in_both_languages, log_refresh_selects_the_file_and_retains_stdout,
-                     monitor_distinguishes_unavailable_from_stopped):
+                     monitor_distinguishes_unavailable_from_stopped,
+                     monitor_pauses_while_hidden_and_resumes_once_per_session):
             test(browser)
             print('PASS',test.__name__,flush=True)
         browser.close()
