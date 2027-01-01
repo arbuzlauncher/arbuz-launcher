@@ -1,13 +1,13 @@
 // Экран «Установки»: все профили лаунчера в виде карточек.
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, startTransition, useEffect, useMemo, useRef, useState, type Dispatch, type ReactElement, type SetStateAction } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { open } from '@tauri-apps/plugin-dialog';
-import { pi } from '../lib/art';
+import { pi, type ArtTheme } from '../lib/art';
 import { api, type Instance, type ModrinthProfile } from '../lib/api';
 import { fmtRelative, gb } from '../lib/format';
 import { useDialogFocus } from '../lib/dialog-focus';
 import { useT } from '../lib/i18n';
-import { isRunning, playInstance } from '../lib/launch';
+import { activeLaunchIds, playInstance } from '../lib/launch';
 import { LOADER_LABEL } from '../lib/labels';
 import { askConfirm, deleteSavedInstance, curAccount, iconUrl, publishImportedInstance, refreshInstances, useArtTheme, useStore } from '../store';
 import { AiPackModal } from './AiPackModal';
@@ -18,24 +18,24 @@ import { LaunchStatus } from './LaunchStatus';
 
 export function Installations() {
   const s = useStore(useShallow(s => ({
-    config: s.config,
+    aiBuilder: s.config.aiBuilder,
+    hideEmpty: s.config.hideEmpty,
     dataRoot: s.dataRoot,
     iconBust: s.iconBust,
     instanceListError: s.instanceListError,
     instanceListStatus: s.instanceListStatus,
     instances: s.instances,
     live: s.live,
-    running: s.running,
     sel: s.sel,
-    set: s.set,
     stopping: s.stopping,
-    toastMsg: s.toastMsg,
   })));
   const t = useT();
   const theme = useArtTheme();
   const acc = useStore(curAccount);
   const skin = useStore(s => acc ? s.skins[acc.id] : null);
-  const { config: { hideEmpty }, instances } = s;
+  const avatar = useMemo(() => <Avatar name={acc?.name ?? '?'} skin={skin} size={48} />, [acc?.name, skin]);
+  const running = useStore(useShallow(activeLaunchIds));
+  const { hideEmpty, instances } = s;
   const [empty, setEmpty] = useState<{ list: Instance[]; ids: Set<string> }>();
   useEffect(() => {
     if (!hideEmpty) return;
@@ -47,9 +47,14 @@ export function Installations() {
     }).catch(() => { if (active) setEmpty(undefined); });
     return () => { active = false; };
   }, [hideEmpty, instances]);
-  const list = useMemo(() => hideEmpty && empty?.list === instances
-    ? instances.filter(i => i.playtimeSec > 0 || !empty.ids.has(i.id))
-    : instances, [instances, hideEmpty, empty]);
+  const hidden = hideEmpty && empty?.list === instances ? empty.ids : undefined;
+  // Show the first screen before mounting hundreds of offscreen controls.
+  // Keep the full list reachable via keyboard, scrolling and find-in-page.
+  const [expanded, setExpanded] = useState(false);
+  const defer = !expanded && instances.length > 48;
+  useEffect(() => {
+    if (defer) startTransition(() => setExpanded(true));
+  }, [defer]);
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const [newOpen, setNewOpen] = useState(false);
   const [aiOpen, setAiOpen] = useState(false);
@@ -172,22 +177,17 @@ export function Installations() {
     } finally { endImport(); }
   };
 
-  const remove = async (i: Instance) => {
-    setMenuFor(null);
-    const ok = await askConfirm({
-      title: t('Удалить профиль?'),
-      text: t('Профиль «{name}» и его папка с модами, конфигами и мирами будут удалены безвозвратно.', { name: i.name }),
-      yes: t('Удалить'),
-      danger: true,
-    });
-    if (!ok) return;
-    try {
-      await deleteSavedInstance(i.id);
-    } catch (e) {
-      s.toastMsg(String(e));
-    }
-  };
-
+  const cards = [];
+  for (const [index, i] of instances.entries()) {
+    if (!i.playtimeSec && hidden?.has(i.id)) continue;
+    cards.push(
+      <InstallationCard key={i.id} i={i} index={index} on={s.sel === i.id}
+        run={running.has(i.id)} stopping={s.stopping[i.id]} live={s.live[i.id]}
+        dataRoot={s.dataRoot} bust={s.iconBust[i.id]} avatar={avatar} theme={theme} t={t}
+        menuOpen={menuFor === i.id} setMenuFor={setMenuFor} setExportFor={setExportFor} />,
+    );
+    if (defer && cards.length === 24) break;
+  }
   return (
     <div className="screen">
       <div className="screen-head">
@@ -205,7 +205,7 @@ export function Installations() {
           <button className="btn" disabled={importBusy} onClick={openModrinth}>
             {t('Импорт Modrinth')}
           </button>
-          {s.config.aiBuilder && (
+          {s.aiBuilder && (
             <button className="btn" onClick={() => setAiOpen(true)}>
               {t('ИИ-сборка')}
             </button>
@@ -227,130 +227,7 @@ export function Installations() {
       )}
       {s.instanceListStatus === 'ready' && !s.instances.length && <p className="hint">{t('Установок пока нет.')}</p>}
 
-      <div className="inst-list">
-        {list.map((i) => {
-          const on = s.sel === i.id;
-          const run = isRunning(s, i.id);
-          const tone = i.icon || i.iconPreset ? (
-            pi({ biome: i.biome, icon: iconUrl(s.dataRoot, i.id, i.icon, s.iconBust[i.id]), preset: i.iconPreset }, 48, s.instances.indexOf(i), theme)
-          ) : (
-            <Avatar name={acc?.name ?? '?'} skin={skin} size={48} />
-          );
-          return (
-            <div className={'inst-card' + (on ? ' on' : '')} key={i.id}>
-              <button
-                type="button"
-                className="inst-main"
-                onClick={() => s.set({ view: 'p', sel: i.id, sec: 'g', menu: false })}
-              >
-                <span className="inst-tone">{tone}</span>
-                <span className="inst-info">
-                  <span className="inst-name">
-                    {i.name}
-                    {on && <span className="sel">{t('Выбран')}</span>}
-                  </span>
-                  <span className="inst-tags">
-                    <span className="inst-tag">{LOADER_LABEL[i.loader]}</span>
-                    <span>{i.mcVersion}</span>
-                    <span>{gb(i.ramMaxMb)}</span>
-                    <span className="inst-path">instances/{i.id.slice(0, 8)}</span>
-                  </span>
-                </span>
-              </button>
-
-              {run && (s.stopping[i.id] || !s.live[i.id]) ?
-                <LaunchStatus pct={s.running[i.id]} stopping={s.stopping[i.id]} live={s.live[i.id]} /> :
-                <span className="inst-last">{fmtRelative(i.lastPlayed)}</span>}
-              <div className="inst-actions">
-                <button
-                  type="button"
-                  className="inst-tone"
-                  style={{ width: 38, height: 38, borderRadius: 5, cursor: 'pointer', border: 0 }}
-                  title={t('Открыть папку')}
-                  onClick={() => void api.openInstanceFolder(i.id).catch((e) => s.toastMsg(String(e)))}
-                >
-                  <svg viewBox="0 0 24 24" width="17" height="17" style={{ width: 17, height: 17 }} aria-hidden="true">
-                    <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" fill="none" stroke="currentColor" strokeWidth="2" />
-                  </svg>
-                </button>
-                <button
-                  type="button"
-                  className="btn pr"
-                  style={{ height: 38, padding: '0 16px' }}
-                  disabled={s.stopping[i.id]}
-                  onClick={() => void playInstance(i.id, null)}
-                >
-                  {run ? t('Стоп') : t('Играть')}
-                </button>
-                <div
-                  onBlur={e => {
-                    if (!e.currentTarget.contains(e.relatedTarget)) setMenuFor(id => id === i.id ? null : id);
-                  }}
-                  onKeyDown={e => {
-                    if (e.key !== 'Escape' || menuFor !== i.id) return;
-                    e.stopPropagation();
-                    e.preventDefault();
-                    e.currentTarget.querySelector('button')?.focus();
-                    setMenuFor(null);
-                  }}
-                >
-                  <button
-                    type="button"
-                    id={'inst-more-' + i.id} className={'btn inst-more' + (menuFor === i.id ? ' on' : '')}
-                    title={t('Ещё')}
-                    aria-expanded={menuFor === i.id}
-                    aria-controls={menuFor === i.id ? 'inst-menu-' + i.id : undefined}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setMenuFor(menuFor === i.id ? null : i.id);
-                    }}
-                  >
-                    <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
-                      <circle cx="12" cy="5" r="1.7" />
-                      <circle cx="12" cy="12" r="1.7" />
-                      <circle cx="12" cy="19" r="1.7" />
-                    </svg>
-                  </button>
-                  {menuFor === i.id && (
-                    <div className="inst-menu" id={'inst-menu-' + i.id}>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMenuFor(null);
-                          s.set({ view: 'p', sel: i.id, sec: 'g', menu: false });
-                        }}
-                      >
-                        {t('Настройки')}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMenuFor(null);
-                          void api.openInstanceFolder(i.id).catch((e) => s.toastMsg(String(e)));
-                        }}
-                      >
-                        {t('Открыть папку')}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMenuFor(null);
-                          setExportFor(i);
-                        }}
-                      >
-                        {t('Экспорт…')}
-                      </button>
-                      <button type="button" className="danger" onClick={() => void remove(i)}>
-                        {t('Удалить')}
-                      </button>
-                    </div>
-                  )}
-                </div>
-              </div>
-            </div>
-          );
-        })}
-      </div>
+      <div className="inst-list" aria-busy={defer}>{cards}</div>
 
       {mrOpen && (
         <div
@@ -467,3 +344,163 @@ export function Installations() {
     </div>
   );
 }
+
+// Only active progress bars need to subscribe to percentage changes.
+function InstallationProgress({ id, stopping }: { id: string; stopping?: boolean }) {
+  const pct = useStore(state => state.running[id]);
+  return <LaunchStatus pct={pct} stopping={stopping} />;
+}
+
+interface CardProps {
+  i: Instance;
+  index: number;
+  on: boolean;
+  run: boolean;
+  live?: boolean;
+  stopping?: boolean;
+  dataRoot: string;
+  bust?: number;
+  avatar: ReactElement;
+  theme: ArtTheme;
+  t: ReturnType<typeof useT>;
+  menuOpen: boolean;
+  setMenuFor: Dispatch<SetStateAction<string | null>>;
+  setExportFor: (i: Instance) => void;
+}
+
+const InstallationCard = memo(function InstallationCard({
+  i, index, on, run, live, stopping, dataRoot, bust, avatar, theme, t, menuOpen, setMenuFor, setExportFor,
+}: CardProps) {
+  const tone = i.icon || i.iconPreset
+    ? pi({ biome: i.biome, icon: iconUrl(dataRoot, i.id, i.icon, bust), preset: i.iconPreset }, 48, index, theme)
+    : avatar;
+  const remove = async () => {
+    setMenuFor(null);
+    const ok = await askConfirm({
+      title: t('Удалить профиль?'),
+      text: t('Профиль «{name}» и его папка с модами, конфигами и мирами будут удалены безвозвратно.', { name: i.name }),
+      yes: t('Удалить'),
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await deleteSavedInstance(i.id);
+    } catch (e) {
+      useStore.getState().toastMsg(String(e));
+    }
+  };
+
+  return (
+    <div className={'inst-card' + (on ? ' on' : '') + (menuOpen ? ' menu-open' : '')}>
+      <button
+        type="button"
+        className="inst-main"
+        onClick={() => useStore.getState().set({ view: 'p', sel: i.id, sec: 'g', menu: false })}
+      >
+        <span className="inst-tone">{tone}</span>
+        <span className="inst-info">
+          <span className="inst-name">
+            {i.name}
+            {on && <span className="sel">{t('Выбран')}</span>}
+          </span>
+          <span className="inst-tags">
+            <span className="inst-tag">{LOADER_LABEL[i.loader]}</span>
+            <span>{i.mcVersion}</span>
+            <span>{gb(i.ramMaxMb)}</span>
+            <span className="inst-path">instances/{i.id.slice(0, 8)}</span>
+          </span>
+        </span>
+      </button>
+
+      {run && (stopping || !live) ?
+        <InstallationProgress id={i.id} stopping={stopping} /> :
+        <span className="inst-last">{fmtRelative(i.lastPlayed)}</span>}
+      <div className="inst-actions">
+        <button
+          type="button"
+          className="inst-tone"
+          style={{ width: 38, height: 38, borderRadius: 5, cursor: 'pointer', border: 0 }}
+          title={t('Открыть папку')}
+          onClick={() => void api.openInstanceFolder(i.id).catch((e) => useStore.getState().toastMsg(String(e)))}
+        >
+          <svg viewBox="0 0 24 24" width="17" height="17" style={{ width: 17, height: 17 }} aria-hidden="true">
+            <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" fill="none" stroke="currentColor" strokeWidth="2" />
+          </svg>
+        </button>
+        <button
+          type="button"
+          className="btn pr"
+          style={{ height: 38, padding: '0 16px' }}
+          disabled={stopping}
+          onClick={() => void playInstance(i.id, null)}
+        >
+          {run ? t('Стоп') : t('Играть')}
+        </button>
+        <div
+          onBlur={e => {
+            if (!e.currentTarget.contains(e.relatedTarget)) setMenuFor(id => id === i.id ? null : id);
+          }}
+          onKeyDown={e => {
+            if (e.key !== 'Escape' || !menuOpen) return;
+            e.stopPropagation();
+            e.preventDefault();
+            e.currentTarget.querySelector('button')?.focus();
+            setMenuFor(null);
+          }}
+        >
+          <button
+            type="button"
+            id={'inst-more-' + i.id} className={'btn inst-more' + (menuOpen ? ' on' : '')}
+            title={t('Ещё')}
+            aria-expanded={menuOpen}
+            aria-controls={menuOpen ? 'inst-menu-' + i.id : undefined}
+            onClick={(e) => {
+              e.stopPropagation();
+              setMenuFor(menuOpen ? null : i.id);
+            }}
+          >
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+              <circle cx="12" cy="5" r="1.7" />
+              <circle cx="12" cy="12" r="1.7" />
+              <circle cx="12" cy="19" r="1.7" />
+            </svg>
+          </button>
+          {menuOpen && (
+            <div className="inst-menu" id={'inst-menu-' + i.id}>
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuFor(null);
+                  useStore.getState().set({ view: 'p', sel: i.id, sec: 'g', menu: false });
+                }}
+              >
+                {t('Настройки')}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuFor(null);
+                  void api.openInstanceFolder(i.id).catch((e) => useStore.getState().toastMsg(String(e)));
+                }}
+              >
+                {t('Открыть папку')}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuFor(null);
+                  setExportFor(i);
+                }}
+              >
+                {t('Экспорт…')}
+              </button>
+              <button type="button" className="danger" onClick={() => void remove()}>
+                {t('Удалить')}
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+});

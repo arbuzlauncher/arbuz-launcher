@@ -37,6 +37,14 @@ export function isRunning(
   return attempts.has(id) || s.live[id] === true || s.running[id] !== undefined;
 }
 
+/** Same membership as isRunning, independent of individual percentages. */
+export function activeLaunchIds(s: Parameters<typeof isRunning>[0]): Set<string> {
+  const ids = new Set(attempts.keys());
+  for (const id of Object.keys(s.running)) ids.add(id);
+  for (const id of Object.keys(s.live)) if (s.live[id]) ids.add(id);
+  return ids;
+}
+
 /** Текст этапа запуска по проценту готовности. */
 export function stat(p: number): string {
   return p < 30

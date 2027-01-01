@@ -335,6 +335,32 @@ def menu_dismisses_escape_and_blur(browser):
     p.close()
 
 
+def large_installation_list_preserves_progress_and_offscreen_controls(browser):
+    p = mount(browser, launch_controls() + """
+      h.list_instances = () => Array.from({length:100}, (_, i) =>
+        ({...profile(i ? 'p'+i : 'a', i ? 'Profile '+i : 'Profile A'), iconPreset:'grass'}));
+    """)
+    btn(p, 'Установки').click()
+    expect(p.locator('.inst-card')).to_have_count(100)
+    start_from_card(p, 'a')
+    p.evaluate("stage('a',32)")
+    expect(card(p, 'a').get_by_role('progressbar')).to_have_attribute('aria-valuenow','32')
+    last = p.locator('#inst-more-p99')
+    last.scroll_into_view_if_needed()
+    last.click()
+    menu = p.locator('#inst-menu-p99')
+    expect(menu).to_be_visible()
+    p.evaluate("stage('a',68)")
+    expect(card(p, 'a').get_by_role('progressbar')).to_have_attribute('aria-valuenow','68')
+    expect(p.locator('.inst-card [role=progressbar]')).to_have_count(1)
+    expect(last).to_have_attribute('aria-expanded','true')
+    btn(menu, 'Открыть папку').click()
+    p.wait_for_function("calls.some(([n,a])=>n==='open_instance_folder' && a.id==='p99')")
+    expect(menu).to_have_count(0)
+    expect(p.locator('.menu-backdrop')).to_have_count(0)
+    p.close()
+
+
 def active_console(p):
     p.locator('.bottom-play').click()
     p.wait_for_function("Boolean(active.a)")
@@ -563,7 +589,7 @@ if __name__=='__main__':
         for test in (launch_feedback,hide_releases_last_owner,directory_preserves_edits,recovered_catalog_local_only,
                      console_separates_sessions, console_batches_bursts_without_losing_the_tail_or_replaying_cleared_lines,
                      console_recognizes_log_format, live_blocks_survive_rollover_and_copy_the_pending_filtered_tail,
-                     menu_dismisses_escape_and_blur,
+                     menu_dismisses_escape_and_blur, large_installation_list_preserves_progress_and_offscreen_controls,
                      auto_console_focus_keeps_stop_in_background, stack_frames_pass_binary_class_to_ipc,
                      late_stack_lookup_cannot_replace_or_reopen_selection, quick_profile_picker_focus_and_escape,
                      console_actions_fit_minimum_width_in_both_languages, log_refresh_selects_the_file_and_retains_stdout,
