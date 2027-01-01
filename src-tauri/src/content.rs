@@ -401,6 +401,45 @@ pub(crate) fn is_empty_profile(game: &Path) -> std::io::Result<bool> {
 // Сканирование
 // ---------------------------------------------------------------------------
 
+/// A logical receipt cannot be assigned to both physical copies.
+fn display_receipt(path: &Path, sibling: &Path, entry: &Entry) -> bool {
+    match existing_file(sibling) {
+        Err(_) => false,
+        Ok(false) if entry.sha1.is_empty() => true, // legacy display only
+        Ok(false) => receipt_matches(path, entry).unwrap_or(false),
+        Ok(true) => receipt_matches(path, entry).unwrap_or(false)
+            && matches!(receipt_matches(sibling, entry), Ok(false)),
+    }
+}
+
+/// The world picker only needs ownership of one project. Skip all unrelated
+/// resources, mod archives, manifests and icon extraction.
+pub(crate) fn installed_datapack_worlds(
+    game: &Path, meta: &ContentMeta, source: &str, project_id: &str,
+) -> BTreeSet<String> {
+    let mut worlds = BTreeSet::new();
+    for (rel, entry) in &meta.files {
+        if entry.source != source || entry.project_id != project_id || rel.contains('\\') {
+            continue;
+        }
+        let Some((world, name)) = rel.strip_prefix("saves/").and_then(|p| p.split_once("/datapacks/")) else {
+            continue;
+        };
+        if world.contains('/') || name.contains('/') || !is_content("dp", name) || worlds.contains(world)
+            || bad_component(world) || bad_component(name) {
+            continue;
+        }
+        let Ok(on) = safe_join(game, rel) else { continue };
+        let off = with_disabled(&on);
+        if (existing_file(&on).unwrap_or(false) && display_receipt(&on, &off, entry))
+            || (existing_file(&off).unwrap_or(false) && display_receipt(&off, &on, entry))
+        {
+            worlds.insert(world.to_string());
+        }
+    }
+    worlds
+}
+
 fn push_item(
     path: &Path,
     kind: &str,
@@ -430,16 +469,8 @@ fn push_item(
     let size_bytes = info.len();
     let (name, version, icon) = display_info(path, kind, base, &info);
     let entry = meta.files.get(&file).filter(|entry| {
-        // A logical name alone is not a receipt for both physical copies.
         let sibling = if enabled { with_disabled(path) } else { path.with_file_name(base) };
-        let has_sibling = existing_file(&sibling);
-        match has_sibling {
-            Err(_) => false,
-            Ok(false) if entry.sha1.is_empty() => true, // legacy display only
-            Ok(false) => receipt_matches(path, entry).unwrap_or(false),
-            Ok(true) => receipt_matches(path, entry).unwrap_or(false)
-                && matches!(receipt_matches(&sibling, entry), Ok(false)),
-        }
+        display_receipt(path, &sibling, entry)
     });
     let isolated = meta.isolated.contains(&file);
     out.push(ContentItem {
@@ -937,6 +968,39 @@ mod tests {
         assert!(require_playable_world(game, "healthy").is_ok());
         assert_eq!(std::fs::read(primary).unwrap(), b"damaged primary");
         assert_eq!(std::fs::read(backup).unwrap(), b"damaged backup");
+    }
+
+    #[test]
+    fn world_picker_matches_full_scan_for_physical_and_legacy_datapacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path();
+        let mut meta = ContentMeta::default();
+        for world in ["active", "disabled", "legacy", "stale", "mixed", "ambiguous", "missing"] {
+            let rel = format!("saves/{world}/datapacks/example.zip");
+            let path = game.join(&rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            if world != "missing" {
+                std::fs::write(&path, if world == "stale" { "changed" } else { "original" }).unwrap();
+            }
+            match world {
+                "disabled" => std::fs::rename(&path, with_disabled(&path)).unwrap(),
+                "mixed" => std::fs::write(with_disabled(&path), "other").unwrap(),
+                "ambiguous" => std::fs::write(with_disabled(&path), "original").unwrap(),
+                _ => {}
+            }
+            meta.files.insert(rel, Entry {
+                source: "modrinth".into(), project_id: "one".into(),
+                sha1: if world == "legacy" { String::new() } else { hex::encode(Sha1::digest(b"original")) },
+                ..Entry::default()
+            });
+        }
+        let expected = scan(game, &meta).unwrap().into_iter()
+            .filter(|item| item.project_id.as_deref() == Some("one"))
+            .map(|item| item.file.split('/').nth(1).unwrap().to_string()).collect::<BTreeSet<_>>();
+        assert_eq!(expected, BTreeSet::from(["active", "disabled", "legacy", "mixed"].map(String::from)));
+        assert_eq!(installed_datapack_worlds(game, &meta, "modrinth", "one"), expected);
+        assert!(installed_datapack_worlds(game, &meta, "curseforge", "one").is_empty());
+        assert!(installed_datapack_worlds(game, &meta, "modrinth", "other").is_empty());
     }
 
     #[test]

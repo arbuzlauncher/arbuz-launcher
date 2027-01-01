@@ -343,6 +343,7 @@ pub fn run() {
             commands::stop_instance,
             commands::empty_content_profiles,
             commands::enabled_mod_count,
+            commands::installed_datapack_worlds,
             commands::list_content,
             commands::toggle_content,
             commands::toggle_isolation,

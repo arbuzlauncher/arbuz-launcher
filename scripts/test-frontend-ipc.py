@@ -449,7 +449,8 @@ def test_datapack_picker_keeps_profile_and_per_world_ownership(page):
     page.evaluate("""() => {
       h.list_worlds=({id})=>id==='a'?new Promise(r=>window.finishOldWorld=()=>r([{dir:'old',name:'Old world'}]))
         :[{dir:'Here',name:'World with pack'},{dir:'There',name:'World without pack'}];
-      h.list_content=({id})=>id==='b'?[{kind:'dp',source:'modrinth',projectId:'one',file:'saves/Here/datapacks/x.zip'}]:[];
+      h.installed_datapack_worlds=({id,source,projectId})=>
+        id==='b' && source==='modrinth' && projectId==='one'?['Here']:[];
     }""")
     page.locator('[data-k="btab-dp"]').click()
     install=page.get_by_role("button",name="Установить",exact=True).first
@@ -463,6 +464,7 @@ def test_datapack_picker_keeps_profile_and_per_world_ownership(page):
     page.locator(".acc-card",has_text="Profile B").click()
     dialog=page.locator(".mod",has_text="Выберите мир")
     dialog.get_by_text("Установлено",exact=True).wait_for()
+    assert page.evaluate("!count('list_content') && count('installed_datapack_worlds')===2")
     dialog.get_by_text("World without pack",exact=True).click()
     page.wait_for_function("count('install_catalog_item')===1")
     assert page.evaluate("""calls.some(([n,a])=>n==='install_catalog_item' && a.instanceId==='b' &&

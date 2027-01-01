@@ -24,6 +24,18 @@ pub async fn enabled_mod_count(id: String) -> Res<usize> {
 }
 
 #[tauri::command]
+pub async fn installed_datapack_worlds(
+    id: String, source: String, project_id: String,
+) -> Res<std::collections::BTreeSet<String>> {
+    paths::validate_instance_id(&id)?;
+    let game = paths::instance_minecraft_dir(&id);
+    let meta = crate::content::read_content_meta(&id).await;
+    Ok(tokio::task::spawn_blocking(move || {
+        crate::content::installed_datapack_worlds(&game, &meta, &source, &project_id)
+    }).await?)
+}
+
+#[tauri::command]
 pub async fn list_content(
     state: State<'_, AppState>,
     id: String,

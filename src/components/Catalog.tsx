@@ -327,10 +327,11 @@ export function Catalog() {
       if (item.kind === 'dp') {
         const generation = ++worldRequest.current;
         try {
-          const [list, content] = await Promise.all([api.listWorlds(id), api.listContent(id)]);
+          const [list, worlds] = await Promise.all([
+            api.listWorlds(id), api.installedDatapackWorlds(id, item.source, item.id),
+          ]);
           if (worldRequest.current !== generation || useStore.getState().tgt !== id) return;
-          const installed = new Set(content.filter(c=>c.kind==='dp' && c.source===item.source && c.projectId===item.id)
-            .map(c=>c.file.split('/')).filter(p=>p.length===4 && p[0]==='saves' && p[2]==='datapacks').map(p=>p[1]));
+          const installed = new Set(worlds);
           if (list.length === 0) {
             useStore.getState().toastMsg(t('Сначала создайте мир'));
             return;
