@@ -988,9 +988,11 @@ export const api = {
 
   emptyContentProfiles: (ids: string[]) => invoke<string[]>('empty_content_profiles', { ids }),
   enabledModCount: (id: string) => invoke<number>('enabled_mod_count', { id }),
-  listContent: (id: string) => invoke<ContentItem[]>('list_content', { id }),
+  listContent: (id: string) => invoke<ContentItem[]>('list_content', { id, deferIcons: true }),
   installedDatapackWorlds: (id: string, source: string, projectId: string) =>
     invoke<string[]>('installed_datapack_worlds', { id, source, projectId }),
+  contentProjectIcons: (ids: string[]) =>
+    invoke<Record<string, string>>('content_project_icons', { ids }),
   toggleContent: (id: string, file: string, enabled: boolean) =>
     invoke<void>('toggle_content', { id, file, enabled }),
   removeContent: (id: string, file: string, enabled?: boolean) => invoke<void>('remove_content', { id, file, enabled }),

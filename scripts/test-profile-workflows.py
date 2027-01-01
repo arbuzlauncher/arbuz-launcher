@@ -93,6 +93,70 @@ def updates_keep_the_exact_displayed_candidate(browser):
     p.close()
 
 
+def content_icons_load_after_rows_and_do_not_leak_between_profiles(browser):
+    p = mount(browser, """
+      const mod = (name, projectId, extra={}) => ({
+        file:'mods/'+name+'.jar',name,version:'v123',kind:'mod',sizeBytes:12,enabled:true,
+        source:'modrinth',projectId,icon:null,iconUrl:null,isolated:false,...extra,
+      });
+      h.list_content=({id,deferIcons})=>{
+        if (!deferIcons) throw Error('local rows must not wait for the CDN');
+        return id==='a' ? [mod('Alpha','same'),mod('Beta','same'),mod('Local','local',{icon:'/cache/test.png'}),
+          mod('Other','foreign',{source:'curseforge'}),mod('Pack','pack',{kind:'rp'})] : [mod('Gamma','new')];
+      };
+      window.iconReplies = {};
+      h.content_project_icons=({ids})=>new Promise(resolve=>iconReplies[ids.join(',')]=resolve);
+    """)
+    profile(p); tab(p, "Контент")
+    rows = p.locator("tbody tr")
+    expect(rows).to_have_count(4)
+    p.wait_for_function("typeof iconReplies.same === 'function'")
+    query = p.get_by_placeholder("Поиск по установленному…")
+    query.fill("MODS/ALPHA")
+    expect(rows).to_have_count(1)
+    query.fill("V123")
+    expect(rows).to_have_count(4)
+    query.fill("")
+    assert p.evaluate("count('content_project_icons')") == 1
+    switch_b(p)
+    expect(rows).to_have_count(1)
+    expect(rows.first).to_contain_text("Gamma")
+    p.wait_for_function("typeof iconReplies.new === 'function'")
+    p.evaluate("iconReplies.same({same:'/builtin/avatars/a1.svg'})")
+    painted(p)
+    expect(rows.locator("img.mi")).to_have_count(0)
+    p.evaluate("iconReplies.new({new:'/builtin/avatars/a2.svg'})")
+    expect(rows.locator("img.mi")).to_have_attribute("src", "/builtin/avatars/a2.svg")
+    p.locator(".bottom-cur").click()
+    p.locator(".bottom-pick").get_by_text("Profile A", exact=True).click()
+    expect(rows.locator("img.mi[src='/builtin/avatars/a1.svg']")).to_have_count(2)
+    assert p.evaluate("count('content_project_icons')") == 2
+    p.close()
+
+
+def icon_batches_drop_unmounted_work_and_keep_offline_rows(browser):
+    p = mount(browser, """
+      h.list_content=()=>Array.from({length:215},(_,i)=>({file:'mods/x'+i+'.jar',name:'Mod '+i,version:'v1',
+        kind:'mod',sizeBytes:10,enabled:true,source:'modrinth',projectId:'id'+i}));
+      window.iconJobs=[];
+      h.content_project_icons=({ids})=>new Promise((resolve,reject)=>iconJobs.push({ids,resolve,reject}));
+    """)
+    profile(p); tab(p, "Контент")
+    expect(p.locator("tbody tr")).to_have_count(215)
+    p.wait_for_function("iconJobs.length===2")
+    assert p.evaluate("iconJobs.map(j=>j.ids.length)") == [100, 100]
+    query = p.get_by_placeholder("Поиск по установленному…")
+    query.fill("MOD 100")
+    expect(p.locator("tbody tr")).to_have_count(1)
+    painted(p)
+    p.evaluate("iconJobs[0].resolve({}); iconJobs[1].reject('offline')")
+    painted(p)
+    assert p.evaluate("iconJobs.length") == 2
+    expect(p.locator('tbody .mi')).to_have_text("M")
+    expect(p.locator("tbody tr")).to_contain_text("Mod 100")
+    p.close()
+
+
 def content_delete_physical_row(browser):
     p = mount(browser, """
       window.rows=[true,false].map(enabled=>({file:'resourcepacks/art.zip',
@@ -343,6 +407,8 @@ if __name__ == "__main__":
         browser = pw.chromium.launch(executable_path=os.getenv("FRONTEND_CHROMIUM"), args=["--no-sandbox"])
         for case in (console_scope, gallery_scope, dependency_scope, updates_keep_the_exact_displayed_candidate, pending_full_pack_update_survives_tab_remount_and_drops_stale_choice,
                      pack_versions_report_failure_and_retry_in_place, content_delete_physical_row,
+                     content_icons_load_after_rows_and_do_not_leak_between_profiles,
+                     icon_batches_drop_unmounted_work_and_keep_offline_rows,
                      saved_list_failures_are_reported_with_usable_rows_and_retry,
                      ftb_preview_can_be_selected_without_replacing_stable_default, independent_worlds,
                      tab_scans_and_ram_are_on_demand,

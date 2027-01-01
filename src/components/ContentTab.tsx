@@ -1,9 +1,10 @@
 // Вкладка «Контент» профиля (vMods + cl из макета)
 import { convertFileSrc } from '@tauri-apps/api/core';
-import { memo, useCallback, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
+import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { pi } from '../lib/art';
 import { api, type ContentItem, type Instance } from '../lib/api';
 import { fmtBytes } from '../lib/format';
+import { useProjectIcon } from '../lib/project-icons';
 import { useT } from '../lib/i18n';
 import { LOADER_LABEL } from '../lib/labels';
 import { curAccount, curInstance, askConfirm, answerConfirm, type ConfirmReq, iconUrl, loadProfileContent, useArtTheme, useStore } from '../store';
@@ -27,7 +28,9 @@ const FILTERS: [string, string][] = [
 
 /** Иконка контента: из архива, иначе с CDN Modrinth, иначе первая буква. */
 export const ModIcon = memo(function ModIcon({ item, size }: { item: ContentItem; size: number }) {
-  const src = item.icon ? convertFileSrc(item.icon) : item.iconUrl;
+  const project = !item.icon && !item.iconUrl && item.source === 'modrinth' ? item.projectId : null;
+  const remote = useProjectIcon(project);
+  const src = item.icon ? convertFileSrc(item.icon) : item.iconUrl || remote;
   if (!src) {
     const ch = (item.name || '?').trim().charAt(0).toUpperCase() || '?';
     return (
@@ -67,7 +70,7 @@ export function ContentTab({
   const skins = useStore((s) => s.skins);
   const bust = useStore((s) => s.iconBust[inst.id]);
   const theme = useArtTheme();
-  const acc = curAccount(useStore.getState());
+  const acc = useStore(curAccount);
   const t = useT();
   const [busy, setBusy] = useState(false);
   const [showConflicts, setShowConflicts] = useState(false);
@@ -160,13 +163,12 @@ export function ContentTab({
   };
 
   const q = cq.toLowerCase();
-  const shown = items.filter(
-    (m) =>
-      (flt === 'all' || m.kind === flt) &&
-      (m.name.toLowerCase().includes(q) ||
-        m.file.toLowerCase().includes(q) ||
-        m.version.toLowerCase().includes(q)),
-  );
+  const searchText = useMemo(() => items.map(m =>
+    [m.name, m.file, m.version].join('\0').toLowerCase(),
+  ), [items]);
+  const shown = useMemo(() => items.filter((m, n) =>
+    (flt === 'all' || m.kind === flt) && (!q || searchText[n].includes(q)),
+  ), [items, flt, q, searchText]);
 
   return (
     <>
@@ -263,49 +265,9 @@ export function ContentTab({
             </thead>
             <tbody>
               {shown.map((m, n) => (
-                <tr key={JSON.stringify([m.file, m.enabled])} style={{ '--i': n } as CSSProperties}>
-                  <td>
-                    <Toggle label={m.name} on={m.enabled} onClick={() => void run(() => api.toggleContent(inst.id, m.file, !m.enabled))} />
-                  </td>
-                  <td>
-                    <div className="row g8">
-                      <ModIcon item={m} size={32} />
-                      <b style={{ fontWeight: 500, opacity: m.enabled ? 1 : 0.45 }}>{m.name}</b>
-                    </div>
-                  </td>
-                  <td>
-                    <span className="lab">{t(KIND_LABEL[m.kind] ?? m.kind)}</span>
-                  </td>
-                  <td className="hint">{m.version}</td>
-                  <td className="hint">{fmtBytes(m.sizeBytes)}</td>
-                  <td>
-                    <div className="row g8" style={{ justifyContent: 'flex-end' }}>
-                      {m.kind === 'mod' && onOpenConfigs && (
-                        <button
-                          className="btn sm"
-                          disabled={busy}
-                          title={t('Открыть конфиги этого мода')}
-                          onClick={() => onOpenConfigs(m.name)}
-                        >
-                          {t('Конфиги')}
-                        </button>
-                      )}
-                      {m.kind === 'mod' && (
-                        <button
-                          className={'btn sm' + (m.isolated ? ' pr' : '')}
-                          disabled={busy}
-                          title={t('Изолировать этот мод')}
-                          onClick={() => void run(() => api.toggleIsolation(inst.id, m.file, !m.isolated))}
-                        >
-                          {m.isolated ? t('Изолирован') : t('Изолировать')}
-                        </button>
-                      )}
-                      <button className="btn sm" disabled={busy} onClick={() => void run(() => api.removeContent(inst.id, m.file, m.enabled))}>
-                        {t('Удалить')}
-                      </button>
-                    </div>
-                  </td>
-                </tr>
+                <ContentRow key={JSON.stringify([m.file, m.enabled])}
+                  item={m} index={Math.min(n, 6)} instanceId={inst.id} t={t}
+                  run={run} busy={busy} onOpenConfigs={onOpenConfigs} />
               ))}
             </tbody>
           </table>
@@ -321,3 +283,63 @@ export function ContentTab({
     </>
   );
 }
+
+// The staggered entrance animation stops increasing its delay after row 6.
+// Keep those later rows stable when an earlier match enters or leaves the list.
+const ContentRow = memo(function ContentRow({
+  item: m, instanceId, index, t, busy, run, onOpenConfigs,
+}: {
+  item: ContentItem;
+  instanceId: string;
+  index: number;
+  t: ReturnType<typeof useT>;
+  busy: boolean;
+  run: (fn: () => Promise<void>) => Promise<void>;
+  onOpenConfigs?: (modName: string) => void;
+}) {
+  return (
+    <tr style={{ '--i': index } as CSSProperties}>
+      <td>
+        <Toggle label={m.name} on={m.enabled} onClick={() => void run(() => api.toggleContent(instanceId, m.file, !m.enabled))} />
+      </td>
+      <td>
+        <div className="row g8">
+          <ModIcon item={m} size={32} />
+          <b style={{ fontWeight: 500, opacity: m.enabled ? 1 : 0.45 }}>{m.name}</b>
+        </div>
+      </td>
+      <td>
+        <span className="lab">{t(KIND_LABEL[m.kind] ?? m.kind)}</span>
+      </td>
+      <td className="hint">{m.version}</td>
+      <td className="hint">{fmtBytes(m.sizeBytes)}</td>
+      <td>
+        <div className="row g8" style={{ justifyContent: 'flex-end' }}>
+          {m.kind === 'mod' && onOpenConfigs && (
+            <button
+              className="btn sm"
+              disabled={busy}
+              title={t('Открыть конфиги этого мода')}
+              onClick={() => onOpenConfigs(m.name)}
+            >
+              {t('Конфиги')}
+            </button>
+          )}
+          {m.kind === 'mod' && (
+            <button
+              className={'btn sm' + (m.isolated ? ' pr' : '')}
+              disabled={busy}
+              title={t('Изолировать этот мод')}
+              onClick={() => void run(() => api.toggleIsolation(instanceId, m.file, !m.isolated))}
+            >
+              {m.isolated ? t('Изолирован') : t('Изолировать')}
+            </button>
+          )}
+          <button className="btn sm" disabled={busy} onClick={() => void run(() => api.removeContent(instanceId, m.file, m.enabled))}>
+            {t('Удалить')}
+          </button>
+        </div>
+      </td>
+    </tr>
+  );
+});

@@ -39,15 +39,28 @@ pub async fn installed_datapack_worlds(
 pub async fn list_content(
     state: State<'_, AppState>,
     id: String,
+    defer_icons: Option<bool>,
 ) -> Res<Vec<crate::content::ContentItem>> {
     paths::validate_instance_id(&id)?;
     let mut items = crate::content::list(&id).await?;
-    crate::catalog::fill_icons(&state.http, &mut items).await;
+    if !defer_icons.unwrap_or(false) {
+        crate::catalog::fill_icons(&state.http, &mut items).await;
+    }
     crate::plugins::hook(
         "content.list",
         serde_json::json!({ "id": id, "count": items.len() }),
     );
     Ok(items)
+}
+
+#[tauri::command]
+pub async fn content_project_icons(
+    state: State<'_, AppState>, ids: Vec<String>,
+) -> Res<std::collections::HashMap<String, String>> {
+    if ids.len() > crate::catalog::modrinth::ICON_BATCH {
+        return err("Слишком много иконок в одном запросе");
+    }
+    Ok(crate::catalog::modrinth::project_icons(&state.http, &ids).await)
 }
 
 async fn lock_content(

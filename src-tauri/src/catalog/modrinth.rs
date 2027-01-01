@@ -293,36 +293,67 @@ fn read_dependencies(version: &Value) -> Res<Vec<Dependency>> {
     Ok(out)
 }
 
+pub(crate) const ICON_BATCH: usize = 100;
+
+#[derive(serde::Deserialize)]
+struct ProjectIcon {
+    #[serde(default)]
+    id: String,
+    icon_url: Option<String>,
+}
+
+fn unique_icon_ids(ids: &[String]) -> Vec<&str> {
+    let mut ids: Vec<_> = ids.iter().map(String::as_str).filter(|id| {
+        (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    }).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 /// Иконки проектов с CDN Modrinth: `project_id -> url`.
 ///
 /// Иконка — украшение, поэтому ошибки сети не пробрасываем: вернём пустую карту.
 pub async fn project_icons(c: &reqwest::Client, ids: &[String]) -> HashMap<String, String> {
     let mut out = HashMap::new();
-    if ids.is_empty() {
-        return out;
-    }
-    let Ok(ids_json) = serde_json::to_string(ids) else {
-        return out;
-    };
-    let url = format!("{API}/projects?ids={}", urlencoding::encode(&ids_json));
-    let Ok(resp) = c.get(&url).send().await else {
-        return out;
-    };
-    let Ok(list) = resp.json::<Vec<Value>>().await else {
-        return out;
-    };
-    for p in list {
-        let (Some(id), Some(icon)) = (
-            p.get("id").and_then(|x| x.as_str()),
-            p.get("icon_url").and_then(|x| x.as_str()),
-        ) else {
+    for batch in unique_icon_ids(ids).chunks(ICON_BATCH) {
+        let Ok(ids_json) = serde_json::to_string(batch) else { continue };
+        let url = format!("{API}/projects?ids={}", urlencoding::encode(&ids_json));
+        let Ok(resp) = c.get(&url).timeout(std::time::Duration::from_secs(8)).send().await else {
             continue;
         };
-        if !id.is_empty() && !icon.is_empty() {
-            out.insert(id.to_string(), icon.to_string());
+        if !resp.status().is_success() { continue; }
+        // Skip descriptions, galleries and version history during deserialization.
+        let Ok(list) = resp.json::<Vec<ProjectIcon>>().await else { continue };
+        for project in list {
+            if let Some(url) = project.icon_url.filter(|url| !url.is_empty()) {
+                if batch.binary_search(&project.id.as_str()).is_ok() {
+                    out.insert(project.id, url);
+                }
+            }
         }
     }
     out
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+
+    #[test]
+    fn icon_requests_are_bounded_and_duplicate_free() {
+        let mut ids = (0..205).map(|i| format!("id{i}")).collect::<Vec<_>>();
+        ids.extend(["id0".into(), "".into(), "x".repeat(65), "path/part".into()]);
+        let unique = unique_icon_ids(&ids);
+        assert_eq!(unique.chunks(ICON_BATCH).map(<[_]>::len).collect::<Vec<_>>(), [100, 100, 5]);
+        let projects: Vec<ProjectIcon> = serde_json::from_value(json!([
+            {"id":"id0","body":"unused","versions":["v1","v2"],"icon_url":"https://cdn.modrinth.com/fixture.png"},
+            {"id":"id1","icon_url":null},
+            {"id":"id2"}
+        ])).unwrap();
+        assert_eq!(projects[0].icon_url.as_deref(), Some("https://cdn.modrinth.com/fixture.png"));
+        assert!(projects[1..].iter().all(|project| project.icon_url.is_none()));
+    }
 }
 
 fn update_loaders(kind:&str, loader:crate::models::Loader)->Vec<&'static str>{

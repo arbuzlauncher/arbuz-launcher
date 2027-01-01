@@ -345,6 +345,7 @@ pub fn run() {
             commands::enabled_mod_count,
             commands::installed_datapack_worlds,
             commands::list_content,
+            commands::content_project_icons,
             commands::toggle_content,
             commands::toggle_isolation,
             commands::remove_content,

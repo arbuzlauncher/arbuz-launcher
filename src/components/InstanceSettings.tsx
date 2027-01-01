@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { open } from '@tauri-apps/plugin-dialog';
 import { api, type Instance, type InstancePatch, type Loader } from '../lib/api';
@@ -71,6 +71,10 @@ export function InstanceSettings({ inst }: { inst: Instance }) {
   const upd = (patch: InstancePatch) => saveInstance(inst.id, patch);
   /** Мод, конфиги которого нужно показать на вкладке «Сборка». */
   const [cfgMod, setCfgMod] = useState<{ id: string; name: string } | null>(null);
+  const openConfigs = useCallback((name: string) => {
+    setCfgMod({ id: inst.id, name });
+    useStore.getState().set({ sec: 'p' });
+  }, [inst.id]);
 
   const [customOpen, setCustomOpen] = useState(false);
   const [countingMods, setCountingMods] = useState(false);
@@ -548,10 +552,7 @@ export function InstanceSettings({ inst }: { inst: Instance }) {
       <ContentTab
         key={JSON.stringify([inst.id, inst.gameDir])}
         inst={inst}
-        onOpenConfigs={(name) => {
-          setCfgMod({ id: inst.id, name });
-          s.set({ sec: 'p' });
-        }}
+        onOpenConfigs={openConfigs}
       />
     );
   } else if (s.sec === 'p') {
