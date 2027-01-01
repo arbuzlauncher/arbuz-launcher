@@ -670,7 +670,7 @@ fn metadata_formats<R: Read + std::io::Seek>(z: &mut zip::ZipArchive<R>, depth: 
 /// Stable IDs declared by the archive itself. Never guess from its filename,
 /// bundled libraries or provided aliases when carrying a user's disabled state.
 pub(crate) fn declared_mod_ids(path: &Path) -> std::collections::BTreeSet<String> {
-    let Some(mut z) = std::fs::File::open(path).ok().and_then(|f| zip::ZipArchive::new(f).ok()) else {
+    let Ok(mut z) = crate::archive::open(path) else {
         return Default::default();
     };
     metadata_formats(&mut z, 4, &mut 0).into_iter().flat_map(|m| m.ids).collect()
@@ -689,10 +689,8 @@ fn read_mod_meta(path: &Path, rel: &str, enabled: bool) -> ModMeta {
     let stem = Path::new(rel).file_stem().map(|s|s.to_string_lossy().to_string()).unwrap_or_default();
     let mut m = ModMeta { id: clean_id(&stem), name: stem, file:rel.into(), enabled,
         version:String::new(), loader:None, depends:vec![], provides:vec![], formats:vec![], ids:vec![] };
-    if let Ok(file) = std::fs::File::open(path) {
-        if let Ok(mut z) = zip::ZipArchive::new(file) {
-            m.formats = metadata_formats(&mut z, 0, &mut (256 * 1024 * 1024));
-        }
+    if let Ok(mut z) = crate::archive::open(path) {
+        m.formats = metadata_formats(&mut z, 0, &mut (256 * 1024 * 1024));
     }
     if let Some(f) = m.formats.first().cloned() { apply_format(&mut m, &f); }
     m
@@ -2160,7 +2158,7 @@ fn server_side(rel:&str,path:&Path,entry:Option<&crate::content::Entry>,sides:&H
     if let Some(side)=entry.filter(|e|e.source=="modrinth").and_then(|e|sides.get(&e.project_id)) {
         match side.as_str() {"required"=>return "required","unsupported"=>return "unsupported","optional"=>return "optional",_=>{}}
     }
-    if let Some(mut z)=std::fs::File::open(path).ok().and_then(|f|zip::ZipArchive::new(f).ok()) {
+    if let Ok(mut z) = crate::archive::open(path) {
         for (f,pointer) in [("fabric.mod.json","/environment"),("quilt.mod.json","/minecraft/environment")] {
             if let Some(doc)=read_bounded(&mut z,f,MAX_CFG).and_then(|b|parse_metadata_json(&b)) {
                 if doc.pointer(pointer).and_then(Value::as_str)==Some("client") {return "unsupported";}

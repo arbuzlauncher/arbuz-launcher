@@ -9,6 +9,7 @@
 
 pub(crate) mod transaction;
 
+use crate::archive::Archive;
 use crate::error::{err, Res};
 use crate::{paths, store};
 use serde::{Deserialize, Serialize};
@@ -91,99 +92,60 @@ pub struct World {
 
 /// Имя и версия контента из jar. Если метаданных нет — имя файла без расширения.
 pub fn read_meta(path: &Path) -> (String, String) {
-    let stem = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let Ok(f) = std::fs::File::open(path) else {
-        return (stem, String::new());
-    };
-    let Ok(mut z) = zip::ZipArchive::new(f) else {
-        return (stem, String::new());
-    };
-    if let Ok(e) = z.by_name("fabric.mod.json") {
-        if let Ok(v) = serde_json::from_reader::<_, serde_json::Value>(e) {
-            return (
-                v["name"].as_str().or(v["id"].as_str()).unwrap_or(&stem).into(),
-                v["version"].as_str().unwrap_or("").into(),
-            );
-        }
-    }
-    if let Ok(e) = z.by_name("quilt.mod.json") {
-        if let Ok(v) = serde_json::from_reader::<_, serde_json::Value>(e) {
-            let m = &v["quilt_loader"];
-            return (
-                m["metadata"]["name"].as_str().or(m["id"].as_str()).unwrap_or(&stem).into(),
-                m["version"].as_str().unwrap_or("").into(),
-            );
-        }
-    }
-    for n in ["META-INF/neoforge.mods.toml", "META-INF/mods.toml"] {
-        if let Ok(mut e) = z.by_name(n) {
-            let mut s = String::new();
-            let _ = e.read_to_string(&mut s);
-            if let Ok(t) = toml::from_str::<toml::Value>(&s) {
-                if let Some(m) = t.get("mods").and_then(|m| m.as_array()).and_then(|a| a.first()) {
-                    let v = m.get("version").and_then(|x| x.as_str()).unwrap_or("");
-                    return (
-                        m.get("displayName").and_then(|x| x.as_str()).unwrap_or(&stem).into(),
-                        if v.starts_with("${") { String::new() } else { v.into() },
-                    );
-                }
-            }
-        }
-    }
-    (stem, String::new())
+    archive_details(path, false).0
 }
-
-// ---------------------------------------------------------------------------
-// Иконки контента
-// ---------------------------------------------------------------------------
 
 /// Иконки крупнее этого размера не показываем: это уже не иконка.
 const MAX_ICON_BYTES: u64 = 256 * 1024;
 
-/// Путь к иконке внутри архива.
-///
-/// Моды указывают её в `fabric.mod.json` / `quilt.mod.json` / `mods.toml`,
-/// ресурспаки и шейдеры кладут `pack.png` в корень.
-fn icon_entry(z: &mut zip::ZipArchive<std::fs::File>) -> Option<String> {
-    let mut candidates: Vec<String> = Vec::new();
-
-    if let Ok(e) = z.by_name("fabric.mod.json") {
-        if let Ok(v) = serde_json::from_reader::<_, serde_json::Value>(e) {
-            candidates.extend(icon_from_json(&v["icon"]));
+/// Parse each manifest at most once and keep the ZIP directory open for the
+/// icon. Multi-loader JARs may declare the name and icon in different files.
+fn archive_details(path: &Path, want_icon: bool) -> ((String, String), Option<Vec<u8>>) {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let fallback = || (stem.to_string(), String::new());
+    let Ok(mut z) = crate::archive::open(path) else {
+        return (fallback(), None);
+    };
+    let mut meta = None;
+    let mut icons = Vec::new();
+    for manifest in ["fabric.mod.json", "quilt.mod.json"] {
+        let Ok(file) = z.by_name(manifest) else { continue };
+        let Ok(v) = serde_json::from_reader::<_, serde_json::Value>(std::io::BufReader::new(file)) else {
+            continue;
+        };
+        let (loader, details) = if manifest == "fabric.mod.json" {
+            (&v, &v)
+        } else {
+            let loader = &v["quilt_loader"];
+            (loader, &loader["metadata"])
+        };
+        meta.get_or_insert_with(|| (
+            details["name"].as_str().or(loader["id"].as_str()).unwrap_or(&stem).into(),
+            loader["version"].as_str().unwrap_or("").into(),
+        ));
+        if !want_icon { return (meta.unwrap_or_else(fallback), None); }
+        icons.extend(icon_from_json(&details["icon"]));
+    }
+    for manifest in ["META-INF/neoforge.mods.toml", "META-INF/mods.toml"] {
+        let Ok(mut file) = z.by_name(manifest) else { continue };
+        let mut text = String::new();
+        if file.read_to_string(&mut text).is_err() { continue; }
+        let Ok(doc) = toml::from_str::<toml::Value>(&text) else { continue };
+        let Some(m) = doc.get("mods").and_then(|v| v.as_array()).and_then(|a| a.first()) else { continue };
+        meta.get_or_insert_with(|| {
+            let version = m.get("version").and_then(|x| x.as_str()).unwrap_or("");
+            (
+                m.get("displayName").and_then(|x| x.as_str()).unwrap_or(&stem).into(),
+                if version.starts_with("${") { String::new() } else { version.into() },
+            )
+        });
+        if !want_icon { return (meta.unwrap_or_else(fallback), None); }
+        if let Some(logo) = m.get("logoFile").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            icons.push(logo.to_owned());
         }
     }
-    if let Ok(e) = z.by_name("quilt.mod.json") {
-        if let Ok(v) = serde_json::from_reader::<_, serde_json::Value>(e) {
-            candidates.extend(icon_from_json(&v["quilt_loader"]["metadata"]["icon"]));
-        }
-    }
-    for n in ["META-INF/neoforge.mods.toml", "META-INF/mods.toml"] {
-        if let Ok(mut e) = z.by_name(n) {
-            let mut s = String::new();
-            let _ = e.read_to_string(&mut s);
-            if let Ok(t) = toml::from_str::<toml::Value>(&s) {
-                if let Some(p) = t
-                    .get("mods")
-                    .and_then(|m| m.as_array())
-                    .and_then(|a| a.first())
-                    .and_then(|m| m.get("logoFile"))
-                    .and_then(|x| x.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    candidates.push(p.to_string());
-                }
-            }
-        }
-    }
-    // У ресурспаков и шейдеров иконка лежит в корне архива.
-    candidates.push("pack.png".to_string());
-
-    // Берём первый путь, который в архиве действительно есть.
-    candidates.into_iter().find(|n| z.by_name(n).is_ok())
+    let icon = if want_icon { read_icon(&mut z, &icons) } else { None };
+    (meta.unwrap_or_else(fallback), icon)
 }
 
 /// Поле `icon`: строка с путём или объект «размер → путь».
@@ -207,49 +169,59 @@ fn icon_from_json(v: &serde_json::Value) -> Option<String> {
 }
 
 /// PNG-иконка из архива. `None`, если её нет или она не PNG.
-fn read_icon(path: &Path) -> Option<Vec<u8>> {
-    let f = std::fs::File::open(path).ok()?;
-    let mut z = zip::ZipArchive::new(f).ok()?;
-    let name = icon_entry(&mut z)?;
-    let mut e = z.by_name(&name).ok()?;
-    let size = e.size();
-    if size < 8 || size > MAX_ICON_BYTES {
-        return None;
+fn read_icon(z: &mut Archive, candidates: &[String]) -> Option<Vec<u8>> {
+    for name in candidates.iter().map(String::as_str).chain(["pack.png"]) {
+        let Ok(file) = z.by_name(name) else { continue };
+        let size = file.size();
+        if !(8..=MAX_ICON_BYTES).contains(&size) { return None; }
+        let mut buf = Vec::with_capacity(size as usize);
+        file.take(MAX_ICON_BYTES + 1).read_to_end(&mut buf).ok()?;
+        return (buf.len() as u64 == size && buf.starts_with(b"\x89PNG")).then_some(buf);
     }
-    let mut buf = Vec::with_capacity(size as usize);
-    e.read_to_end(&mut buf).ok()?;
-    if &buf[..4] != b"\x89PNG" {
-        return None;
-    }
-    Some(buf)
+    None
 }
 
 /// Имя файла в кэше иконок: зависит от содержимого, поэтому обновление
 /// мода автоматически даёт новую иконку.
-fn icon_key(rel: &str, size: u64, mtime_ms: u128) -> String {
+fn icon_key(path: &str, size: u64, mtime_ns: u128) -> String {
     let mut h = Sha1::new();
-    h.update(rel.as_bytes());
+    h.update(path.as_bytes());
     h.update(b"\0");
     h.update(size.to_string().as_bytes());
     h.update(b"\0");
-    h.update(mtime_ms.to_string().as_bytes());
+    h.update(mtime_ns.to_string().as_bytes());
     let full = hex::encode(h.finalize());
     full[..20].to_string()
 }
 
-/// Распаковывает иконку в кэш и возвращает путь к файлу.
-fn cached_icon(path: &Path, rel: &str, size: u64, mtime_ms: u128) -> Option<String> {
-    let dir = paths::icons_cache_dir();
-    let file = dir.join(format!("{}.png", icon_key(rel, size, mtime_ms)));
-    if !file.is_file() {
-        let bytes = read_icon(path)?;
-        std::fs::create_dir_all(&dir).ok()?;
-        // Пишем через временный файл, чтобы не оставить обрезанную иконку.
-        let tmp = file.with_extension("part");
-        std::fs::write(&tmp, &bytes).ok()?;
-        std::fs::rename(&tmp, &file).ok()?;
-    }
-    Some(file.to_string_lossy().to_string())
+fn save_icon(file: &Path, bytes: &[u8]) -> Option<String> {
+    use std::io::Write;
+    let dir = file.parent()?;
+    std::fs::create_dir_all(dir).ok()?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).ok()?;
+    tmp.write_all(bytes).ok()?;
+    tmp.persist(file).ok()?;
+    Some(file.to_string_lossy().into_owned())
+}
+
+fn display_info(path: &Path, kind: &str, base: &str, info: &std::fs::Metadata) -> (String, String, Option<String>) {
+    if kind == "dp" { return (base.into(), String::new(), None); }
+    let mtime = info.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|t| t.as_nanos()).unwrap_or(0);
+    // Include the physical path so equal names in separate profiles cannot
+    // borrow each other's icons, even when timestamps and sizes match.
+    let key = icon_key(&path.to_string_lossy(), info.len(), mtime);
+    let file = paths::icons_cache_dir().join(format!("{key}.png"));
+    let cached = file.is_file();
+    let (meta, bytes) = if cached && kind != "mod" {
+        ((String::new(), String::new()), None)
+    } else {
+        archive_details(path, !cached)
+    };
+    let icon = if cached { Some(file.to_string_lossy().into_owned()) }
+        else { bytes.as_deref().and_then(|data| save_icon(&file, data)) };
+    let (name, version) = if kind == "mod" { meta } else { (base.into(), String::new()) };
+    (name, version, icon)
 }
 
 // ---------------------------------------------------------------------------
@@ -453,26 +425,10 @@ fn push_item(
     // `file` всегда без суффикса `.disabled` — это стабильный идентификатор,
     // по которому работают включение, выключение и удаление.
     let file = rel_slash(&rel.with_file_name(base));
-    let meta_info = std::fs::metadata(path).ok();
-    let size_bytes = meta_info.as_ref().map(|m| m.len()).unwrap_or(0);
-    let (name, version) = if kind == "mod" {
-        read_meta(path)
-    } else {
-        (base.to_string(), String::new())
-    };
-    // Иконку достаём только для архивов, которые её поддерживают.
-    let icon = match kind {
-        "mod" | "rp" | "sh" => {
-            let mtime_ms = meta_info
-                .as_ref()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_millis())
-                .unwrap_or(0);
-            cached_icon(path, &file, size_bytes, mtime_ms)
-        }
-        _ => None,
-    };
+    let Ok(info) = std::fs::metadata(path) else { return };
+    if !info.is_file() { return; }
+    let size_bytes = info.len();
+    let (name, version, icon) = display_info(path, kind, base, &info);
     let entry = meta.files.get(&file).filter(|entry| {
         // A logical name alone is not a receipt for both physical copies.
         let sibling = if enabled { with_disabled(path) } else { path.with_file_name(base) };
@@ -508,10 +464,7 @@ fn scan_dir(dir: &Path, kind: &str, game: &Path, meta: &ContentMeta, out: &mut V
         return;
     };
     for entry in rd.flatten() {
-        let path = entry.path();
-        if path.is_file() {
-            push_item(&path, kind, game, meta, out);
-        }
+        push_item(&entry.path(), kind, game, meta, out);
     }
 }
 
@@ -1170,7 +1123,38 @@ mod tests {
                 ("assets/x.png", PNG_STUB),
             ],
         );
-        assert_eq!(read_icon(&path).as_deref(), Some(PNG_STUB));
+        assert_eq!(archive_details(&path, true).1.as_deref(), Some(PNG_STUB));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn mixed_loader_icon_fallback_does_not_change_the_first_manifest_name() {
+        let path = write_zip("arbuz_mixed_icon.zip", &[
+            ("fabric.mod.json", br#"{"name":"Fabric name","version":"2","icon":"absent.png"}"#),
+            ("quilt.mod.json", br#"{"quilt_loader":{"metadata":{"name":"Quilt name","icon":{"64":"q.png"}}}}"#),
+            ("q.png", PNG_STUB),
+        ]);
+        let (meta, icon) = archive_details(&path, true);
+        assert_eq!(meta, ("Fabric name".into(), "2".into()));
+        assert_eq!(meta, read_meta(&path));
+        assert_eq!(icon.as_deref(), Some(PNG_STUB));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn forge_display_name_and_icon_are_read_from_one_manifest() {
+        let path = write_zip("arbuz_forge_icon.zip", &[
+            ("META-INF/mods.toml", br#"[[mods]]
+displayName = "Forge name"
+version = "${file.jarVersion}"
+logoFile = "forge.png"
+"#),
+            ("forge.png", PNG_STUB),
+        ]);
+        let (meta, icon) = archive_details(&path, true);
+        assert_eq!(meta, ("Forge name".into(), String::new()));
+        assert_eq!(meta, read_meta(&path));
+        assert_eq!(icon.as_deref(), Some(PNG_STUB));
         let _ = std::fs::remove_file(&path);
     }
 
@@ -1180,14 +1164,14 @@ mod tests {
             "arbuz_icon_pack.zip",
             &[("pack.mcmeta", b"{}"), ("pack.png", PNG_STUB)],
         );
-        assert_eq!(read_icon(&path).as_deref(), Some(PNG_STUB));
+        assert_eq!(archive_details(&path, true).1.as_deref(), Some(PNG_STUB));
         let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn icon_absent_in_archive_is_none() {
         let path = write_zip("arbuz_icon_none.zip", &[("readme.txt", b"no icon here")]);
-        assert!(read_icon(&path).is_none());
+        assert!(archive_details(&path, true).1.is_none());
         let _ = std::fs::remove_file(&path);
     }
 }

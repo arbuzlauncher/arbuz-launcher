@@ -1,6 +1,7 @@
 mod accounts;
 mod accelerator;
 mod ai;
+mod archive;
 mod benchmark;
 mod builder;
 mod catalog;

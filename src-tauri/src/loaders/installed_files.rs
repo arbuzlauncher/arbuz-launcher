@@ -32,7 +32,7 @@ fn digest(p: &Path) -> std::io::Result<String> {
 // A pre-receipt installation has no stage inventory. Validate the runtime outputs,
 // not ephemeral mapping inputs or server-only products.
 fn required_outputs(installer: &Path) -> Option<Vec<PathBuf>> {
-    let mut z = zip::ZipArchive::new(std::fs::File::open(installer).ok()?).ok()?;
+    let mut z = crate::archive::open(installer).ok()?;
     let profile = z.by_name("install_profile.json").ok()?;
     if profile.size() > 5 * 1024 * 1024 { return None; }
     let meta: serde_json::Value = serde_json::from_reader(profile.take(5 * 1024 * 1024)).ok()?;
@@ -72,8 +72,7 @@ fn required_outputs(installer: &Path) -> Option<Vec<PathBuf>> {
 }
 
 fn readable_jar(path: &Path) -> bool {
-    std::fs::File::open(path).ok().and_then(|f| zip::ZipArchive::new(f).ok())
-        .is_some_and(|z| !z.is_empty())
+    crate::archive::open(path).is_ok_and(|z| !z.is_empty())
 }
 
 pub(super) fn write_receipt(profile: &Path, libraries: &Path, installer: &Path) -> Res<()> {

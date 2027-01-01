@@ -45,10 +45,7 @@ fn find_jar(mods_dir: &Path, binary_class: &str) -> Option<PathBuf> {
     // when the outer class is unavailable in every archive.
     let mut fallback = None;
     for jar in jars {
-        let Ok(file) = std::fs::File::open(&jar) else {
-            continue;
-        };
-        let Ok(mut archive) = zip::ZipArchive::new(file) else {
+        let Ok(mut archive) = crate::archive::open(&jar) else {
             continue;
         };
         if archive.by_name(&exact).is_ok_and(|entry| entry.is_file()) {

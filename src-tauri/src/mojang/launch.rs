@@ -523,18 +523,14 @@ fn legacy_maven_url(name: &str, rel: &str, base: Option<&str>) -> Res<String> {
 
 fn class_on_path(files: &[PathBuf], entry: &str) -> bool {
     files.iter().any(|f| {
-        std::fs::File::open(f)
-            .ok()
-            .and_then(|f| zip::ZipArchive::new(f).ok())
-            .is_some_and(|z| z.index_for_name(entry).is_some())
+        crate::archive::open(f).is_ok_and(|z| z.index_for_name(entry).is_some())
     })
 }
 
 /// Распаковка нативных jar-ов: пропускаем `META-INF/` и пути из `exclude`,
 /// защищаемся от выхода за пределы каталога (включая `C:` и UNC-пути).
 fn extract_natives(jar: &Path, out: &Path, excludes: &[String]) -> Res<()> {
-    let f = std::fs::File::open(jar)?;
-    let mut z = zip::ZipArchive::new(f)?;
+    let mut z = crate::archive::open(jar)?;
     for i in 0..z.len() {
         let mut entry = z.by_index(i)?;
         if entry.is_dir() {
